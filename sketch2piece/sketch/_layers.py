@@ -16,9 +16,13 @@ Order of work
        working pixel), lowest first, and number the regions of that stack as
        one drawing: working pixels, regions, kinds - regions never mix two
        drawings, and wherever the base is what shows, its working pixels and
-       regions are the ones its own reading gave it.  Nothing is bridged or
-       closed off on the stack as a whole: paper that the pictures surround
-       only together stays paper
+       regions are the ones its own reading gave it.  A region of the base
+       that no extra covers or rubs stays exactly what it is there, kind
+       included; the base's regions are measured against the base alone and
+       take over nothing of an extra - where a part of an extra is too small
+       to stay, the base shows again as far as it has drawing there
+       (rule A10).  Nothing is bridged or closed off on the stack as a
+       whole: paper that the pictures surround only together stays paper
     5. bookkeeping: which drawing each region came from, where each drawing
        lies, what became of the base's own regions; and the picture of the
        stack as the player would see it
@@ -36,8 +40,10 @@ from PIL import Image
 from contracts.sketch import (
     MAX_LAYERS,
     MAX_RASTER,
+    MAX_REGIONS,
     MIN_RASTER,
     STACK_GROW,
+    RegionKind,
     SketchAnalysis,
     SketchEmptyError,
     SketchInputError,
@@ -84,6 +90,10 @@ NOTE_BLANK = "extra {n} has nothing to show: its picture is blank (nothing is dr
 NOTE_COVERED = "extra {n} has nothing to show: it is completely covered by the drawings above it (or rubbed out)"
 NOTE_TINY = "extra {n} has nothing to show: at this size it is too small to leave a mark"
 NOTE_NO_RUB = "extra {n} has nothing to show: it is a rubber, and nothing lies under it to rub out"
+NOTE_CROWDED = (
+    "extra {n} has nothing to show: the piece itself already has so many regions that there was no room "
+    "for it (an analysis holds at most {limit} regions, and the piece keeps its own)"
+)
 NOTE_COARSER = (
     "the piece is read coarser than on its own: an item lies far outside it or is very large, "
     "so the whole stack was scaled down to fit the largest raster allowed ({limit} pixels a side)"
@@ -137,9 +147,38 @@ def analyze_layers(
         and its own colours.  The stack is, from the bottom: the ``under``
         extras in the order given, the base, the other extras in the order
         given.  Where an upper drawing has drawing it covers what is below;
-        a rubber removes what is below and shows nothing.  A really
-        see-through hole in a picture shows what lies below it.
+        a rubber removes what is below and shows nothing.  A rubber is read
+        like any other picture: it rubs wherever its picture has drawing,
+        and that includes the paper its own outline closes off - on white
+        paper and on a see-through sheet alike.
 
+        * THE PIECE KEEPS ITS REGIONS.  While the base keeps its own
+          resolution (see above), every region of ``analyze(base,
+          options)`` of which no pixel is covered or rubbed out by an extra
+          is in the stack with exactly the same pixels (moved by the
+          raster's offset), the same colour and the same kind - whatever
+          lies behind or beside it.  The regions of the base are measured
+          against the base alone: none is smaller than the smallest size
+          the base's own reading allows, and each keeps the kind it has
+          there (what is left of a region that an extra partly covers keeps
+          the kind of that region).  Regions of extras are measured against
+          the whole stack, and a region of the base takes over nothing of
+          an extra: a part of an extra that is too small to stay goes to a
+          neighbouring region of the same extra (failing that, in the
+          middle of the drawing, of another extra) or is left out - the
+          base then shows again there as far as it has drawing and nothing
+          was rubbed out, and the rest is background.  Ids and their order
+          are those of the stack; ``base_ids`` says which is which.  When
+          there would be more than 32 regions, regions of extras are given
+          up before regions of the base: an extra's region is merged into a
+          neighbouring region of the same extra, a part of an extra that
+          touches nothing else is left out, and an extra that cannot be
+          kept otherwise is left out altogether - a warning names it, and
+          the stack is built as if it were not there.  (So a piece that
+          fills all 32 regions by itself cannot show an item.)  In a stack
+          that had to be scaled down,
+          regions are measured against the whole stack and only
+          ``base_ids`` is promised.
         * PAPER BETWEEN PICTURES STAYS PAPER.  A spot of the stack is
           drawing only where one of the pictures, read on its own, has
           drawing - its strokes and fills, and the paper that picture
@@ -152,9 +191,13 @@ def analyze_layers(
           on their own; a spot rubbed out of the middle of a piece is a
           hole; and the warning about an opening treated as closed appears
           only when one of the pictures gives it when read on its own.
-          (Paper that a picture closes off itself and that is really
-          see-through shows what lies below it; where nothing does, it is
-          a region of that picture in the base's paper colour.)
+          No warning sentence is repeated.
+          (Paper that the BASE closes off itself is the base's own area in
+          the paper colour also when it is really see-through: an extra
+          lying under the base does not show through it.  Paper that an
+          EXTRA closes off itself and that is really see-through shows
+          what lies below it; where nothing does, it is a region of that
+          extra in the base's paper colour.)
         * Each region comes from one drawing only: ``region.layer`` is 0
           for the base and k for ``extras[k - 1]``.  Areas of the same
           colour from different drawings stay different regions.
@@ -186,10 +229,11 @@ def analyze_layers(
           like any other speck.)
         * An extra with nothing to show - a blank picture, one completely
           covered or rubbed out, one too small at this size to leave a
-          mark, or a rubber with nothing under it - is not an error: a
-          warning names its position in ``extras``, counting from 1, and
-          the rest is built as if it were not there (it takes no room on
-          the raster either).
+          mark, a rubber with nothing under it, or one for which a piece
+          with very many regions has no room - is not an error: a warning
+          names its position in ``extras``, counting from 1, and the rest
+          is built as if it were not there (it takes no room on the raster
+          either).
         * The same inputs always give the same result.
 
     Errors
@@ -268,19 +312,25 @@ class _Drawing:
         """Box around its drawing on the canvas (left, top, right, bottom)."""
         self.mask: np.ndarray | None = None
         """Its drawing on the common grid (strokes, fills and the paper it
-        closes off - all but the see-through part of that)."""
+        closes off - all but the see-through part of that; for a rubber,
+        that part too)."""
         self.hole: np.ndarray | None = None
         """For the base only, on the common grid: paper it closes off
-        itself that is really see-through (None when it has none)."""
+        itself that is really see-through (None when it has none).  It is
+        the base's own area all the same."""
         self.note: str | None = None
         """Set when it has nothing to show: the warning that says why."""
 
     def own(self) -> np.ndarray:
-        """Yes/no map over its view: the pixels that are its drawing.  Really
-        see-through pixels never are - what lies below shows through them."""
+        """Yes/no map over its view: the pixels that are its strokes and
+        fills - and the paper it closes off itself, unless that paper is
+        really see-through (that part is kept apart, see ``hole`` and the
+        stacking).  A rubber is the exception: it rubs wherever its picture
+        has drawing, closed-off paper included, on white paper and on a
+        see-through sheet alike."""
         assert self.located is not None
         view = self.located.view
-        if view.clear is None:
+        if view.clear is None or self.erase:
             return self.located.drawing
         return self.located.drawing & ~view.clear
 
@@ -470,10 +520,14 @@ def _stack(
                    set aside since
 
     Output
-        The finished SketchAnalysis - or, when more extras turned out to
-        leave no mark although room had been made for them, the pair
-        (``set_aside`` with those added, ``used`` as known now): the caller
-        then asks again.
+        The finished SketchAnalysis - or the pair (``set_aside`` with more
+        extras added, ``used`` as known now), and the caller then asks
+        again.  That happens when extras turned out to leave no mark
+        although room had been made for them on the raster, and - while the
+        base keeps its own resolution - whenever an extra that was laid on
+        the grid is not shown after all (too small, or no room for it
+        beside the piece's own regions): the base must then come out as if
+        that extra were not there (rule A10).
 
     Errors
         SketchEmptyError when nothing is left of the stack.
@@ -675,17 +729,26 @@ def _stack(
                 clear = drawing.located.view.clear
                 if clear is not None:
                     # paper this drawing closes off itself, but really
-                    # see-through: what lies below shows there, and where
-                    # nothing does it is this drawing's own
+                    # see-through
                     values, ok = sample(drawing.located.drawing & clear, from_grid, window)
                     gap = values & ok
                     if not gap.any():
                         gap = None
+                    elif drawing is bottom:
+                        # the base's: it is the base's own area, as when the
+                        # base is read on its own - an extra lying under the
+                        # base does not show through it (rule A10)
+                        owner[h0:h1, g0:g1][gap] = -1
+                        code[h0:h1, g0:g1][gap] = NONE
+                        hollow[h0:h1, g0:g1][gap] = 0
+                        drawing.hole = np.zeros(shape, dtype=bool)
+                        drawing.hole[h0:h1, g0:g1] = gap
                     else:
-                        hollow[h0:h1, g0:g1][gap] = drawing.number
-                        if drawing is bottom:
-                            drawing.hole = np.zeros(shape, dtype=bool)
-                            drawing.hole[h0:h1, g0:g1] = gap
+                        # an extra's: what lies below shows there - strokes,
+                        # fills, or paper a lower drawing closes off itself -
+                        # and where nothing does it is this drawing's own
+                        free = hollow[h0:h1, g0:g1] < 0
+                        hollow[h0:h1, g0:g1][gap & free] = drawing.number
                 if half_alone is not None:
                     # (looked at over the whole working pixels the window touches)
                     a0, b0 = (g0 // sub) * sub, (h0 // sub) * sub
@@ -788,26 +851,35 @@ def _stack(
     barred = None if rubbed is None else blocks(rubbed)
 
     settle = None
+    base_cells = None  # the base's own reading on the stack's working grid (rule A10)
+    kind_of: dict[int, RegionKind] = {}  # ... and colour number -> kind
+    least = None
     if frame is not None:
         # The base at its own resolution: wherever the base is what shows, a
         # working pixel is what the base's own reading made of it - and the
         # base has drawing nowhere else.
         # Every region of that reading gets a number of its own, so that it
         # stays the region it was: two areas of one colour that touch
-        # without being one region there are not run together here.
+        # without being one region there are not run together here.  And a
+        # region of which every pixel is still the base's stays exactly as
+        # it is, with the kind it has there (rule A10).
         lookup = np.full(count + 1, -1, dtype=np.int64)
+        sizes = np.bincount(kept.labels.ravel(), minlength=count + 1)
         for region_id, colour in enumerate(alone.colors, start=1):
             lookup[region_id] = len(shades)
+            kind_of[len(shades)] = alone.kinds[region_id - 1]
             shades.append(colour)
             groups.append(0)
+        # the smallest size of a region of the base: counted against the
+        # base alone, as when it is read on its own
+        least = max(4.0, opts.min_region_fraction * float(sizes[1:].sum()))
         own = np.full((high, wide), -1, dtype=np.int64)
         a0, b0, a1, b1 = max(0, c0), max(0, r0), min(wide0, c1), min(high0, r1)  # its raster, inside the frame
         own[b0 - r0 : b1 - r0, a0 - c0 : a1 - c0] = lookup[kept.labels[b0:b1, a0:a1]]
+        base_cells = own
 
         untouched = ~blocks(changed)
         covered = blocks(disturbed)
-        # something below the base that is seen through a see-through gap in it
-        through = None if bottom.hole is None else blocks((shown > 0) & ~disturbed & bottom.hole)
         of_base = np.array([number == 0 for number in groups])
 
         def settle(cells: np.ndarray) -> np.ndarray:
@@ -818,8 +890,6 @@ def _stack(
             # reading has no drawing, the base has none here either.
             from_base = (cells >= 0) & of_base[np.maximum(cells, 0)]
             use = (own >= 0) & (~covered | from_base)
-            if through is not None:
-                use &= ~through | from_base
             use |= untouched
             return np.where(use, own, np.where(from_base, -1, cells))
 
@@ -835,23 +905,47 @@ def _stack(
         fx=step_x,
         fy=step_y,
     )
-    raster = to_frame(sheet, sub, opts.min_region_fraction, settle, half_alone, papers, barred)
+    raster = to_frame(sheet, sub, opts.min_region_fraction, settle, half_alone, papers, barred, base_cells, least)
     if raster is None:
         raise SketchEmptyError("nothing is left of the drawing: what remains after rubbing out is too little to show")
     colors = [sheet.shades[i] for i in raster.numbers]
     layers = [sheet.groups[i] for i in raster.numbers]  # type: ignore[index]
-    kinds = classify(raster.labels, colors, papery(colors, background, opts))
 
     present = set(layers)
+    # extras that lost a part because the stack had too many regions - and
+    # whether such a part touched anything else (rule A10)
+    crowded = dict(raster.crowded)
+    dropped: dict[int, str] = {}  # extras that were laid on the grid and are not shown after all
     for item in placed:
-        if not item.erase and item.note is None and item.number not in present:
+        if item.erase or item.note is not None:
+            continue
+        if crowded.get(item.number, False) or (item.number in crowded and item.number not in present):
+            # no room for it: a part of it that lay on or against something
+            # else had to go, or all of it
+            item.note = NOTE_CROWDED.format(n=item.number, limit=MAX_REGIONS)
+        elif item.number not in present:
             item.note = NOTE_TINY.format(n=item.number)
-            extra_notes.append(item.note)
+        else:
+            continue
+        extra_notes.append(item.note)
+        dropped[item.number] = item.note
 
     again = made_room_in_vain()
+    if frame is not None and dropped:
+        # While the base keeps its own regions (rule A10), an extra that is
+        # not shown after all must not have changed anything: the stack is
+        # built again without it.
+        if again is None:
+            again = (dict(set_aside), used | {d.number for d in items if d.erase and d.mask is not None and d.note is None})
+        return {**again[0], **dropped}, again[1]
     if again is not None:
         return again
     extra_notes.sort(key=lambda text: int(text.split()[1].rstrip(":")))
+
+    # the kinds: a region of the base keeps the kind it has when the base is
+    # read on its own (rule A10); everything else is judged on the stack
+    given = [kind_of.get(number) for number in raster.numbers] if kind_of else None
+    kinds = classify(raster.labels, colors, papery(colors, background, opts), given)
 
     notes: list[str] = []
     if alone.located.no_background:
@@ -956,12 +1050,18 @@ def _stack(
         colors,
         kinds,
         background,
-        notes,
+        _once(notes),
         layers=layers,
         picture=picture,
         layer_boxes=boxes,
         base_ids=base_ids,
     )
+
+
+def _once(notes) -> tuple[str, ...]:
+    """The warnings in their order, every sentence once (rule A9: a stack
+    does not repeat a warning that several of its pictures give)."""
+    return tuple(dict.fromkeys(notes))
 
 
 def _wrap(alone: Alone, notes, boxes, base_ids) -> SketchAnalysis:
@@ -971,7 +1071,7 @@ def _wrap(alone: Alone, notes, boxes, base_ids) -> SketchAnalysis:
         alone.colors,
         alone.kinds,
         alone.reader.background,
-        notes,
+        _once(notes),
         picture=alone.picture,
         layer_boxes=boxes,
         base_ids=base_ids,
@@ -1016,30 +1116,52 @@ def _stack_picture(order: list[_Drawing], raster: Raster, to_grid: np.ndarray,
 
     Painted from the bottom up: each drawing's own pixels wherever it has
     drawing, the base's paper colour wherever a rubber has drawing, and the
-    base's paper colour wherever nothing is drawn at all.
+    base's paper colour wherever nothing is drawn at all.  Paper that the
+    base closes off itself is the base's own area also when it is really
+    see-through: it shows the paper colour, not an extra lying under the
+    base.
     """
     high, wide = raster.labels.shape
     out = np.empty((high * scale, wide * scale, 3), dtype=np.uint8)
     out[:, :] = background
     to_canvas = shift_scale(raster.sx / scale, raster.ox, raster.sy / scale, raster.oy)
     to_picture = np.linalg.inv(to_grid @ to_canvas)  # a grid position -> its place in the kept picture
-    for drawing in order:
-        spot = None if drawing.mask is None else bounding_box(drawing.mask)
+
+    def seen(mask: np.ndarray | None) -> tuple[int, int, int, int, np.ndarray] | None:
+        """Where a map on the common grid lands in the kept picture: the
+        window (col_min, row_min, col_end, row_end) and the yes/no map over
+        it - or None when it lands nowhere."""
+        spot = None if mask is None else bounding_box(mask)
         if spot is None:
-            continue
-        # only the part of the picture this drawing can reach is looked at
+            return None
+        # only the part of the picture this map can reach is looked at
         xs, ys = points(to_picture, np.array([spot[0], spot[2] + 1.0]), np.array([spot[1], spot[3] + 1.0]))
         w0, w1 = max(0, int(math.floor(float(xs.min()))) - 1), min(wide * scale, int(math.ceil(float(xs.max()))) + 1)
         h0, h1 = max(0, int(math.floor(float(ys.min()))) - 1), min(high * scale, int(math.ceil(float(ys.max()))) + 1)
         if w1 <= w0 or h1 <= h0:
-            continue
-        values, ok = sample(drawing.mask, to_grid @ to_canvas, (w0, h0, w1, h1))
+            return None
+        values, ok = sample(mask, to_grid @ to_canvas, (w0, h0, w1, h1))
         there = values & ok
         found = bounding_box(there)
         if found is None:
+            return None
+        return (
+            w0 + found[0],
+            h0 + found[1],
+            w0 + found[2] + 1,
+            h0 + found[3] + 1,
+            there[found[1] : found[3] + 1, found[0] : found[2] + 1],
+        )
+
+    for drawing in order:
+        closed_off = seen(drawing.hole)
+        if closed_off is not None:
+            c0, r0, c1, r1, there = closed_off
+            out[r0:r1, c0:c1][there] = background
+        place = seen(drawing.mask)
+        if place is None:
             continue
-        c0, r0, c1, r1 = w0 + found[0], h0 + found[1], w0 + found[2] + 1, h0 + found[3] + 1
-        there = there[found[1] : found[3] + 1, found[0] : found[2] + 1]
+        c0, r0, c1, r1, there = place
         target = out[r0:r1, c0:c1]
         if drawing.erase:
             target[there] = background

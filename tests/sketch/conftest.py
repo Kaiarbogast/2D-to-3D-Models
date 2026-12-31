@@ -32,6 +32,13 @@ The helpers fall into three groups:
   picture" (``check_regions_in_their_boxes``), how much a flat-coloured
   picture draws (``drawn_facts``, ``drawn_in_stack``) and the module's words
   for "an opening was treated as closed" (``opening_words``)
+* revision 3.1, rule A10 (the piece keeps its regions): the rule itself for a
+  stack against the piece read alone (``check_piece_kept``), a large item
+  behind any piece (``cape_behind``), a piece with small parts
+  (``small_parts_piece``), blocks with many dots for the limit of MAX_REGIONS
+  (``dotted_block``) and a picture on a see-through sheet (``see_through``).
+  ``check_guarantees`` holds the regions of the base of a stack to G5 and G7
+  in the form A10 gives them, and a stack to "no warning sentence twice" (A9)
 """
 
 from __future__ import annotations
@@ -129,23 +136,49 @@ def nearest(color, names=None) -> str:
 
 
 def blob_sizes(mask) -> list[int]:
-    """Pixel counts of the 8-connected groups of True pixels (own flood fill)."""
-    todo = {(int(r), int(c)) for r, c in np.argwhere(np.asarray(mask, dtype=bool))}
-    sizes = []
-    while todo:
-        size = 1
-        stack = [todo.pop()]
-        while stack:
-            r, c = stack.pop()
-            for dr in (-1, 0, 1):
-                for dc in (-1, 0, 1):
-                    p = (r + dr, c + dc)
-                    if p in todo:
-                        todo.remove(p)
-                        stack.append(p)
-                        size += 1
-        sizes.append(size)
-    return sizes
+    """Pixel counts of the 8-connected groups of True pixels, in no particular
+    order.  Its own labelling, independent of the module's: every row is cut
+    into its runs of True pixels, and a run is joined with each run of the row
+    above that it touches - straight or diagonally.  (It gives the same
+    counts as a pixel-by-pixel flood fill and is many times faster on the
+    solid shapes of these tests.)"""
+    grid = np.asarray(mask, dtype=bool)
+    if grid.ndim != 2 or not grid.any():
+        return []
+    padded = np.zeros((grid.shape[0], grid.shape[1] + 2), dtype=np.int8)
+    padded[:, 1:-1] = grid
+    change = np.diff(padded, axis=1)
+    rows, starts = (found.tolist() for found in np.nonzero(change == 1))
+    ends = np.nonzero(change == -1)[1].tolist()  # one past the last pixel of each run, in the order of the starts
+    parent = list(range(len(rows)))
+    size = [end - start for start, end in zip(starts, ends)]
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    above, above_row, at = [], -2, 0
+    while at < len(rows):
+        row, here = rows[at], []
+        while at < len(rows) and rows[at] == row:
+            here.append(at)
+            at += 1
+        if above_row == row - 1:
+            first = 0
+            for run in here:
+                while first < len(above) and ends[above[first]] < starts[run]:
+                    first += 1  # that run of the row above ends before this one begins, even diagonally
+                other = first
+                while other < len(above) and starts[above[other]] <= ends[run]:
+                    a, b = root(above[other]), root(run)
+                    if a != b:
+                        parent[b] = a
+                        size[a] += size[b]
+                    other += 1
+        above, above_row = here, row
+    return [size[i] for i in range(len(parent)) if parent[i] == i]
 
 
 def count_blobs(mask) -> int:
@@ -209,7 +242,17 @@ def check_guarantees(result, options: SketchOptions | None = None, extras=None) 
     Revision 3.1, rule A9: every region lies inside the box of its own picture
     (``layer_boxes[k]`` contains every pixel of every region with layer k) -
     the regions of the paper's colour too, which before A9 nothing spoke of:
-    paper is enclosed by ONE picture and belongs to it."""
+    paper is enclosed by ONE picture and belongs to it.  And no warning
+    sentence is repeated in a stack.
+
+    Revision 3.1, rule A10: an item must not change how the piece itself is
+    read, so for the regions of the BASE of a stack the smallest size (G5) is
+    counted against the base alone and their kind (G7) is judged within the
+    base alone.  The base read alone is not known here, so the regions of the
+    base are held only to what follows from that whatever the base is (see
+    the notes at G5 and G7 below); ``check_piece_kept`` holds a stack against
+    the base read alone.  Regions of extras are measured against the whole
+    stack, as before."""
     opts = SketchOptions() if options is None else options
     assert isinstance(result, SketchAnalysis)
 
@@ -293,6 +336,9 @@ def check_guarantees(result, options: SketchOptions | None = None, extras=None) 
             assert rid is None or result.region(rid).layer == 0
     assert isinstance(result.warnings, tuple)
     assert all(isinstance(w, str) for w in result.warnings)
+    if extras:  # A9: a stack whose pictures give the same warning carries it once
+        twice = sorted({w for w in result.warnings if result.warnings.count(w) > 1})
+        assert not twice, f"A9: a warning sentence is repeated in a stack: {twice}"
     bg = result.background_color
     assert isinstance(bg, tuple) and len(bg) == 3
     assert all(isinstance(ch, int) and 0 <= ch <= 255 for ch in bg)
@@ -322,11 +368,21 @@ def check_guarantees(result, options: SketchOptions | None = None, extras=None) 
         assert blobs == 1, f"G4: region {r.id} is {blobs} separate blobs"
 
     # ---- G5 ----------------------------------------------------------------
+    # Rule A10: for the regions of the base of a stack the smallest size is
+    # counted against the base ALONE.  How much the base draws on its own is
+    # not known here, but it is never less than what is left of the base in the
+    # stack (covering and rubbing out only take away, A9), and a stack that was
+    # scaled down counts against the whole stack, which is larger still - so
+    # "what is left of the base" is a yardstick that never asks too much.
     silhouette = result.silhouette_area_px
+    stacked = bool(extras)
+    base_left = sum(r.area_px for r in result.regions if r.layer == 0)
     if n > 1:
         floor = max(4.0, opts.min_region_fraction * silhouette)
+        base_floor = max(4.0, opts.min_region_fraction * base_left)
         for r in result.regions:
-            assert r.area_px >= floor - 1e-9, f"G5: region {r.id} has {r.area_px} px, floor is {floor}"
+            least = base_floor if stacked and r.layer == 0 else floor
+            assert r.area_px >= least - 1e-9, f"G5: region {r.id} (drawing {r.layer}) has {r.area_px} px, the smallest allowed is {least}"
 
     # ---- G6 ----------------------------------------------------------------
     fills = [r for r in result.regions if r.kind is RegionKind.FILL]
@@ -336,23 +392,50 @@ def check_guarantees(result, options: SketchOptions | None = None, extras=None) 
     # OUTLINE first, then DETAIL = "not an outline, ``inside`` is set, less than
     # 15 % of the drawing", everything else FILL.  ``inside`` itself is checked
     # against the label map by the contract's own validator (rebuilt above).
+    #
+    # Rule A10: the kind of a region of the BASE of a stack is judged within
+    # the base alone - "a region of another picture lying next to them changes
+    # neither" - while ``inside`` and the size of the drawing are those of the
+    # stack.  So for the regions of the base only this much is held here:
+    #   * when every extra lies behind the base (nothing covers or rubs it) the
+    #     base is in the stack as it is on its own: its light-coloured outlines
+    #     still lie against other regions, its DETAIL regions are still inside
+    #     one, and a region inside another region OF THE BASE is DETAIL, not
+    #     FILL, when it is clearly less than 15 % of the base;
+    #   * with an item on top or a rubber, what is left of a region may look
+    #     different from the region that was judged: nothing of this is held,
+    #     except that a DETAIL region is under 15 % of the stack as well (the
+    #     stack is at least as large as the base unless something was rubbed).
+    behind_only = stacked and all(extra.under for extra in extras)
+    rubbed = stacked and any(extra.erase for extra in extras)
+    outline_of_an_extra = any(r.kind is RegionKind.OUTLINE and r.layer != 0 for r in result.regions)
     for r in result.regions:
         assert isinstance(r.kind, RegionKind)
+        of_base = stacked and r.layer == 0
         if r.kind is RegionKind.OUTLINE:
             assert r.inside is None, f"G7: OUTLINE region {r.id} has inside = {r.inside}"
             # a stroke that is not dark is an outline only when at least a third
             # of its edge lies against other regions.  "Dark" has no number in
             # the contract, so this is checked for clearly light colours only,
             # and with a little slack on the third.
-            if brightness(r.color) >= 170:
+            if brightness(r.color) >= 170 and (behind_only or not of_base):
                 share = edge_share(lab, r.id)
                 assert share >= 1 / 3 - 0.04, (
                     f"G7: light-coloured region {r.id} {r.color} is OUTLINE although only "
                     f"{share:.0%} of its edge lies against other regions"
                 )
         elif r.kind is RegionKind.DETAIL:
-            assert r.inside is not None, f"G7: DETAIL region {r.id} is not inside another region"
-            assert r.area_px <= 0.15 * silhouette + 1e-9, f"G7: DETAIL region {r.id} covers 15 % or more"
+            if behind_only or not of_base:
+                assert r.inside is not None, f"G7: DETAIL region {r.id} is not inside another region"
+            if not (of_base and rubbed):
+                assert r.area_px <= 0.15 * silhouette + 1e-9, f"G7: DETAIL region {r.id} covers 15 % or more"
+        elif of_base:
+            inside_the_base = r.inside is not None and result.region(r.inside).layer == 0
+            if behind_only and inside_the_base and not outline_of_an_extra:
+                assert r.area_px >= 0.13 * base_left, (
+                    f"G7 / A10: region {r.id} of the base lies inside region {r.inside} of the base and covers "
+                    f"{r.area_px / base_left:.1%} of the base, so it is DETAIL, not FILL"
+                )
         else:
             small = r.area_px < 0.15 * silhouette - 1e-9
             assert not (r.inside is not None and small), (
@@ -974,6 +1057,12 @@ def check_a8(result, alone, base_box, whole, options: SketchOptions | None = Non
       is drawn spans that raster but for a margin (a margin of up to four
       pixels on either side is accepted - the contract gives no number).
 
+    Rule A10 settles what G5 means on either side, and it is held here too:
+    when the stack clearly fits, no region of the base is smaller than G5
+    allows for the base ALONE and no region of an item smaller than it allows
+    for the whole stack; when it clearly does not fit, every region is held
+    against the whole stack.
+
     Not for stacks with a rubber: the contract does not say whether a rubber,
     or what it rubbed out, counts as "everything drawn"."""
     limit = stack_limit(options)
@@ -1004,6 +1093,16 @@ def check_a8(result, alone, base_box, whole, options: SketchOptions | None = Non
             f"A8: the stack was scaled down more than 'just enough to fit': what is drawn spans {spans} of the "
             f"{limit} working pixels allowed"
         )
+    if fits is not None and len(result.regions) > 1:
+        fraction = (SketchOptions() if options is None else options).min_region_fraction
+        of_stack = max(4.0, fraction * result.silhouette_area_px)
+        of_base = max(4.0, fraction * alone.silhouette_area_px) if fits else of_stack
+        for r in result.regions:
+            least = of_base if r.layer == 0 else of_stack
+            assert r.area_px >= least - 1e-9, (
+                f"G5 / A10: region {r.id} (drawing {r.layer}) has {r.area_px} px; in a stack that "
+                f"{'fits' if fits else 'was scaled down'} the smallest allowed is {least:.1f}"
+            )
     return fits
 
 
@@ -1541,6 +1640,163 @@ def opening_words(analyze, analyze_layers) -> set:
     return _OPENING_WORDS["words"]
 
 
+# --------------------------------------------------------------------------
+# Revision 3.1: the piece keeps its regions (rule A10); the rubber's reading
+# --------------------------------------------------------------------------
+def see_through(picture: np.ndarray, paper=WHITE, behind=(0, 0, 0)) -> np.ndarray:
+    """A crisp picture on a see-through sheet: the same picture as RGBA, with
+    everything of the paper's colour fully transparent - the paper inside a
+    closed outline too, as a painting program saves a drawing made on an empty
+    layer.  ``behind`` is the colour stored under the transparent pixels."""
+    drawn = (picture[:, :, :3].astype(np.int32) != np.asarray(paper[:3], dtype=np.int32)).any(axis=2)
+    sheet = np.dstack([picture[:, :, :3], np.where(drawn, 255, 0).astype(np.uint8)])
+    sheet[~drawn, :3] = behind
+    return sheet
+
+
+def small_parts_piece(mark: int = 6, paper=WHITE):
+    """A piece with small parts, on a 200 x 200 page:
+
+        body     green, 40 x 120 - slim: three times longer than thick, which
+                 is a "stroke" in the words of G7; standing on its own it is a
+                 solid shape (FILL)
+        arm      orange, 50 x 10, held out to the right: a coloured stroke of
+                 which only one short end lies against the body - a solid
+                 shape too (FILL)
+        eye      sky, ``mark`` x ``mark``, on the body (DETAIL)
+        button   yellow, ``mark`` x ``mark``, on the body (DETAIL)
+
+    Returns the picture and the facts: the box of each part and ``box``, the
+    box of everything drawn (left, top, right, bottom; right and bottom
+    exclusive), and a spot (x, y) in the middle of each part (``spots``)."""
+    img = canvas(200, 200, paper)
+    boxes = {
+        "body": (80, 40, 120, 160),
+        "arm": (120, 70, 170, 80),
+        "eye": (90, 54, 90 + mark, 54 + mark),
+        "button": (96, 108, 96 + mark, 108 + mark),
+    }
+    for name, color in (("body", GREEN), ("arm", ORANGE), ("eye", SKY), ("button", YELLOW)):
+        left, top, right, bottom = boxes[name]
+        put_rect(img, top, left, bottom, right, color)
+    spots = {name: ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2) for name, b in boxes.items()}
+    spots["body"] = (100, 140)  # (the middle of the body is clear of eye and button anyway; this is clear of the arm's row too)
+    return img, SimpleNamespace(box=(80, 40, 170, 160), boxes=boxes, spots=spots)
+
+
+def dotted_block(box, cols: int, rows: int, dot: int = 10, color=GREEN, dot_color=YELLOW, paper=WHITE, size=(200, 200)) -> np.ndarray:
+    """A block ``box`` = (left, top, right, bottom) with ``cols`` x ``rows``
+    square dots on it, each ``dot`` pixels wide and at least four pixels from
+    the next and from the block's edge: 1 + cols * rows areas of flat colour,
+    all dots of one colour.  ``size`` = (height, width) of the page."""
+    left, top, right, bottom = box
+    img = canvas(size[0], size[1], paper)
+    put_rect(img, top, left, bottom, right, color)
+    wide, high = (right - left) / cols, (bottom - top) / rows
+    assert min(wide, high) >= dot + 4, "the test's own arithmetic: the dots stand apart"
+    for i in range(rows):
+        for j in range(cols):
+            x, y = left + int(round((j + 0.5) * wide - dot / 2)), top + int(round((i + 0.5) * high - dot / 2))
+            put_rect(img, y, x, y + dot, x + dot, dot_color)
+    return img
+
+
+def cape_behind(base: np.ndarray, grow: float = 0.2, color=PURPLE, paper=None):
+    """A LARGE item behind a crisp piece: one solid block, larger than
+    everything the piece draws and sticking out all round - by ``grow`` times
+    the piece's longer side - put down ``under`` the piece.  (It is drawn at
+    half its size on a page as large as the piece's and put down twice as
+    large, so it may be wider than the canvas.)  Returns the layer, the box the
+    cape ends up in and the box of the piece's drawing, in canvas pixels."""
+    height, width = base.shape[:2]
+    left, top, right, bottom = base_box = drawn_box(base, paper)
+    out = 2 * max(1, int(round(grow * max(right - left, bottom - top) / 2)))
+    target = (left - out, top - out, right + out + (right - left) % 2, bottom + out + (bottom - top) % 2)
+    layer, there = block_at(target, color, canvas=(width, height), scale=2.0, under=True)
+    return layer, there, base_box
+
+
+def check_piece_kept(alone, result, base_box=None, above=(), options: SketchOptions | None = None) -> int:
+    """Rule A10 for a stack in which the base keeps its own resolution (the
+    stack fits the limit of A8): every region of the base read alone
+    (``alone`` = ``analyze(base, options)``) of which no pixel is covered or
+    rubbed out by an extra is in the stack ``result`` with exactly the same
+    pixels - moved by the raster's offset - the same colour and the same kind.
+    ``base_ids`` says which region of the stack it is.  Returns how many
+    regions were held to this.
+
+    ``above`` lists, in canvas pixels, the boxes of what the extras that lie
+    ABOVE the base draw - items on top and rubbers - with ``base_box``, the box
+    of the base's drawing on its canvas.  A region of the base that reaches
+    into one of them, or comes within two working pixels of it, may be covered
+    or rubbed: it is left to A4.  Extras that lie ``under`` the base cover
+    nothing of it and are not listed.
+
+    * "moved by the raster's offset": ONE offset for all regions.  It is read
+      off the regions themselves (what most of them moved by) - the box of the
+      base would do as well, but that is promised to two pixels only (A8);
+    * "the same colour": every channel within 3, the tolerance G12 uses for
+      "the colours of the picture" - the same pixels of the same picture were
+      read, so no more than rounding can differ;
+    * the smallest size of G5 is counted against the base alone: no region of
+      the base in the stack is smaller than G5 allows for ``alone``;
+    * when nothing lies above the base, the base has as many drawn pixels in
+      the stack as on its own (A9: no more; A10: no fewer)."""
+    opts = SketchOptions() if options is None else options
+    assert len(result.base_ids) == len(alone.regions), "A4: one entry per region of the base read alone"
+    reach = np.zeros(alone.labels.shape, dtype=bool)  # where an extra may cover or rub the base
+    for box in above:
+        assert base_box is not None, "the test's own arithmetic: the box of the base's drawing is needed"
+        c0, r0 = raster_spot(alone, base_box, box[0], box[1])
+        c1, r1 = raster_spot(alone, base_box, box[2], box[3])
+        rows = slice(max(0, int(math.floor(r0)) - 2), max(0, int(math.ceil(r1)) + 2))
+        cols = slice(max(0, int(math.floor(c0)) - 2), max(0, int(math.ceil(c1)) + 2))
+        reach[rows, cols] = True
+    held = [r for r in alone.regions if not reach[alone.labels == r.id].any()]
+
+    def told(r) -> str:
+        return f"region {r.id} of the piece ({r.kind.value}, {r.color}, {r.area_px} px)"
+
+    # which region of the stack each one is, and by how much it moved
+    moved = []
+    for old in held:
+        new_id = result.base_ids[old.id - 1]
+        assert new_id is not None, f"A10: {told(old)} is not covered or rubbed by any extra, yet it is gone from the stack"
+        new = result.region(new_id)
+        assert new.layer == 0, f"A4: the successor of {told(old)} is not a region of the base"
+        moved.append((new.bbox[0] - old.bbox[0], new.bbox[1] - old.bbox[1]))
+    if held:
+        offset = max(set(moved), key=lambda step: (moved.count(step), -moved.index(step)))
+        d_col, d_row = offset
+        for old in held:
+            new = result.region(result.base_ids[old.id - 1])
+            before = np.argwhere(alone.labels == old.id) + np.array([d_row, d_col])
+            after = np.argwhere(result.labels == new.id)
+            same = before.shape == after.shape and np.array_equal(before, after)
+            assert same, (
+                f"A10: {told(old)}, which no extra covers or rubs, does not have the same pixels in the stack: there it is "
+                f"region {new.id} with {new.area_px} px in the box {new.bbox}, on its own it has the box {old.bbox} "
+                f"(the regions of the piece moved by {offset})"
+            )
+            assert new.kind is old.kind, f"A10 / G7: {told(old)} is {new.kind.value} in the stack although no extra covers or rubs it"
+            assert same_colour(new.color, old.color), f"A10: {told(old)} has the colour {new.color} in the stack"
+    if len(result.regions) > 1:
+        least = max(4.0, opts.min_region_fraction * alone.silhouette_area_px)
+        for r in result.regions:
+            if r.layer == 0:
+                assert r.area_px >= least - 1e-9, (
+                    f"G5 / A10: region {r.id} of the base has {r.area_px} px; counted against the base alone the smallest allowed is {least:.1f}"
+                )
+    if not above:
+        drawn = sum(r.area_px for r in result.regions if r.layer == 0)
+        assert drawn == alone.silhouette_area_px and len(held) == len(alone.regions), (
+            f"A9 / A10: nothing lies above the base, which draws {alone.silhouette_area_px} pixels on its own - "
+            f"in the stack it has {drawn}"
+        )
+        assert sum(1 for r in result.regions if r.layer == 0) == len(alone.regions), "A10: the base has other regions than on its own"
+    return len(held)
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _hypothesis_files_stay_in_tmp(tmp_path_factory):
     """Hypothesis keeps small cache files; send them to pytest's temp folder
@@ -1637,4 +1893,9 @@ def kit() -> SimpleNamespace:
         paper_in=paper_in,
         check_paper_between=check_paper_between,
         opening_words=opening_words,
+        see_through=see_through,
+        small_parts_piece=small_parts_piece,
+        dotted_block=dotted_block,
+        cape_behind=cape_behind,
+        check_piece_kept=check_piece_kept,
     )

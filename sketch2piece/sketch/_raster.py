@@ -74,6 +74,10 @@ class Raster:
     inner: tuple[int, int, int, int]
     """(left, top, columns, rows): the part of the raster the drawing was
     scaled onto - everything but the margin."""
+    crowded: tuple[tuple[int, bool], ...] = ()
+    """Only from ``to_frame`` with ``base``: the extra drawings that could
+    not keep a part of theirs because the stack had too many regions, each
+    with a yes/no: did such a part touch anything else?"""
 
     @property
     def shown(self) -> float:
@@ -212,6 +216,8 @@ def to_frame(
     half_alone: np.ndarray | None = None,
     papers: dict[int, int] | None = None,
     barred: np.ndarray | None = None,
+    base: np.ndarray | None = None,
+    floor: float | None = None,
 ) -> Raster | None:
     """Number the regions of a sheet that is already laid out on its working
     grid (a stack of drawings, rule A8): working pixel (r, c) is the block of
@@ -245,6 +251,24 @@ def to_frame(
         barred      optional (rows, cols) bool: working pixels where
                     something was rubbed out - background there is never
                     closed off
+        base        optional, for a stack whose base keeps its own regions
+                    (rule A10): (rows, cols) int64, the base's own reading
+                    on this working grid - one colour number of its own for
+                    every region of that reading (the numbers ``settle``
+                    puts in), -1 where the base has no drawing.  A region
+                    that still has every one of its working pixels comes out
+                    exactly as it is - whatever lies next to it.  And the
+                    base's regions take over nothing of another drawing:
+                    where a part of another drawing is too small to stay and
+                    is left out, the base shows again as far as it has
+                    drawing there (and nothing was rubbed out there), and
+                    the rest becomes background.
+        floor       with ``base``: the smallest size a region of the base
+                    may have (the one it has when the base is read on its
+                    own); the other drawings' regions are measured against
+                    the whole stack.  When there are too many regions, those
+                    of the other drawings are given up first (see
+                    ``Raster.crowded``).
 
     Output
         The Raster - its outermost rows and columns are always background -
@@ -261,7 +285,30 @@ def to_frame(
         return None
     if papers and sheet.groups:
         cells = _close_alone(cells, sheet.groups, papers, barred)
-    seg = segment(cells, len(sheet.shades), fraction, list(sheet.groups) if sheet.groups else None, smooth=False)
+    groups = list(sheet.groups) if sheet.groups else None
+    crowded: dict[int, bool] = {}
+    if base is None or floor is None or groups is None:
+        seg = segment(cells, len(sheet.shades), fraction, groups, smooth=False)
+    else:
+        colours = len(sheet.shades)
+        of_other = np.asarray(groups, dtype=np.int64) != 0
+        whole = np.bincount(base[base >= 0], minlength=colours)  # the size of every region of the base
+        while True:
+            sizes = np.bincount(cells[cells >= 0], minlength=colours)
+            keep = set(np.flatnonzero((whole > 0) & (sizes == whole)).tolist())
+            seg = segment(cells, colours, fraction, groups, smooth=False, floor=floor, keep=keep)
+            for picture, touched in seg.crowded:  # in whichever round it happened
+                crowded[picture] = crowded.get(picture, False) or touched
+            # what was left out of another drawing: the base shows again
+            # there.  Every round takes working pixels from the other
+            # drawings and gives them none, so this ends.
+            gone = (seg.labels == 0) & (base >= 0) & (cells >= 0)
+            gone &= of_other[np.maximum(cells, 0)]
+            if barred is not None:
+                gone &= ~barred
+            if not gone.any():
+                break
+            cells = np.where(gone, base, cells)
     rows, cols = seg.labels.shape
     box = bounding_box(seg.labels > 0)
     assert box is not None
@@ -276,6 +323,7 @@ def to_frame(
         sy=sy,
         across=float(max((box[2] - box[0] + 1) * sx, (box[3] - box[1] + 1) * sy)),
         inner=(1, 1, cols - 2, rows - 2),
+        crowded=tuple(sorted(crowded.items())),
     )
 
 

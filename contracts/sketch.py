@@ -50,6 +50,7 @@ __all__ = [
     "MAX_REGIONS",
     "MIN_RASTER",
     "MAX_RASTER",
+    "STACK_GROW",
     "MAX_PICTURE_SCALE",
     "MAX_LAYERS",
     "RegionKind",
@@ -70,6 +71,11 @@ MAX_REGIONS = 32
 
 MIN_RASTER = 8
 MAX_RASTER = 512
+
+STACK_GROW = 2
+"""How many times larger than ``work_size`` the raster of a stack of drawings
+may become, so that a piece keeps its own detail while it wears items that
+stick out (rule A8 of ``analyze_layers``)."""
 """Allowed width/height (in pixels) of the working region map."""
 
 MAX_PICTURE_SCALE = 4
@@ -582,8 +588,9 @@ class SketchLayer(ContractModel):
     held out beside the piece, a hat above it): nothing is cut off and the
     raster simply covers everything that was drawn.  The limits of ``x``,
     ``y`` and ``scale`` below are the only limits on how far out that can
-    be.  Because the whole stack has to fit the working size (G1), a piece
-    with an item far outside its picture is read at a coarser resolution.
+    be.  The piece itself keeps its detail while it wears items (rule A8);
+    only an item very far outside, or a very large one, makes everything be
+    read coarser, and a warning then says so.
     """
 
     source: Any
@@ -764,8 +771,9 @@ class SketchAnalyzer(Protocol):
             below it wherever it has drawing (that spot becomes paper) and
             shows nothing itself.  The stack is then analysed as ONE drawing.
 
-        Output - a SketchAnalysis that keeps G1-G13 (reading "the drawing" as
-        the whole stack) and also:
+        Output - a SketchAnalysis that keeps G3-G13 (reading "the drawing" as
+        the whole stack; for G12 the reduction k is counted in the base
+        picture's pixels), G1 and G2 in the form rule A8 gives them, and also:
             A1  NO EXTRAS, NO DIFFERENCE.  With ``extras`` empty the result is
                 that of ``analyze(base, options)`` - the same label map,
                 regions, colours, picture and warnings - with the two
@@ -800,6 +808,25 @@ class SketchAnalyzer(Protocol):
                 below the base picture is kept and shown there (see
                 :class:`SketchLayer`).
             A7  Same inputs give the identical result.
+            A8  THE PIECE KEEPS ITS DETAIL.  Putting an item on a piece must
+                not make the piece itself coarser.  So the base drawing is
+                read at the same resolution as on its own, and the raster
+                GROWS to hold whatever sticks out - up to
+                ``min(MAX_RASTER, STACK_GROW * work_size)`` on a side, which
+                is the limit that replaces G1 for a stack:
+                  * when everything drawn, at the base's own resolution,
+                    fits that limit, the base's box ``layer_boxes[0]`` is as
+                    wide and as high - each within 2 working pixels - as
+                    ``silhouette_bbox`` of ``analyze(base, options)``;
+                  * only when it does not fit is the whole stack scaled down
+                    together, just enough to fit (the longer side of the
+                    raster is then within 6 pixels of the limit), and a
+                    warning says that the piece is read coarser because an
+                    item lies far outside it or is very large.
+                As in G2 there is always a background margin: no drawn pixel
+                lies on the outermost row or column of the raster.  (G2's
+                "fills the raster" speaks of a single drawing; for a stack
+                this rule takes its place.)
 
         Errors
             SketchInputError  everything ``analyze`` refuses, for ``base`` and

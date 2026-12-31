@@ -190,6 +190,7 @@ them 1.5 to 4.5 out of 5.
 | The server marks every piece folder as its own and, when it starts, removes folders of pieces that were never finished | A piece being made when the server was killed left its folder - with the player's drawing - on disk for good |
 | The Blender hand-off clears its own temporary folders older than two hours before each job | A job killed outright cannot tidy up after itself |
 | A warning when the word "pawn" could not be followed; an explicit "no base" / "square base" in the description beats a model's answer | Someone who typed it should know why, and a weak model must not overrule the player's own words |
+| A piece keeps its own detail while it wears items: the working picture grows (up to twice the working size) instead of the piece being squeezed to make room | A sword held beside a piece made the piece itself about a quarter coarser, and small areas could change character |
 | `prompt --questions basic`; one rule for an item's default name on the command line and in the client | The short question could not be written out by hand; the two default names differed for awkward file names |
 | Items: new `items` module, stacked drawings in `sketch`, outfit in `pipeline`, three item requests in `server` and `client` | User wants to add, remove and modify armour, weapons and other items during the game |
 | The server keeps the uploaded drawings with the piece (privately) | A piece can only be rebuilt with different items from its drawings |

@@ -275,7 +275,10 @@ def _build_parser() -> _Parser:
         f"    {PROG} build --sketch knight.png --item sword.png,placement=beside,x=0.85,y=0.45,scale=0.5,rotate=30\n"
         "\n"
         "  settings:\n"
-        "    id=NAME            the item's name (default: the picture's file name)\n"
+        "    id=NAME            the item's name: letters, digits, '-' and '_', at most 40\n"
+        "                       (default: the picture's file name without its ending,\n"
+        "                       other characters turned into '_'; \"item\" if nothing\n"
+        "                       usable is left)\n"
         "    placement=WORD     front (default) | beside | behind | painted | erase\n"
         "                       front = lies on the piece (shield, mask); beside = joined\n"
         "                       on at its edge (sword held out, hat); behind = only what\n"
@@ -387,6 +390,12 @@ def _build_parser() -> _Parser:
         f"  {PROG} build --sketch FILE --model file --response ANSWER_FILE",
     )
     _add_sketch_arguments(prompt)
+    prompt.add_argument(
+        "--questions", default=None, type=_lower, choices=("full", "basic"),
+        help="which question to write: full = about every part of the drawing (default); "
+        "basic = the short one, only three multiple-choice questions (style, thickness, base) - "
+        "for a very small model",
+    )
 
     check = commands.add_parser(
         "check",
@@ -414,14 +423,15 @@ def _path_option(value: str, option: str) -> Path:
     return Path(value)
 
 
-def _clean_name(stem: str, limit: int) -> str:
+def _clean_name(stem: str, limit: int, fallback: str) -> str:
     """A file name's stem turned into a safe name of at most ``limit`` characters.
 
-    Every character that is not a letter, digit, '-' or '_' is replaced by
-    '_', leading '_' / '-' are dropped and the rest is cut to ``limit``.  A
-    result the name rule still refuses - a Windows device name such as
-    ``con`` or ``NUL`` - gets a '_' added (``con_``).  "piece" if nothing
-    usable is left.  The result always passes
+    Every character that is not a letter (A-Z, a-z), digit, '-' or '_' is
+    replaced by '_', then any '_' and '-' at the start are dropped, then the
+    rest is cut to ``limit``.  ``fallback`` if nothing usable is left (an
+    empty stem, or one made only of other characters, '_' and '-').  A result
+    the name rule still refuses - a Windows device name such as ``con`` or
+    ``NUL`` - gets a '_' added (``con_``).  The result always passes
     ``contracts.common.is_safe_name``.
     """
     from contracts.common import is_safe_name
@@ -433,21 +443,38 @@ def _clean_name(stem: str, limit: int) -> str:
         padded = cleaned[: limit - 1] + "_"
         if is_safe_name(padded):
             return padded
-    return "piece"
+    return fallback
 
 
 def _default_name(sketch: Path) -> str:
     """The piece's name when ``--name`` is not given: the sketch's file name
-    without extension, cleaned by :func:`_clean_name` and cut to 64 characters."""
-    return _clean_name(sketch.stem, 64)
+    without extension, cleaned by :func:`_clean_name` and cut to 64
+    characters; "piece" if nothing usable is left."""
+    return _clean_name(sketch.stem, 64, "piece")
+
+
+def _default_item_id(picture: Path) -> str:
+    """An item's id when its SPEC gives none - the same rule as the client's:
+    the picture's file name without ending, cleaned by :func:`_clean_name`
+    and cut to 40 characters; "item" if nothing usable is left."""
+    from contracts.items import MAX_ITEM_ID_CHARS
+
+    return _clean_name(picture.stem, MAX_ITEM_ID_CHARS, "item")
 
 
 # --------------------------------------------------------------------------
 # --item SPEC
 # --------------------------------------------------------------------------
 def _item_problem(spec: str, text: str) -> _InputProblem:
-    """An _InputProblem that says which ``--item`` it is about."""
-    return _InputProblem(f"--item {one_line(spec, 80)}: {text}")
+    """An _InputProblem that says which ``--item`` it is about.
+
+    A long SPEC is shortened from the front: its end - the file name and the
+    settings - is what tells one ``--item`` from another.
+    """
+    shown = one_line(spec, 4000)
+    if len(shown) > 80:
+        shown = "..." + shown[-77:]
+    return _InputProblem(f"--item {shown}: {text}")
 
 
 def _parse_item(spec: str) -> tuple[dict[str, Any], Path]:
@@ -544,7 +571,7 @@ def _parse_item(spec: str) -> tuple[dict[str, Any], Path]:
                 raise _item_problem(spec, f"{name} should be one of {', '.join(words)} (found '{shown}').")
             fields[name] = value.lower()
     if "id" not in fields:
-        fields["id"] = _clean_name(picture.stem, MAX_ITEM_ID_CHARS)
+        fields["id"] = _default_item_id(picture)
 
     try:
         is_file, is_folder = os.path.isfile(picture), os.path.isdir(picture)
@@ -723,6 +750,17 @@ def _make_request(args: argparse.Namespace, *, for_build: bool) -> Any:
             fields["blender_path"] = _path_option(args.blender_path, "--blender-path")
         if args.item:
             fields["outfit"], fields["item_pictures"] = _parse_items(args.item)
+    elif args.questions is not None:
+        # ``prompt`` asks no model; of the model settings only the choice of
+        # question matters, and it is written out exactly as a build would.
+        from contracts.interpret import ModelConfig
+
+        try:
+            fields["model"] = ModelConfig(questions=args.questions)
+        except ValidationError as exc:
+            raise _InputProblem(
+                _sentence("Unusable value: " + explain_validation(exc, labels=_MODEL_OPTIONS))
+            ) from None
     try:
         return BuildRequest(**fields)
     except ValidationError as exc:
@@ -1064,10 +1102,22 @@ def _cmd_prompt(args: argparse.Namespace) -> int:
     _say("Files written:")
     _print_files(report.files, report.out_dir)
     _say()
+    # The full question is the default and is not mentioned; any shorter one is,
+    # and is carried into the suggested build so its prompt.txt shows the same.
+    asked = getattr(getattr(request.model, "questions", None), "value", "full")
+    same_question = "" if asked == "full" else f" --questions {asked}"
+    if same_question:
+        _say(
+            f"This is the short question (--questions {asked}): the model is asked for three "
+            "multiple-choice answers only - style, thickness and base."
+        )
+        _say()
     _say("No model was asked. To use a model by hand: give it the text in prompt.txt")
     _say("(and the picture regions.png if it can see pictures), save its answer in a")
     _say("text file, then run:")
-    _say(f"  {PROG} build --sketch {_quoted(request.sketch)} --model file --response ANSWER_FILE")
+    _say(
+        f"  {PROG} build --sketch {_quoted(request.sketch)} --model file --response ANSWER_FILE{same_question}"
+    )
     return 0
 
 

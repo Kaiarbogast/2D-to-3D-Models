@@ -42,7 +42,10 @@ from contracts.interpret import (
 from contracts.items import OUTFIT_FILE, Item, ItemsInputError, Outfit, Placement
 from contracts.pipeline import (
     BASE_RECIPE_FILE,
+    PROMPT_FILE,
+    REGIONS_FILE,
     REPORT_FILE,
+    SCHEMA_FILE,
     BlenderMode,
     BuildReport,
     BuildRequest,
@@ -739,3 +742,88 @@ def test_property_main_real_sketch_with_any_options_returns_0_1_or_2(kit, sketch
         assert run.err.strip(), "a refused command must say why on standard error"
         if invalid:
             assert run.code == 2, f"an invalid value for {invalid} must give 2, not {run.code}: {argv!r}"
+
+
+# --------------------------------------------------------------------------
+# main - "prompt --questions" (revision 3.1)
+# --------------------------------------------------------------------------
+@REAL_RUNS
+@given(value=st.one_of(st.sampled_from(["full", "basic", "full", "basic"]), _values),
+       words=st.text(alphabet=st.characters(blacklist_categories=("Cc", "Cs")), max_size=60).filter(lambda s: not s.startswith("-")))
+@example(value="basic", words="")
+@example(value="full", words="a dragon")
+@example(value="maybe", words="a dragon")
+@example(value="", words="a dragon")
+def test_property_main_prompt_with_any_questions_value(kit, sketch_file, tmp_path, value, words):
+    """``prompt --questions X``: the short question for ``basic``, the full
+    one for ``full``, and 2 - nothing else - for anything else."""
+    out = fresh(tmp_path) / "question"
+    argv = ["prompt", "--sketch", str(sketch_file), "--work-size", "32", "--desc", words, "--out", str(out),
+            "--questions", value]
+    run = call_main(kit, argv)
+    if value in ("full", "basic"):
+        assert run.code == 0, f"main({argv!r}) returned {run.code}: {run.err[-300:]}"
+        for name in (PROMPT_FILE, REGIONS_FILE, SCHEMA_FILE):
+            assert (out / name).is_file() and (out / name).stat().st_size > 0, name
+        schema = json.loads((out / SCHEMA_FILE).read_bytes().decode("utf-8-sig"))
+        wanted = {"style", "thickness", "base"} if value == "basic" else {"subject", "style", "thickness", "base", "back", "parts"}
+        assert set(schema["properties"]) == wanted
+    elif value.strip().lower() not in ("full", "basic"):  # (another spelling of the two words is not judged)
+        assert run.code == 2, f"--questions {value!r} must give 2, not {run.code}"
+        assert run.err.strip(), "a refused command must say why on standard error"
+
+
+# --------------------------------------------------------------------------
+# main - the id of an item that was given none (revision 3.1)
+# --------------------------------------------------------------------------
+_ID_CHARACTERS = frozenset(string.ascii_letters + string.digits + "-_")
+
+
+def default_id_by_the_book(file_name: str) -> str:
+    """contracts/pipeline.py, ``--item``: "the file name without ending, with
+    every character that is not a letter, digit, '-' or '_' replaced by '_',
+    any '_' and '-' at the start dropped, and cut to 40 characters; "item" if
+    nothing usable is left"."""
+    stem = Path(file_name).stem
+    cleaned = "".join(ch if ch in _ID_CHARACTERS else "_" for ch in stem).lstrip("_-")
+    return cleaned[:40] or "item"
+
+
+# What people put into file names - everything a file name may hold on every
+# operating system, except the comma and '=' that separate an item's settings.
+_FILE_NAME_CHARACTERS = (
+    string.ascii_letters + string.digits + "____----    ...()[]{}!#$%&'+;@^~`"
+    + "\u00e9\u00fc\u00df\u00f1\u00c5\u0436\u0434\u5263\u30c9\u30e9\u03b1"
+)
+file_stems = st.text(alphabet=_FILE_NAME_CHARACTERS, min_size=1, max_size=64).filter(
+    lambda stem: stem.strip(".") != ""  # (what the "ending" of a name made of dots is, is not for us to judge)
+    and stem.split(".")[0].strip().upper() not in RESERVED_NAMES  # CON.png, nul.png ... are not files on Windows
+)
+
+
+@REAL_RUNS
+@given(stems=st.lists(file_stems, min_size=1, max_size=8,
+                      unique_by=(lambda stem: default_id_by_the_book(stem + ".png").lower(), lambda stem: stem.lower())))
+@example(stems=["_sword", "---", "my sword", "my.best.sword", "s" * 60])
+@example(stems=["__" + "k" * 58, "-" * 50 + "x", " ", "(1", "0"])
+def test_property_main_default_item_ids_follow_the_rule(kit, sketch_file, item_files, tmp_path, stems):
+    """Whatever the item pictures are called: each item that was given no id
+    gets exactly the id the rule makes from its file name - an id an item can
+    have - and the piece is built."""
+    case = fresh(tmp_path)
+    picture_bytes = item_files["sword"].read_bytes()
+    argv = ["build", "--sketch", str(sketch_file), "--work-size", "32", "--sprites", "0", "--blender", "off",
+            "--formats", "glb", "--out", str(case / "piece")]
+    wanted = []
+    for stem in stems:
+        picture = case / "items" / f"{stem}.png"
+        picture.parent.mkdir(parents=True, exist_ok=True)
+        picture.write_bytes(picture_bytes)
+        argv += ["--item", f"{picture},hidden=true"]
+        wanted.append(default_id_by_the_book(picture.name))
+    run = call_main(kit, argv)
+    assert run.code == 0, f"main returned {run.code} for the item pictures {stems!r}: {run.err[-300:]}"
+    worn = Outfit.model_validate_json((case / "piece" / OUTFIT_FILE).read_bytes())
+    assert [item.id for item in worn.items] == wanted, stems
+    for item in worn.items:
+        assert 1 <= len(item.id) <= 40 and item.id[0] in string.ascii_letters + string.digits

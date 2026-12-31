@@ -29,6 +29,7 @@ import os
 import socket
 import stat
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -950,7 +951,14 @@ def start_model_server(reply: str) -> SimpleNamespace:
 def blender_free_env(monkeypatch, tmp_path_factory):
     """Every test runs on a computer "without Blender" and in an empty
     current folder: no test may find, let alone start, a real Blender, and
-    nothing a faulty module writes "here" can land in the project."""
+    nothing a faulty module writes "here" can land in the project.
+
+    It also runs with a TEMPORARY DIRECTORY OF ITS OWN (``temp``): before it
+    starts Blender the tool clears old leftovers of its own out of "the
+    system's temporary directory" (contracts/blender.py, F6), and no test may
+    count or remove anything in the user's real one.  The variables TMPDIR,
+    TEMP and TMP and Python's ``tempfile.tempdir`` all point at the empty
+    folder, for the test and for every program it starts."""
     root = tmp_path_factory.mktemp("no_blender_here")
     folders = SimpleNamespace(
         path_dir=root / "on_path",
@@ -959,9 +967,13 @@ def blender_free_env(monkeypatch, tmp_path_factory):
         local_app_data=root / "LocalAppData",
         home=root / "home",
         cwd=root / "current_folder",
+        temp=root / "temp",
     )
     for folder in vars(folders).values():
         folder.mkdir()
+    for variable in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(variable, str(folders.temp))
+    monkeypatch.setattr(tempfile, "tempdir", str(folders.temp))
     monkeypatch.chdir(folders.cwd)
     monkeypatch.delenv(BLENDER_ENV_VAR, raising=False)
     monkeypatch.setenv("PATH", str(folders.path_dir))

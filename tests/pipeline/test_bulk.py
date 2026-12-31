@@ -12,6 +12,8 @@ accepts:
 * drawings as PNG, JPEG, BMP, GIF and WebP files (real runs through ``main``)
   - the piece's own drawing and the drawings of the items it wears
 * the description typed on the command line and read from a text file
+* item pictures under the file names people really use - five languages,
+  blanks, dots, brackets - and the id each item gets from its file name
 
 Faker and ``random`` are seeded, so every run uses the same data.
 """
@@ -21,6 +23,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import string
 from pathlib import Path
 
 import pytest
@@ -534,3 +537,73 @@ def test_bulk_cli_item_specs_that_cannot_be_understood_never_build(kit, sketch_f
         assert TRACEBACK not in run.out + run.err
         assert run.err.strip(), f"--item {spec!r}: nothing was explained on standard error"
         assert not (out / "little_figure.glb").exists(), f"--item {spec!r}: a piece was built"
+
+
+# --------------------------------------------------------------------------
+# the real command line - the id an item gets from its file name (revision 3.1)
+# --------------------------------------------------------------------------
+_ID_CHARACTERS = frozenset(string.ascii_letters + string.digits + "-_")
+_FORBIDDEN_IN_ITEM_FILE_NAMES = re.compile(r'[<>:"/\\|?*,=\x00-\x1f]')
+
+
+def default_id_by_the_book(file_name: str) -> str:
+    """The rule of contracts/pipeline.py for an ``--item`` without ``id=``."""
+    stem = Path(file_name).stem  # the file name without ending
+    cleaned = "".join(ch if ch in _ID_CHARACTERS else "_" for ch in stem)  # all but letter, digit, '-', '_' -> '_'
+    cleaned = cleaned.lstrip("_-")  # any '_' and '-' at the start dropped
+    return cleaned[:40] or "item"  # cut to 40 characters; "item" if nothing usable is left
+
+
+def item_file_name(fake: Faker, index: int) -> str:
+    """A file name as a player might give an item picture."""
+    locale = LOCALES[index % len(LOCALES)]
+    words = (
+        fake[locale].name(),                                  # "Jürgen Müller", "山田 太郎", "Иван Петров"
+        fake[locale].street_name(),
+        fake[locale].company(),
+        fake["en_US"].file_name(extension="")[:-1] or "file",  # "report" - a plain word
+        fake[locale].catch_phrase() if locale == "en_US" else fake[locale].city(),
+        f"{fake['en_US'].word()}.{fake['en_US'].word()} ({index})",
+        f"_{fake['en_US'].word()}-{fake['en_US'].word()}_",
+        f"{fake[locale].first_name()}'s {fake['en_US'].word()} #{index}",
+    )[index % 8]
+    name = _FORBIDDEN_IN_ITEM_FILE_NAMES.sub(" ", words).strip(" .") or "picture"
+    return f"{name}.png"
+
+
+def test_bulk_cli_default_item_ids_for_file_names_people_really_use(kit, sketch_file, item_files, tmp_path, fake):
+    """96 item pictures with Faker-made names from five languages, twelve to a
+    piece (the most a piece can wear): every item gets exactly the id the
+    rule makes from its file name."""
+    picture_bytes = item_files["sword"].read_bytes()
+    seen_kinds = set()
+    for piece in range(8):
+        argv = ["build", "--sketch", str(sketch_file), "--work-size", "32", "--sprites", "0", "--blender", "off",
+                "--formats", "glb", "--out", str(tmp_path / "pieces" / f"{piece}")]
+        names, wanted = [], []
+        for k in range(12):
+            index = piece * 12 + k
+            file_name = item_file_name(fake, index)
+            expected = default_id_by_the_book(file_name)
+            if expected.lower() in {w.lower() for w in wanted} or file_name.lower() in {n.lower() for n in names}:
+                # two pictures of one piece must not end up with the same id: number this one
+                file_name = f"{index} {file_name}"
+                expected = default_id_by_the_book(file_name)
+            picture = tmp_path / "items" / f"{piece}" / file_name
+            picture.parent.mkdir(parents=True, exist_ok=True)
+            picture.write_bytes(picture_bytes)
+            names.append(file_name)
+            wanted.append(expected)
+            argv += ["--item", f"{picture},hidden=true"]
+            seen_kinds.add("item" if expected == "item" else "cut" if len(Path(file_name).stem) > 40 else
+                           "changed" if expected != Path(file_name).stem else "as it is")
+        assert len({w.lower() for w in wanted}) == 12, wanted
+        run = kit.run_cli(argv)
+        assert run.error is None and run.code == 0, f"piece {piece}: {run.code} {run.error!r} {run.err[-300:]} {names}"
+        assert TRACEBACK not in run.out + run.err
+        outfit = Outfit.model_validate_json((tmp_path / "pieces" / f"{piece}" / OUTFIT_FILE).read_bytes())
+        got = [item.id for item in outfit.items]
+        wrong = [f"{name!r}: got {g!r}, the rule gives {w!r}" for name, g, w in zip(names, got, wanted) if g != w]
+        assert got == wanted, "; ".join(wrong)
+    # the data really covered names that stay, names that change and names that need the fallback
+    assert {"as it is", "changed"} <= seen_kinds, seen_kinds

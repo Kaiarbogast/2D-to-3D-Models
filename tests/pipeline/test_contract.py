@@ -15,7 +15,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import string
 import sys
+import tempfile
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +28,8 @@ from PIL import Image
 from pydantic import ValidationError
 
 from contracts.blender import (
+    STALE_TEMP_HOURS,
+    TEMP_PREFIX,
     BlenderError,
     BlenderInputError,
     BlenderNotFoundError,
@@ -2349,6 +2354,73 @@ class TestMainPrompt:
         assert (question / SCHEMA_FILE).read_bytes() == (out / SCHEMA_FILE).read_bytes()
         assert (question / REGIONS_FILE).read_bytes() == (out / REGIONS_FILE).read_bytes()
 
+    # ---- --questions (revision 3.1: the "prompt" command takes it too) ----
+    @staticmethod
+    def ask(sketch, out, *extra) -> list[str]:
+        return ["prompt", "--sketch", str(sketch), "--out", str(out), "--work-size", "32", "--desc", "a round thing",
+                *extra]
+
+    def test_main_prompt_help_names_questions(self, kit):
+        run = kit.run_cli(["prompt", "--help"])
+        finished(run, 0)
+        assert "--questions" in run.out + run.err, "--questions is missing from the help of 'prompt'"
+
+    def test_main_prompt_questions_basic_writes_the_short_question(self, kit, sketch_file, tmp_path):
+        out = tmp_path / "question"
+        run = kit.run_cli(self.ask(sketch_file, out, "--questions", "basic"))
+        finished(run, 0)
+        for name in (PROMPT_FILE, REGIONS_FILE, SCHEMA_FILE):
+            assert (out / name).is_file() and (out / name).stat().st_size > 0, name
+        # the answer format has exactly the three entries of the short question
+        assert asked(out) == SHORT_QUESTION
+        schema = json.loads(kit.read_text(out / SCHEMA_FILE))
+        assert sorted(schema["required"]) == ["base", "style", "thickness"]
+        assert kit.contains_text(out / PROMPT_FILE, "a round thing")
+        assert (out / REGIONS_FILE).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        names = [p.name for p in out.iterdir()]
+        assert not any(name.endswith(MODEL_EXTENSIONS) for name in names), names
+        assert RESPONSE_FILE not in names
+
+    def test_main_prompt_questions_full_is_the_default_and_changes_nothing(self, kit, sketch_file, tmp_path):
+        plain, full = tmp_path / "plain", tmp_path / "full"
+        finished(kit.run_cli(self.ask(sketch_file, plain)), 0)
+        finished(kit.run_cli(self.ask(sketch_file, full, "--questions", "full")), 0)
+        assert asked(plain) == asked(full) == FULL_QUESTION
+        for name in (PROMPT_FILE, SCHEMA_FILE, REGIONS_FILE):
+            assert (plain / name).read_bytes() == (full / name).read_bytes(), name
+
+    def test_main_prompt_questions_basic_is_another_question_about_the_same_picture(self, kit, sketch_file, tmp_path):
+        full, basic = tmp_path / "full", tmp_path / "basic"
+        finished(kit.run_cli(self.ask(sketch_file, full)), 0)
+        finished(kit.run_cli(self.ask(sketch_file, basic, "--questions", "basic")), 0)
+        assert asked(full) == FULL_QUESTION and asked(basic) == SHORT_QUESTION
+        assert (full / SCHEMA_FILE).read_bytes() != (basic / SCHEMA_FILE).read_bytes()
+        assert (full / REGIONS_FILE).read_bytes() == (basic / REGIONS_FILE).read_bytes()
+
+    def test_main_prompt_questions_basic_then_build_with_the_answer(self, kit, sketch_file, tmp_path):
+        """The use the option is there for: write the short question out, put
+        it to a model by hand, build with what it answered."""
+        question = tmp_path / "question"
+        finished(kit.run_cli(self.ask(sketch_file, question, "--questions", "basic")), 0)
+        answer = tmp_path / "answer.txt"
+        answer.write_text('{"style": "token", "thickness": "thin", "base": "square"}', encoding="utf-8")
+        out = tmp_path / "built"
+        finished(kit.run_cli(build(sketch_file, out, "--blender", "off", "--formats", "glb", "--desc", "a round thing",
+                                   "--model", "file", "--response", str(answer), "--questions", "basic")), 0)
+        report = kit.load_report(out)
+        assert report["recipe_origin"] == "model"
+        assert (report["recipe"]["style"], report["recipe"]["thickness"], report["recipe"]["base"]) == ("token", "thin", "square")
+        # the short question written by "prompt" is the question "build --questions basic" asks
+        for name in (PROMPT_FILE, SCHEMA_FILE, REGIONS_FILE):
+            assert (question / name).read_bytes() == (out / name).read_bytes(), name
+
+    @pytest.mark.parametrize("value", ["maybe", "", "both", "full,basic", "3"])
+    def test_main_prompt_questions_invalid_value_returns_2(self, kit, sketch_file, tmp_path, value):
+        failed_cleanly(kit.run_cli(self.ask(sketch_file, tmp_path / "o", "--questions", value)), 2)
+
+    def test_main_prompt_questions_without_its_value_returns_2(self, kit, sketch_file, tmp_path):
+        failed_cleanly(kit.run_cli(["prompt", "--sketch", str(sketch_file), "--out", str(tmp_path / "o"), "--questions"]), 2)
+
 
 class TestMainBlender:
     def test_main_blender_off_never_starts_blender(self, kit, sketch_file, tmp_path):
@@ -2397,6 +2469,49 @@ class TestMainBlender:
         assert len(job_runs) == 1
         assert job_runs[0][:5] == ["--background", "--factory-startup", "--python-exit-code", "1", "--python"]
         assert job_runs[0][6] == "--"
+
+    def test_every_test_has_a_temporary_directory_of_its_own(self, blender_free_env, tmp_path):
+        # (guards the next test, and every test that lets the tool start a pretend
+        # Blender: nothing they do may reach the user's real temporary folder)
+        temp = blender_free_env.temp
+        assert Path(tempfile.gettempdir()).resolve() == temp.resolve()
+        for variable in ("TMPDIR", "TEMP", "TMP"):
+            assert Path(os.environ[variable]).resolve() == temp.resolve()
+        assert temp.resolve().is_relative_to(tmp_path.parent.resolve()), "it lies inside pytest's own folder"
+        assert list(temp.iterdir()) == []
+
+    def test_main_blender_run_clears_old_leftovers_of_killed_jobs(self, kit, sketch_file, tmp_path, blender_free_env):
+        """contracts/blender.py F6, seen from the command line: a build that
+        starts Blender first removes the old folders killed jobs left in the
+        temporary directory - and nothing else; a build without Blender
+        removes nothing."""
+        temp = blender_free_env.temp
+
+        def planted(name: str, age_hours: float) -> Path:
+            folder = temp / name
+            folder.mkdir()
+            (folder / "job.json").write_text("{}", encoding="utf-8")
+            stamp = time.time() - age_hours * 3600.0
+            os.utime(folder / "job.json", (stamp, stamp))
+            os.utime(folder, (stamp, stamp))
+            return folder
+
+        old = planted(TEMP_PREFIX + "killed_job", STALE_TEMP_HOURS + 1.0)
+        young = planted(TEMP_PREFIX + "still_running", 0.25)
+        other = planted("somebody elses old folder", 50.0)
+
+        finished(kit.run_cli(build(sketch_file, tmp_path / "without", "--blender", "off")), 0)
+        assert old.is_dir() and young.is_dir() and other.is_dir(), "a build without Blender must remove nothing"
+
+        blender = kit.write_cli_blender(tmp_path / "blender home")
+        run = kit.run_cli(build(sketch_file, tmp_path / "with", "--blender", "require", "--blender-path", str(blender.path)))
+        finished(run, 0)
+        assert kit.load_report(tmp_path / "with")["blender_used"] is True
+        assert not old.exists(), "the old leftover of a killed job was not cleared away"
+        for kept in (young, other):
+            assert (kept / "job.json").read_text(encoding="utf-8") == "{}", f"{kept.name!r} was touched"
+        mine = [p.name for p in temp.iterdir() if p.name.startswith(TEMP_PREFIX)]
+        assert mine == [young.name], f"the run left something of its own in the temporary directory: {mine}"
 
     def test_main_blender_auto_with_a_working_program_uses_it(self, kit, sketch_file, tmp_path):
         blender = kit.write_cli_blender(tmp_path / "blender home")
@@ -2461,6 +2576,67 @@ def load_recipe(path) -> Recipe:
 
 
 ITEM_BUILD_KEYS = {"glb", "preview", "viewer", "recipe", "regions", "prompt", "schema", "report", "base_recipe", "outfit"}
+
+_ID_CHARACTERS = frozenset(string.ascii_letters + string.digits + "-_")
+
+
+def default_id_by_the_book(file_name: str) -> str:
+    """The id an ``--item`` gets when none is given - the rule as
+    contracts/pipeline.py words it, spelled out step by step and independently
+    of the tool."""
+    stem = Path(file_name).stem  # "the file name without ending"
+    cleaned = "".join(ch if ch in _ID_CHARACTERS else "_" for ch in stem)  # all but letter, digit, '-', '_' -> '_'
+    cleaned = cleaned.lstrip("_-")  # "any '_' and '-' at the start dropped"
+    return cleaned[:40] or "item"  # "cut to 40 characters; "item" if nothing usable is left"
+
+
+SIXTY = ("greatsword_of_the_northern_king_" * 2)[:60]
+"""A file name (without ending) of exactly 60 characters."""
+LETTERS_58 = ("abcdefghijklmnopqrstuvwxyz" * 3)[:58]
+
+# Awkward file names and the id each gets.  Every list is one piece wearing
+# all of its items (so the ids in a list differ from each other).
+AWKWARD_NAMES = {
+    "the start is dropped": [
+        ("-_-blade.png", "blade"),
+        (" spaced.png", "spaced"),
+        ("(1) sword.png", "1__sword"),
+        (".hidden.png", "hidden"),
+        ("~axe.png", "axe"),
+        ("#1 bow.png", "1_bow"),
+        ("__--__.png", "item"),
+    ],
+    "inside and at the end": [
+        ("sword-_-.png", "sword-_-"),
+        ("a-b_c.png", "a-b_c"),
+        ("Big Sword.PNG", "Big_Sword"),
+        ("two  blanks.png", "two__blanks"),
+        ("a+b&c.png", "a_b_c"),
+        ("100%.png", "100_"),
+        ("sword's.png", "sword_s"),
+        ("shield (copy).png", "shield__copy_"),
+        ("v1.2.3.png", "v1_2_3"),
+        ("my.best.sword.png", "my_best_sword"),
+        ("!!!.png", "item"),
+    ],
+    "other alphabets": [
+        ("\u00e9p\u00e9e.png", "p_e"),
+        ("Schwert f\u00fcr J\u00fcrgen.png", "Schwert_f_r_J_rgen"),
+        ("\u30c9\u30e9\u30b4\u30f3\u306e\u5263 2.png", "2"),
+        ("\u043c\u0435\u0447-7.png", "7"),
+        ("\u5263.png", "item"),
+    ],
+    "long names": [
+        ("a" * 40 + ".png", "a" * 40),
+        ("b" * 41 + ".png", "b" * 40),
+        (SIXTY + ".png", SIXTY[:40]),
+        # first the start is dropped, then the name is cut: 40 characters are left
+        ("__" + LETTERS_58 + ".png", LETTERS_58[:40]),
+        ("-" * 45 + "dagger.png", "dagger"),
+        ("   " + "c" * 50 + ".png", "c" * 40),
+        ("d" * 39 + "\u00e9 tail.png", "d" * 39 + "_"),
+    ],
+}
 
 
 class TestMainItems:
@@ -2569,6 +2745,96 @@ class TestMainItems:
             assert dressed.parts[names.index(item_id)].layer is layer, item_id
         assert names.index("cape__2_") < names.index("sword") < names.index("old_hat")
         assert set(kit.load_report(out)["files"]) == ITEM_BUILD_KEYS
+
+    # ---- the default id, spelled out in revision 3.1 ----
+    @staticmethod
+    def named(item_files, tmp_path, file_name: str, folder: str = "awkward") -> Path:
+        """The sword drawing under another file name."""
+        picture = tmp_path / "inputs" / folder / file_name
+        picture.parent.mkdir(parents=True, exist_ok=True)
+        picture.write_bytes(item_files["sword"].read_bytes())
+        return picture
+
+    def test_the_awkward_names_follow_the_rule_as_the_contract_words_it(self):
+        # (guards the table above: what it expects is what the rule says, step by step)
+        assert len(SIXTY) == 60 and len(LETTERS_58) == 58
+        for names in AWKWARD_NAMES.values():
+            for file_name, expected in names:
+                assert default_id_by_the_book(file_name) == expected, file_name
+                assert Item(id=expected).id == expected, f"{expected!r} must be an id an item can have"
+            ids = [expected for _, expected in names]
+            assert len(set(ids)) == len(ids) <= 12
+
+    @pytest.mark.parametrize(
+        "file_name, expected",
+        [
+            ("_sword.png", "sword"),
+            ("---.png", "item"),
+            ("my sword.png", "my_sword"),
+            ("my.sword.v2.png", "my_sword_v2"),
+            (SIXTY + ".png", SIXTY[:40]),
+        ],
+        ids=["underscore-first", "only-dashes", "space", "dots", "sixty-characters"],
+    )
+    def test_main_item_default_id_of_an_awkward_file_name(self, kit, sketch_file, item_files, tmp_path, file_name, expected):
+        picture = self.named(item_files, tmp_path, file_name)
+        out = tmp_path / "o"
+        finished(kit.run_cli(item_build(sketch_file, out, item_spec(picture, hidden="true"))), 0)
+        ids = [item.id for item in load_outfit(out).items]
+        assert ids == [expected], f"the item {file_name!r} got the id {ids}, the rule gives {expected!r}"
+        assert len(ids[0]) <= 40
+
+    @pytest.mark.parametrize("group", list(AWKWARD_NAMES))
+    def test_main_item_default_ids_of_many_awkward_file_names(self, kit, sketch_file, item_files, tmp_path, group):
+        names = AWKWARD_NAMES[group]
+        specs = [item_spec(self.named(item_files, tmp_path, file_name), hidden="true") for file_name, _ in names]
+        out = tmp_path / "o"
+        finished(kit.run_cli(item_build(sketch_file, out, *specs)), 0)
+        got = [item.id for item in load_outfit(out).items]
+        wanted = [expected for _, expected in names]
+        wrong = [f"{file_name!r}: got {g!r}, the rule gives {w!r}" for (file_name, _), g, w in zip(names, got, wanted) if g != w]
+        assert got == wanted, "; ".join(wrong)
+
+    def test_main_item_an_item_that_is_built_carries_its_default_id(self, kit, sketch_file, item_files, tmp_path):
+        """Not only the outfit: the part built for the item is named with the id."""
+        picture = self.named(item_files, tmp_path, "_my best.sword (2).png")
+        out = tmp_path / "o"
+        finished(kit.run_cli(item_build(sketch_file, out, item_spec(picture, placement="beside"))), 0)
+        assert [item.id for item in load_outfit(out).items] == ["my_best_sword__2_"]
+        names = [part.name for part in load_recipe(out / RECIPE_FILE).parts]
+        assert names.count("my_best_sword__2_") == 1, names
+
+    def test_main_item_an_id_given_wins_over_the_file_name(self, kit, sketch_file, item_files, tmp_path):
+        out = tmp_path / "o"
+        run = kit.run_cli(item_build(
+            sketch_file, out,
+            item_spec(self.named(item_files, tmp_path, "_sword.png"), id="blade", hidden="true"),
+            item_spec(self.named(item_files, tmp_path, "---.png"), id="x", hidden="true"),
+            item_spec(self.named(item_files, tmp_path, "my sword.png"), id="My-Sword_2", hidden="true"),
+            item_spec(self.named(item_files, tmp_path, SIXTY + ".png"), id="s" * 40, hidden="true"),
+            # ... also when the id given is what another file's name would have made
+            item_spec(self.named(item_files, tmp_path, "shield.png"), id="item", hidden="true"),
+        ))
+        finished(run, 0)
+        assert [item.id for item in load_outfit(out).items] == ["blade", "x", "My-Sword_2", "s" * 40, "item"]
+
+    def test_main_item_file_names_that_clean_to_the_same_id_return_2(self, kit, sketch_file, item_files, tmp_path):
+        def pair(first: str, second: str) -> list[str]:
+            return [item_spec(self.named(item_files, tmp_path, first, "one"), hidden="true"),
+                    item_spec(self.named(item_files, tmp_path, second, "two"), hidden="true")]
+
+        collisions = [("my sword.png", "my_sword.png"), ("_sword.png", "sword.png"), ("---.png", "!!!.png"),
+                      (SIXTY + " a.png", SIXTY + " b.png")]
+        for index, (first, second) in enumerate(collisions):
+            assert default_id_by_the_book(first) == default_id_by_the_book(second)
+            out = tmp_path / f"twice {index}"
+            failed_cleanly(kit.run_cli(item_build(sketch_file, out, *pair(first, second))), 2)
+            assert not (out / "little_figure.glb").exists(), f"{first!r} and {second!r}: a piece was built"
+        # ... and an id of its own for one of the two is the way out
+        first, second = pair(SIXTY + " a.png", SIXTY + " b.png")
+        out = tmp_path / "apart"
+        finished(kit.run_cli(item_build(sketch_file, out, first, second + ",id=second")), 0)
+        assert [item.id for item in load_outfit(out).items] == [SIXTY[:40], "second"]
 
     def test_main_item_default_id_is_the_cleaned_file_name_cut_to_40_characters(self, kit, sketch_file, item_files, tmp_path):
         stem = "longsword of the northern king (a very long name) no 7"
@@ -2679,6 +2945,10 @@ class TestMainItemsRefused:
             "id=",
             "id=" + "x" * 41,
             "id=../up",
+            # an id GIVEN is taken as it is - it is not cleaned up like a file name
+            "id=_sword",
+            "id=-sword",
+            "id=my.sword",
             "x=0.5,frobnicate=1",
         ],
     )

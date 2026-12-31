@@ -30,6 +30,7 @@ from contracts.recipe import (
     Thickness,
     Tuning,
 )
+from contracts.mesh import MAX_TEXTURE, MIN_TEXTURE, Mesh
 from contracts.shape import ShapeEmptyError, ShapeInputError
 from contracts.sketch import MAX_REGIONS, RegionKind, SketchAnalysis
 
@@ -149,7 +150,9 @@ def tunings(draw, big_stands: bool = True):
     return Tuning(
         height_mm=height,
         base_height_mm=base_height,
-        base_scale=draw(st.one_of(st.sampled_from([0.5, 1.15, widest]), st.floats(0.5, widest))),
+        base_scale=draw(st.one_of(st.sampled_from([0.5, 0.85, widest]), st.floats(0.5, widest))),
+        mesh_step=draw(st.sampled_from([1, 1, 2, 2, 3, 4, 8])),
+        texture_size=draw(st.sampled_from([256, 256, 256, 512])),  # small: keeps the run quick
         thickness_scale=draw(st.one_of(st.sampled_from([0.1, 1.0, 3.0]), st.floats(0.1, 3.0))),
         smooth=draw(st.integers(0, 10)),
         paint_outlines=draw(st.booleans()),
@@ -216,9 +219,28 @@ def test_property_any_drawing_and_recipe_give_a_valid_model_or_shape_empty_error
         result = build(an, recipe)
     except ShapeEmptyError:
         event("ShapeEmptyError")  # shown by --hypothesis-show-statistics
+        assert not kit.contains_filled_circle(an, recipe, 3 * recipe.tuning.mesh_step), (
+            "G12: the non-skipped regions contain a filled circle of radius 3 steps, so build must not raise"
+        )
         return  # documented: nothing left to build / everything too thin
     event("a model was built")
-    kit.check_all(result, an, recipe)  # G1, G2, G3, G4, G8 (minimum), G9 (plain), G11
+    kit.check_all(result, an, recipe)  # G1-G4, G8, G9 (plain), G11, G13, G14, G15
+
+
+@settings(max_examples=30, **COMMON)
+@given(case=cases())
+def test_property_any_drawing_and_recipe_keep_the_guarantees_about_the_surface_and_its_colours(build, kit, case):
+    """The same hunt as above, looking at everything EXCEPT the first point of
+    G15 (the size one working pixel became).  It is separate so that a slip in
+    that one number cannot hide a hole in the surface or a stray colour: a
+    property test stops at the first input that breaks it."""
+    an, recipe = case
+    try:
+        result = build(an, recipe)
+    except ShapeEmptyError:
+        assert not kit.contains_filled_circle(an, recipe, 3 * recipe.tuning.mesh_step), "G12: build must not raise here"
+        return
+    kit.check_all_but_pixel_size(result, an, recipe)  # G1-G4, G8, G9 (plain), G11, G13, G14, the grid spacing
 
 
 @settings(max_examples=15, **COMMON)
@@ -235,8 +257,10 @@ def test_property_any_drawing_with_the_default_recipe(build, kit, an):
 @given(case=cases(maps=with_a_circle(), builds=tuple(NEVER_SKIP)))
 def test_property_G12_a_filled_circle_of_radius_3_always_builds(build, kit, case):
     """Nothing is skipped and the drawing contains a filled circle of radius
-    3 or more: ``build`` must return a result, whatever the recipe says."""
+    3 pixels or more - 3 steps on the finest grid: ``build`` must return a
+    result, whatever else the recipe says."""
     an, recipe = case
+    recipe = recipe.model_copy(update={"tuning": Tuning(**{**recipe.tuning.model_dump(), "mesh_step": 1})})
     result = build(an, recipe)
     kit.check_all(result, an, recipe)
 
@@ -287,8 +311,8 @@ def test_property_forgiven_recipe_entries_change_nothing(build, kit, case):
 def test_property_G6_larger_thickness_scale_is_never_shallower(build, kit, radius, style, thickness, scales):
     low, high = sorted(scales)
     an = kit.a_disc(radius)
-    depth_low = build(an, Recipe(style=style, thickness=thickness, base=BaseShape.NONE, tuning=Tuning(thickness_scale=low))).mesh.size[2]
-    depth_high = build(an, Recipe(style=style, thickness=thickness, base=BaseShape.NONE, tuning=Tuning(thickness_scale=high))).mesh.size[2]
+    depth_low = build(an, Recipe(style=style, thickness=thickness, base=BaseShape.NONE, tuning=Tuning(thickness_scale=low, mesh_step=1, texture_size=256))).mesh.size[2]
+    depth_high = build(an, Recipe(style=style, thickness=thickness, base=BaseShape.NONE, tuning=Tuning(thickness_scale=high, mesh_step=1, texture_size=256))).mesh.size[2]
     assert depth_high >= depth_low - 1e-4 * max(depth_low, 1.0)
 
 
@@ -296,7 +320,8 @@ def test_property_G6_larger_thickness_scale_is_never_shallower(build, kit, radiu
 @given(case=cases(maps=with_a_circle(), builds=(Build.PAINT,)), height=st.floats(5.0, 500.0))
 def test_property_G3_any_height_is_honoured(build, kit, case, height):
     an, recipe = case
-    tuning = recipe.tuning.model_copy(update={"height_mm": height, "base_height_mm": None})
+    # mesh_step 1: the drawn circle has radius 3 pixels, and G12 promises a model for 3 STEPS
+    tuning = recipe.tuning.model_copy(update={"height_mm": height, "base_height_mm": None, "mesh_step": 1})
     recipe = recipe.model_copy(update={"tuning": tuning})
     result = build(an, recipe)
     kit.check_G3(result, recipe, an)
@@ -366,3 +391,47 @@ def test_property_inputs_are_never_modified(build, case):
     assert an.labels.tobytes() == labels_before
     assert an.regions == regions_before
     assert recipe.model_dump_json() == recipe_before
+
+
+# --------------------------------------------------------------------------
+# The Mesh model's texture and UVs: sane, or refused
+# --------------------------------------------------------------------------
+@settings(max_examples=300, **COMMON)
+@given(
+    height=st.integers(1, 40),
+    width=st.integers(1, 40),
+    channels=st.sampled_from([3, 3, 3, 3, 1, 4]),
+    rows=st.integers(0, 3),
+    low=st.sampled_from([0.0, 0.0, 0.0, -0.25, -(2.0**-20)]),
+    high=st.sampled_from([1.0, 1.0, 1.0, 1.25, 1.0 + 2.0**-20]),
+    give_texture=st.booleans(),
+    give_uvs=st.booleans(),
+    data=st.data(),
+)
+def test_property_mesh_texture_and_uvs_are_sane_or_refused(height, width, channels, rows, low, high, give_texture, give_uvs, data):
+    """contracts/mesh.py: texture uint8 (H, W, 3) with 16 <= H, W <= 4096,
+    corner_uvs float32 (M, 3, 2) within 0..1, both or neither - anything
+    else is refused with a ValueError, and nothing else can happen."""
+    assert (MIN_TEXTURE, MAX_TEXTURE) == (16, 4096)
+    vertices = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]]
+    faces = [[0, 1, 2], [1, 3, 2]]
+    colors = [[1, 2, 3]] * 4
+    texture = np.full((height, width, channels), 7, dtype=np.uint8) if give_texture else None
+    uvs = None
+    if give_uvs:
+        uvs = data.draw(hnp.arrays(np.float64, (rows, 3, 2), elements=st.floats(low, high, width=32)))
+    sane = (
+        give_texture == give_uvs
+        and (not give_texture or (channels == 3 and MIN_TEXTURE <= height and MIN_TEXTURE <= width))
+        and (not give_uvs or (rows == 2 and float(uvs.min()) >= 0.0 and float(uvs.max()) <= 1.0))
+    )
+    try:
+        mesh = Mesh(vertices=vertices, faces=faces, colors=colors, corner_uvs=uvs, texture=texture)
+    except ValueError:
+        assert not sane, "a well-formed texture and UVs were refused"
+        return
+    assert sane, "a malformed texture or UVs were accepted"
+    assert mesh.has_texture == give_texture
+    if give_texture:
+        assert mesh.texture.dtype == np.uint8 and mesh.texture.shape == (height, width, 3) and not mesh.texture.flags.writeable
+        assert mesh.corner_uvs.dtype == np.float32 and mesh.corner_uvs.shape == (2, 3, 2) and not mesh.corner_uvs.flags.writeable

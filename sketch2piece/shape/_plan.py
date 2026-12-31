@@ -1,10 +1,12 @@
 """Who owns what: turning the recipe's part list into a per-pixel owner map.
 
-Nothing here builds geometry.  It answers two questions:
+Nothing here builds geometry.  It answers three questions:
 
 1. Which recipe parts are usable, which regions are skipped, and what has to
    be reported as a warning (:func:`read_recipe`).
-2. For every drawn pixel, which piece of geometry it belongs to - the main
+2. What every remaining region is, and what it sits inside, once the skipped
+   regions are gone (:func:`region_facts`).
+3. For every drawn pixel, which piece of geometry it belongs to - the main
    body or one of the separately built parts (:func:`assign_owners`).
 """
 
@@ -13,7 +15,7 @@ from __future__ import annotations
 import numpy as np
 
 from contracts.recipe import THICKNESS_FACTOR, Build, Layer, Recipe, Thickness
-from contracts.sketch import MAX_REGIONS, RegionKind, SketchAnalysis
+from contracts.sketch import MAX_REGIONS, RegionKind, SketchAnalysis, derive_regions
 
 from ._distance import spread_nearest
 from ._fields import INFLATE, LATHE, SLAB
@@ -76,49 +78,61 @@ def read_recipe(analysis: SketchAnalysis, recipe: Recipe) -> tuple[set[int], lis
     return skipped, parts, notes
 
 
-def enclosure(lab: np.ndarray) -> dict[int, int]:
-    """For a region map (0 = nothing drawn) return {region: the one region that
-    completely surrounds it}.  A region is surrounded when it touches neither
-    empty space nor the picture border and has exactly one neighbour."""
-    padded = np.pad(lab, 1, mode="constant")
-    a = np.concatenate([padded[:, :-1].ravel(), padded[:-1, :].ravel()])
-    b = np.concatenate([padded[:, 1:].ravel(), padded[1:, :].ravel()])
-    differ = a != b
-    lo = np.minimum(a[differ], b[differ]).astype(np.int64)
-    hi = np.maximum(a[differ], b[differ]).astype(np.int64)
-    neighbours: dict[int, set[int]] = {}
-    open_air: set[int] = set()
-    for code in np.unique(lo * 256 + hi).tolist():
-        p, q = divmod(code, 256)
-        if p == 0:
-            open_air.add(q)
-        else:
-            neighbours.setdefault(p, set()).add(q)
-            neighbours.setdefault(q, set()).add(p)
-    out: dict[int, int] = {}
-    for rid in sorted(neighbours):
-        if rid not in open_air and len(neighbours[rid]) == 1:
-            out[rid] = next(iter(neighbours[rid]))
-    return out
+def region_facts(analysis: SketchAnalysis, skipped: set[int]) -> tuple[list, dict[int, int]]:
+    """What the remaining regions are and what each one sits inside.
+
+    Inputs
+        analysis  the validated region map
+        skipped   ids of the regions the recipe leaves out
+
+    Output
+        (kinds, inside) where ``kinds[rid]`` is the RegionKind of region
+        ``rid`` (index 0 is unused) and ``inside[rid]`` is the id of the one
+        solid region that ``rid`` lies within, looking through outline
+        strokes (regions that lie within nothing are not in the dict).
+
+    Without skipped regions this is simply what the analysis says
+    (``Region.inside``).  With skipped regions the same question is asked
+    again of the drawing with those regions rubbed out - using the contract's
+    own ``derive_regions`` - so that the piece is built exactly as if they
+    had never been drawn.
+    """
+    regions = analysis.regions
+    kinds: list = [None] + [r.kind for r in regions]
+    if not skipped:
+        return kinds, {r.id: int(r.inside) for r in regions if r.inside is not None}
+    kept = [r.id for r in regions if r.id not in skipped]
+    if not kept:
+        return kinds, {}
+    renumber = np.zeros(256, dtype=np.uint8)
+    for new, old in enumerate(kept, start=1):
+        renumber[old] = new
+    derived = derive_regions(
+        renumber[analysis.labels],
+        [regions[old - 1].color for old in kept],
+        [kinds[old] for old in kept],
+    )
+    return kinds, {kept[r.id - 1]: kept[r.inside - 1] for r in derived if r.inside is not None}
 
 
-def assign_owners(lab: np.ndarray, kinds: list, parts: list[PartPlan]) -> np.ndarray:
+def assign_owners(lab: np.ndarray, kinds: list, inside: dict[int, int], parts: list[PartPlan]) -> np.ndarray:
     """Per-pixel owner: -1 = nothing drawn, 0 = main body, n = ``parts[n-1]``.
 
     * a region listed in a part belongs to that part
-    * an unlisted region completely surrounded (directly or through other
-      unlisted regions) by a part's region travels with that part
+    * an unlisted region that lies inside a part's region (``inside``, followed
+      upward through other unlisted regions) travels with that part: the
+      emblem on a shield stays on the shield
     * unlisted outline strokes are shared out pixel by pixel: each pixel goes
       to the owner of the nearest pixel that is not such a stroke
     * everything else belongs to the body
 
-    ``kinds[rid]`` is the RegionKind of region ``rid``.
+    ``lab`` is the region number per pixel (0 = nothing drawn), ``kinds[rid]``
+    the RegionKind of region ``rid``.
     """
     direct = np.zeros(MAX_REGIONS + 1, dtype=np.int64)
     for number, part in enumerate(parts, start=1):
         for rid in part.regions:
             direct[rid] = number
-    inside_of = enclosure(lab)
     lut = np.zeros(256, dtype=np.int16)
     lut[0] = -1
     present = np.flatnonzero(np.bincount(lab.ravel(), minlength=MAX_REGIONS + 1))
@@ -131,13 +145,13 @@ def assign_owners(lab: np.ndarray, kinds: list, parts: list[PartPlan]) -> np.nda
             continue
         target = 0
         seen = {rid}
-        cur = inside_of.get(rid)
+        cur = inside.get(rid)
         while cur is not None and cur not in seen:
             seen.add(cur)
             if direct[cur]:
                 target = int(direct[cur])
                 break
-            cur = inside_of.get(cur)
+            cur = inside.get(cur)
         if target:
             lut[rid] = target
         elif kinds[rid] is RegionKind.OUTLINE:

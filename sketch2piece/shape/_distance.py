@@ -270,20 +270,25 @@ def graph_components(n: int, a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return label
 
 
-def pixel_components(mask: np.ndarray) -> np.ndarray:
-    """Label the connected blobs of ``mask`` (pixels joined through any of
-    their 8 neighbours).  Returns an int64 array: -1 off the mask, otherwise
-    the flat index of the blob's first pixel."""
+def pixel_components(mask: np.ndarray, corners: bool = True) -> np.ndarray:
+    """Label the connected blobs of ``mask``.  Pixels are joined through
+    their 8 neighbours, or - with ``corners`` False - only through the 4
+    neighbours they share a side with.  Returns an int64 array: -1 off the
+    mask, otherwise the flat index of the blob's first pixel."""
     h, w = mask.shape
     idx = np.arange(h * w, dtype=np.int64).reshape(h, w)
     pairs_a = []
     pairs_b = []
-    for sa, sb in (
+    links = [
         ((slice(None), slice(0, w - 1)), (slice(None), slice(1, w))),
         ((slice(0, h - 1), slice(None)), (slice(1, h), slice(None))),
-        ((slice(0, h - 1), slice(0, w - 1)), (slice(1, h), slice(1, w))),
-        ((slice(0, h - 1), slice(1, w)), (slice(1, h), slice(0, w - 1))),
-    ):
+    ]
+    if corners:
+        links += [
+            ((slice(0, h - 1), slice(0, w - 1)), (slice(1, h), slice(1, w))),
+            ((slice(0, h - 1), slice(1, w)), (slice(1, h), slice(0, w - 1))),
+        ]
+    for sa, sb in links:
         both = mask[sa] & mask[sb]
         pairs_a.append(idx[sa][both])
         pairs_b.append(idx[sb][both])

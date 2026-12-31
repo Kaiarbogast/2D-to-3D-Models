@@ -30,7 +30,7 @@ import numpy as np
 import pytest
 
 from contracts.mesh import Mesh
-from contracts.recipe import DEFAULT_BASE_COLOR, BackMode, BaseShape, Build, Layer, Recipe
+from contracts.recipe import DEFAULT_BASE_COLOR, BackMode, BaseShape, Build, Recipe, Tuning
 from contracts.shape import ShapeResult, ShapeStats
 from contracts.sketch import RegionKind, SketchAnalysis
 
@@ -209,8 +209,16 @@ def has_colour(mesh: Mesh, colour) -> np.ndarray:
     return (mesh.colors == np.asarray(colour, dtype=np.uint8)).all(axis=1)
 
 
-def mesh_bytes(mesh: Mesh) -> tuple[bytes, bytes, bytes]:
-    return mesh.vertices.tobytes(), mesh.faces.tobytes(), mesh.colors.tobytes()
+def mesh_bytes(mesh: Mesh) -> tuple:
+    """Every array of the mesh as bytes (G5: vertices, faces, colours, UVs and
+    texture)."""
+    return (
+        mesh.vertices.tobytes(),
+        mesh.faces.tobytes(),
+        mesh.colors.tobytes(),
+        None if mesh.corner_uvs is None else mesh.corner_uvs.tobytes(),
+        None if mesh.texture is None else (mesh.texture.shape, mesh.texture.tobytes()),
+    )
 
 
 # --------------------------------------------------------------------------
@@ -246,6 +254,118 @@ def allowed_colours(analysis: SketchAnalysis, recipe: Recipe) -> set:
     return allowed
 
 
+def live_regions(analysis: SketchAnalysis, recipe: Recipe) -> list:
+    """The regions that are not in a SKIP part."""
+    gone = skipped_ids(analysis, recipe)
+    return [r for r in analysis.regions if r.id not in gone]
+
+
+def live_bbox_px(analysis: SketchAnalysis, recipe: Recipe) -> tuple[int, int]:
+    """(width, height) in working pixels of the bounding box of the
+    non-skipped regions - the W of G8 and the D of G15, before scaling."""
+    live = live_regions(analysis, recipe)
+    c0, r0 = min(r.bbox[0] for r in live), min(r.bbox[1] for r in live)
+    c1, r1 = max(r.bbox[2] for r in live), max(r.bbox[3] for r in live)
+    return c1 - c0 + 1, r1 - r0 + 1
+
+
+def stand_height(recipe: Recipe) -> float:
+    """G8: ``tuning.base_height_mm`` or 0.08 * H; 0 with base NONE."""
+    if recipe.base is BaseShape.NONE:
+        return 0.0
+    t = recipe.tuning
+    return float(t.base_height_mm) if t.base_height_mm is not None else 0.08 * t.height_mm
+
+
+def stand_half_width(result, analysis: SketchAnalysis, recipe: Recipe) -> float:
+    """G8: R = max(0.5 * base_scale * W, 0.18 * H), W = bounding-box width of
+    the non-skipped regions in working pixels times ``stats.pixel_mm``."""
+    width_px, _ = live_bbox_px(analysis, recipe)
+    t = recipe.tuning
+    return max(0.5 * t.base_scale * width_px * result.stats.pixel_mm, 0.18 * t.height_mm)
+
+
+def step_mm(result, recipe: Recipe) -> float:
+    """One STEP: ``tuning.mesh_step`` working pixels, in millimetres."""
+    return recipe.tuning.mesh_step * result.stats.pixel_mm
+
+
+def has_separate_parts(analysis: SketchAnalysis, recipe: Recipe) -> bool:
+    """True when an INFLATE / LATHE / SLAB part keeps at least one region of
+    the drawing (so "no separately built parts" does not hold)."""
+    return any(part.build in GEOMETRY_BUILDS for part in region_owners(analysis, recipe).values())
+
+
+def has_live_fill(analysis: SketchAnalysis, recipe: Recipe) -> bool:
+    return any(r.kind is RegionKind.FILL for r in live_regions(analysis, recipe))
+
+
+def colours_only_of(analysis: SketchAnalysis, recipe: Recipe, kinds) -> set:
+    """Colours that belong ONLY to non-skipped regions of the given kinds.
+    (The forgiving reading: a colour also worn by a region of another kind
+    anywhere in the drawing does not count, and neither does the stand colour
+    when there is a stand.)"""
+    mine = {tuple(r.color) for r in live_regions(analysis, recipe) if r.kind in kinds}
+    mine -= {tuple(r.color) for r in analysis.regions if r.kind not in kinds}
+    if recipe.base is not BaseShape.NONE:
+        mine.discard(stand_colour(recipe))
+    return mine
+
+
+def contains_filled_circle(analysis: SketchAnalysis, recipe: Recipe, radius_px: float) -> bool:
+    """True when the non-skipped regions certainly contain a filled circle of
+    this radius (in working pixels): around some pixel every pixel within the
+    radius, and a bit, is drawn.  False means "not certain", never "no"."""
+    gone = skipped_ids(analysis, recipe)
+    lab = np.asarray(analysis.labels)
+    mask = lab > 0
+    for rid in gone:
+        mask &= lab != rid
+    h, w = mask.shape
+    reach = int(np.floor(np.sqrt(radius_px * radius_px + radius_px)))
+    if 2 * reach + 1 > min(h, w):
+        return False
+    whole = np.ones((h - 2 * reach, w - 2 * reach), dtype=bool)
+    for dy in range(-reach, reach + 1):
+        for dx in range(-reach, reach + 1):
+            if dx * dx + dy * dy <= radius_px * radius_px + radius_px:
+                whole &= mask[reach + dy : h - reach + dy, reach + dx : w - reach + dx]
+        if not whole.any():
+            return False
+    return bool(whole.any())
+
+
+def vertex_normals(vertices, faces) -> tuple[np.ndarray, np.ndarray]:
+    """Vertex normals exactly as contracts/shape.py defines them: the sum of
+    the normals of the triangles around a vertex, each weighted by the
+    triangle's area, scaled to length 1.  Returns (normals, defined) where
+    ``defined`` is False for a vertex whose sum has no length."""
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    weighted = 0.5 * np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])  # unit normal * area
+    total = np.zeros_like(v)
+    for corner in range(3):
+        np.add.at(total, f[:, corner], weighted)
+    length = np.linalg.norm(total, axis=1)
+    defined = length > 1e-12 * max(float(length.max()), 1e-300)
+    normals = np.zeros_like(v)
+    normals[defined] = total[defined] / length[defined, None]
+    return normals, defined
+
+
+def texture_at_corners(mesh: Mesh) -> np.ndarray:
+    """The texture colour at every triangle corner's UV, shape (M * 3, 3), in
+    the order of ``faces.reshape(-1)``.  Nearest pixel: (0, 0) is the top-left
+    corner of the picture, u runs right, v runs down, so the pixel in column
+    ``floor(u * width)``, row ``floor(v * height)`` (the last one for 1.0)."""
+    tex = np.asarray(mesh.texture)
+    h, w = tex.shape[0], tex.shape[1]
+    uv = np.asarray(mesh.corner_uvs, dtype=np.float64).reshape(-1, 2)
+    col = np.minimum((uv[:, 0] * w).astype(np.int64), w - 1)
+    row = np.minimum((uv[:, 1] * h).astype(np.int64), h - 1)
+    return tex[row, col]
+
+
 # --------------------------------------------------------------------------
 # The contract's guarantees as assertions
 # --------------------------------------------------------------------------
@@ -260,26 +380,22 @@ def check_types(result) -> None:
     assert m.faces.dtype == np.int32 and m.faces.ndim == 2 and m.faces.shape[1] == 3
     assert m.colors.dtype == np.uint8 and m.colors.shape == m.vertices.shape
     assert np.isfinite(m.vertices).all()
+    for array in (m.vertices, m.faces, m.colors, m.corner_uvs, m.texture):
+        assert array is None or not array.flags.writeable
 
 
 def check_G1(result) -> None:
-    """G1 CLOSED + the meaning of stats.watertight."""
+    """G1 CLOSED AND WATERTIGHT: every edge (a pair of vertex NUMBERS) is
+    shared by exactly two triangles, and stats.watertight is True."""
     m = result.mesh
-    by_index = _measured(m, "edges/index", lambda: edge_use_counts(m.faces))
-    welded = _measured(m, "welded", lambda: weld(m.vertices, m.faces))
-    by_point = _measured(m, "edges/position", lambda: edge_use_counts(welded))
-    assert by_point.size > 0, "G1: the mesh has no surface at all"
-    odd = int((by_point % 2 == 1).sum())
-    assert odd == 0, (
-        f"G1: {odd} of {by_point.size} edges are used by an odd number of triangles "
-        f"(holes or loose edges in the surface)"
+    counts = _measured(m, "edges/index", lambda: edge_use_counts(m.faces))
+    assert counts.size > 0, "G1: the mesh has no surface at all"
+    wrong = int((counts != 2).sum())
+    assert wrong == 0, (
+        f"G1: {wrong} of {counts.size} edges are not shared by exactly two triangles "
+        f"(an edge is used by {sorted(set(counts[counts != 2].tolist()))[:6]} triangles)"
     )
-    two_by_index = bool((by_index == 2).all())
-    two_by_point = bool((by_point == 2).all())
-    assert result.stats.watertight in (two_by_index, two_by_point), (
-        f"G1: stats.watertight is {result.stats.watertight} but 'two triangles on every edge' is "
-        f"{two_by_index} (by vertex index) / {two_by_point} (by position)"
-    )
+    assert result.stats.watertight is True, "G1: stats.watertight must be True"
 
 
 def check_G2(result) -> None:
@@ -295,108 +411,195 @@ def check_G2(result) -> None:
 
 
 def has_main_body(analysis: SketchAnalysis, recipe: Recipe) -> bool:
-    """True when at least one region is left for the main body: a non-skipped
-    region that is unlisted, PAINT, or under a FRONT part (the body "continues
-    underneath" FRONT parts)."""
+    """True when the recipe certainly leaves a region for the main body: a
+    non-skipped region that no INFLATE / LATHE / SLAB part claims and that does
+    not travel with such a part either (``Region.inside``)."""
     owners = region_owners(analysis, recipe)
+
+    def goes_with_a_part(region, seen=()) -> bool:
+        part = owners.get(region.id)
+        if part is not None and part.build in GEOMETRY_BUILDS:
+            return True
+        if part is not None and part.build is Build.SKIP:
+            return False
+        if region.inside is None or region.inside in seen:
+            return False
+        return goes_with_a_part(analysis.region(region.inside), seen + (region.id,))
+
     for region in analysis.regions:
         part = owners.get(region.id)
-        if part is None or part.build is Build.PAINT:
-            return True
-        if part.build in GEOMETRY_BUILDS and part.layer is Layer.FRONT:
+        if part is not None and part.build is Build.SKIP:
+            continue
+        if not goes_with_a_part(region):
             return True
     return False
 
 
 def check_G3(result, recipe: Recipe, analysis: SketchAnalysis | None = None) -> None:
-    """G3 PLACED AND SIZED.
-
-    "Z = 0 is the mid-plane of the main body" says nothing when the recipe
-    leaves no region for the main body and there is no stand either; in that
-    one corner (only recognisable when ``analysis`` is given) the Z part of G3
-    is not checked."""
+    """G3 PLACED AND SIZED.  The Z-span is promised "whenever it has a main
+    body or a stand"; without ``analysis`` the caller vouches for that."""
     h = recipe.tuning.height_mm
     (x0, y0, z0), (x1, y1, z1) = result.mesh.bounds
     assert abs(y0) <= 0.01 * h, f"G3: lowest point is at Y = {y0}, expected 0 (H = {h})"
     assert abs((y1 - y0) - h) <= 0.01 * h, f"G3: height is {y1 - y0}, expected {h}"
     assert x0 < 0 < x1, f"G3: the model must span X = 0, got X from {x0} to {x1}"
-    z_is_defined = analysis is None or recipe.base is not BaseShape.NONE or has_main_body(analysis, recipe)
-    if z_is_defined:
+    if analysis is None or recipe.base is not BaseShape.NONE or has_main_body(analysis, recipe):
         assert z0 < 0 < z1, f"G3: the model must span Z = 0, got Z from {z0} to {z1}"
-
-
-def check_G8_minimum(result, recipe: Recipe) -> None:
-    """G8, the part that holds for every drawing: with a stand, R is at least
-    0.18 * H, so the X and Z size are at least 1.9 * 0.18 * H."""
-    if recipe.base is BaseShape.NONE:
-        return
-    least = 1.9 * 0.18 * recipe.tuning.height_mm * (1.0 - 1e-4)
-    width, _, depth = result.mesh.size
-    assert width >= least, f"G8: with a stand the X size must be at least {least:.4f} mm, got {width:.4f}"
-    assert depth >= least, f"G8: with a stand the Z size must be at least {least:.4f} mm, got {depth:.4f}"
 
 
 def check_G4(result, analysis: SketchAnalysis, recipe: Recipe) -> None:
     """G4 COLOURS COME FROM THE DRAWING."""
     used = colour_set(result.mesh)
-    allowed = allowed_colours(analysis, recipe)
-    stray = used - allowed
+    stray = used - allowed_colours(analysis, recipe)
     assert not stray, f"G4: vertex colours {sorted(stray)} are neither a non-skipped region colour nor the stand colour"
-
-    owners = region_owners(analysis, recipe)
-    gone = skipped_ids(analysis, recipe)
-    live = [r for r in analysis.regions if r.id not in gone]
-    has_live_fill = any(r.kind is RegionKind.FILL for r in live)
-    outline_is_own_part = any(
-        r.kind is RegionKind.OUTLINE and r.id in owners and owners[r.id].build in GEOMETRY_BUILDS
-        for r in live
-    )
-    if not recipe.tuning.paint_outlines and has_live_fill and not outline_is_own_part:
-        # A colour that belongs ONLY to outline regions (taken over the whole
-        # drawing - the forgiving reading) must not be used.
-        banned = {tuple(r.color) for r in live if r.kind is RegionKind.OUTLINE}
-        banned -= {tuple(r.color) for r in analysis.regions if r.kind is not RegionKind.OUTLINE}
-        if recipe.base is not BaseShape.NONE:
-            banned.discard(stand_colour(recipe))
-        hit = used & banned
+    if not recipe.tuning.paint_outlines and has_live_fill(analysis, recipe):
+        hit = used & colours_only_of(analysis, recipe, {RegionKind.OUTLINE})
         assert not hit, f"G4: paint_outlines is False but outline-only colours {sorted(hit)} were used"
+
+
+def check_G8(result, analysis: SketchAnalysis, recipe: Recipe) -> None:
+    """G8 THE STAND, the parts that hold for every result with a stand: the
+    model is at least 1.9 * R wide and deep, and no vertex lying more than two
+    grid spacings below the stand's top is further out than R plus one grid
+    spacing."""
+    if recipe.base is BaseShape.NONE:
+        return
+    m = result.mesh
+    r = stand_half_width(result, analysis, recipe)
+    width, _, depth = m.size
+    assert width >= 1.9 * r * (1.0 - 1e-4), f"G8: X size {width:.4f} mm, need at least 1.9 * R = {1.9 * r:.4f}"
+    assert depth >= 1.9 * r * (1.0 - 1e-4), f"G8: Z size {depth:.4f} mm, need at least 1.9 * R = {1.9 * r:.4f}"
+    grid = result.stats.voxel_mm
+    low = m.vertices[:, 1] < stand_height(recipe) - 2.0 * grid
+    if low.any():
+        limit = (r + grid) * (1.0 + 1e-4)
+        reach_x = float(np.abs(m.vertices[low, 0]).max())
+        reach_z = float(np.abs(m.vertices[low, 2]).max())
+        assert reach_x <= limit, f"G8: the stand reaches |X| = {reach_x:.4f} mm, at most R + one grid spacing = {limit:.4f}"
+        assert reach_z <= limit, f"G8: the stand reaches |Z| = {reach_z:.4f} mm, at most R + one grid spacing = {limit:.4f}"
 
 
 def check_G9_plain(result, analysis: SketchAnalysis, recipe: Recipe) -> None:
     """G9, PLAIN back with no separately built parts: detail/outline-only
-    colours never appear more than two voxels behind Z = 0."""
-    if recipe.back is not BackMode.PLAIN:
+    colours never appear more than two steps behind Z = 0."""
+    if recipe.back is not BackMode.PLAIN or has_separate_parts(analysis, recipe):
         return
-    if any(p.build in GEOMETRY_BUILDS for p in recipe.parts):
-        return
-    gone = skipped_ids(analysis, recipe)
-    live = [r for r in analysis.regions if r.id not in gone]
-    if not any(r.kind is RegionKind.FILL for r in live):
-        return  # no FILL colour exists to use instead: the contract does not say what happens
-    banned = {tuple(r.color) for r in live if r.kind is not RegionKind.FILL}
-    banned -= {tuple(r.color) for r in analysis.regions if r.kind is RegionKind.FILL}
-    if recipe.base is not BaseShape.NONE:
-        banned.discard(stand_colour(recipe))
+    if not has_live_fill(analysis, recipe):
+        return  # the contract's exemption: nothing to substitute
+    banned = colours_only_of(analysis, recipe, {RegionKind.DETAIL, RegionKind.OUTLINE})
     if not banned:
         return
     m = result.mesh
-    behind = m.vertices[:, 2] < -2.0 * result.stats.voxel_mm
-    back_colours = _colours_of(m.colors[behind]) if behind.any() else set()
-    hit = back_colours & banned
+    behind = m.vertices[:, 2] < -2.0 * step_mm(result, recipe)
+    hit = (_colours_of(m.colors[behind]) if behind.any() else set()) & banned
     assert not hit, f"G9: back is PLAIN but detail/outline-only colours {sorted(hit)} appear behind the body"
 
 
 def check_G11(result) -> None:
-    """G11 STATS ARE TRUE (volume and watertight are covered by G2 / G1)."""
+    """G11 STATS ARE TRUE (volume is covered by G2).  Pieces are counted by
+    vertex NUMBER: triangles sharing a vertex number belong together."""
     m, s = result.mesh, result.stats
     assert s.vertex_count == m.vertex_count, f"G11: stats.vertex_count {s.vertex_count} != {m.vertex_count}"
     assert s.face_count == m.face_count, f"G11: stats.face_count {s.face_count} != {m.face_count}"
     for axis, got, want in zip("XYZ", s.size_mm, m.size):
         assert abs(got - want) <= 1e-3 * max(1.0, abs(want)), f"G11: stats.size_mm {axis} = {got}, mesh says {want}"
-    assert components_agree(m, s.components), (
-        f"G11: stats.components = {s.components}, the mesh has {sorted(component_candidates(m))}"
+    pieces = _measured(m, "pieces/point/index", lambda: components_by_point(m.faces))
+    assert s.components == pieces, f"G11: stats.components = {s.components}, the mesh has {pieces}"
+    two_everywhere = bool((_measured(m, "edges/index", lambda: edge_use_counts(m.faces)) == 2).all())
+    assert s.watertight == two_everywhere, f"G11: stats.watertight = {s.watertight}, the mesh says {two_everywhere}"
+    assert s.voxel_mm > 0 and s.pixel_mm > 0
+
+
+def check_G13(result, analysis: SketchAnalysis, recipe: Recipe) -> None:
+    """G13 NO DARK RIM: with no separately built parts, a side-on vertex
+    (|n_z| < 0.25) never carries a colour that belongs only to OUTLINE or
+    DETAIL regions."""
+    if has_separate_parts(analysis, recipe) or not has_live_fill(analysis, recipe):
+        return
+    banned = colours_only_of(analysis, recipe, {RegionKind.DETAIL, RegionKind.OUTLINE})
+    if not banned:
+        return
+    m = result.mesh
+    normals, defined = _measured(m, "normals", lambda: vertex_normals(m.vertices, m.faces))
+    side_on = defined & (np.abs(normals[:, 2]) < 0.25 - 1e-6)
+    hit = (_colours_of(m.colors[side_on]) if side_on.any() else set()) & banned
+    assert not hit, f"G13: side-on vertices (|n_z| < 0.25) carry outline/detail-only colours {sorted(hit)}"
+
+
+def check_G14(result, analysis: SketchAnalysis, recipe: Recipe) -> None:
+    """G14 THE TEXTURE."""
+    m = result.mesh
+    side = recipe.tuning.texture_size
+    assert m.has_texture and m.texture is not None and m.corner_uvs is not None, "G14: the mesh must carry a texture and UVs"
+    assert m.texture.shape == (side, side, 3), f"G14: texture is {m.texture.shape}, expected ({side}, {side}, 3)"
+    assert m.texture.dtype == np.uint8
+    assert m.corner_uvs.shape == (m.face_count, 3, 2) and m.corner_uvs.dtype == np.float32
+    seen = texture_at_corners(m)
+    used = _colours_of(seen)
+    stray = used - allowed_colours(analysis, recipe)
+    assert not stray, f"G14: the texture shows colours {sorted(stray)[:6]} at triangle corners that G4 does not allow"
+    if not recipe.tuning.paint_outlines and has_live_fill(analysis, recipe):
+        hit = used & colours_only_of(analysis, recipe, {RegionKind.OUTLINE})
+        assert not hit, f"G14: paint_outlines is False but the texture uses outline-only colours {sorted(hit)}"
+    if contains_filled_circle(analysis, recipe, 6.0 * recipe.tuning.mesh_step):
+        same = (seen == m.colors[m.faces.reshape(-1)]).all(axis=1)
+        share = float(same.mean())
+        assert share >= 0.70, f"G14: only {share:.0%} of the triangle corners have their vertex colour in the texture (need 70 %)"
+
+
+def check_G15_pixel_size(result, analysis: SketchAnalysis, recipe: Recipe) -> None:
+    """G15, first point: ``stats.pixel_mm * D`` equals H minus the height of
+    the stand within 5 %, D = height in working pixels of the bounding box of
+    the non-skipped regions."""
+    s, t = result.stats, recipe.tuning
+    _, rows = live_bbox_px(analysis, recipe)
+    drawing_mm = t.height_mm - stand_height(recipe)
+    assert abs(s.pixel_mm * rows - drawing_mm) <= 0.05 * drawing_mm, (
+        f"G15: pixel_mm * D = {s.pixel_mm:.4f} * {rows} = {s.pixel_mm * rows:.4f} mm, "
+        f"expected H minus the stand = {drawing_mm:.4f} within 5 %"
     )
-    assert s.voxel_mm > 0
+
+
+def check_G15_grid(result, analysis: SketchAnalysis, recipe: Recipe) -> None:
+    """G15, the grid spacing: never above one step; exactly one step for a
+    drawing at least 32 * mesh_step pixels tall."""
+    s, t = result.stats, recipe.tuning
+    _, rows = live_bbox_px(analysis, recipe)
+    step = t.mesh_step * s.pixel_mm
+    if s.voxel_mm > 1.01 * step:
+        # the one exception: made coarser to fit the size limits, "and a warning says so"
+        assert result.warnings, f"G15: voxel_mm = {s.voxel_mm} is above one step ({step}) and no warning explains it"
+        return
+    if rows >= 32 * t.mesh_step:
+        assert abs(s.voxel_mm - step) <= 0.01 * step, (
+            f"G15: the drawing is {rows} pixels tall (>= 32 * mesh_step), so voxel_mm must be one step "
+            f"({step}), got {s.voxel_mm}"
+        )
+
+
+def check_G15(result, analysis: SketchAnalysis, recipe: Recipe) -> None:
+    """G15 THE GRID."""
+    check_G15_pixel_size(result, analysis, recipe)
+    check_G15_grid(result, analysis, recipe)
+
+
+def check_all_but_pixel_size(result, analysis: SketchAnalysis, recipe: Recipe | None = None) -> None:
+    """Every guarantee of ``check_all`` except G15's first point (the size of
+    a working pixel) - for the tests that look at the OTHER rules on drawings
+    whose top or bottom is too thin to survive."""
+    recipe = Recipe() if recipe is None else recipe
+    check_types(result)
+    check_G1(result)
+    check_G2(result)
+    check_G3(result, recipe, analysis)
+    check_G4(result, analysis, recipe)
+    check_G8(result, analysis, recipe)
+    check_G9_plain(result, analysis, recipe)
+    check_G11(result)
+    check_G13(result, analysis, recipe)
+    check_G14(result, analysis, recipe)
+    check_G15_grid(result, analysis, recipe)
+    check_parts_built(result, recipe)
 
 
 def check_parts_built(result, recipe: Recipe) -> None:
@@ -419,10 +622,27 @@ def check_all(result, analysis: SketchAnalysis, recipe: Recipe | None = None) ->
     check_G2(result)
     check_G3(result, recipe, analysis)
     check_G4(result, analysis, recipe)
-    check_G8_minimum(result, recipe)
+    check_G8(result, analysis, recipe)
     check_G9_plain(result, analysis, recipe)
     check_G11(result)
+    check_G13(result, analysis, recipe)
+    check_G14(result, analysis, recipe)
+    check_G15_grid(result, analysis, recipe)
     check_parts_built(result, recipe)
+    check_G15_pixel_size(result, analysis, recipe)  # last, so that it never hides another rule
+
+
+def small_tuning(**changes) -> Tuning:
+    """The tuning most tests use: the finest grid (``mesh_step`` 1, so one
+    STEP is one working pixel) and the smallest texture (256), unless told
+    otherwise.  The contract's own defaults are tested with ``recipe=None``."""
+    return Tuning(**{"mesh_step": 1, "texture_size": 256, **changes})
+
+
+def small_recipe(**changes) -> Recipe:
+    """A Recipe whose tuning defaults to :func:`small_tuning`."""
+    changes.setdefault("tuning", small_tuning())
+    return Recipe(**changes)
 
 
 # --------------------------------------------------------------------------
@@ -707,10 +927,28 @@ def kit():
         check_G2=check_G2,
         check_G3=check_G3,
         check_G4=check_G4,
-        check_G8_minimum=check_G8_minimum,
+        check_G8=check_G8,
         has_main_body=has_main_body,
         check_G9_plain=check_G9_plain,
         check_G11=check_G11,
+        check_G13=check_G13,
+        check_G14=check_G14,
+        check_G15=check_G15,
+        check_G15_pixel_size=check_G15_pixel_size,
+        check_G15_grid=check_G15_grid,
+        check_all_but_pixel_size=check_all_but_pixel_size,
+        live_regions=live_regions,
+        live_bbox_px=live_bbox_px,
+        stand_height=stand_height,
+        stand_half_width=stand_half_width,
+        step_mm=step_mm,
+        has_separate_parts=has_separate_parts,
+        colours_only_of=colours_only_of,
+        contains_filled_circle=contains_filled_circle,
+        vertex_normals=vertex_normals,
+        texture_at_corners=texture_at_corners,
+        small_tuning=small_tuning,
+        small_recipe=small_recipe,
         check_parts_built=check_parts_built,
         check_all=check_all,
         disc_mask=disc_mask,

@@ -179,9 +179,11 @@ def fake_recipe_dict(index: int, roles: dict, n_regions: int) -> dict:
         parts.append({"name": fake.word()[:40], "regions": [n_regions + 1, roles["head"][0]], "build": "paint"})
     if parts:
         recipe["parts"] = parts
+    # a small texture keeps the run quick; the grid is the finest or the contract's default
+    tuning: dict = {"texture_size": 256, "mesh_step": rnd.choice([1, 2])}
     if rnd.random() < 0.6:
         height = round(rnd.uniform(20.0, 120.0), 1)
-        tuning: dict = {"height_mm": height}
+        tuning["height_mm"] = height
         if rnd.random() < 0.5:
             tuning["base_height_mm"] = round(rnd.uniform(1.0, 0.2 * height), 2)
         if rnd.random() < 0.5:
@@ -192,8 +194,22 @@ def fake_recipe_dict(index: int, roles: dict, n_regions: int) -> dict:
             tuning["smooth"] = rnd.randint(0, 6)
         if rnd.random() < 0.3:
             tuning["paint_outlines"] = False
-        recipe["tuning"] = tuning
+    recipe["tuning"] = tuning
     return recipe
+
+
+def fake_recipe(kit, an: SketchAnalysis, index: int, roles: dict, route: int) -> tuple[dict, Recipe]:
+    """The made-up recipe for drawing ``index`` as (dict, Recipe).  G12 only
+    promises a model when the non-skipped regions contain a filled circle of
+    radius 3 STEPS, so where a skipped eye or belt leaves no circle of 6
+    pixels the recipe falls back to the finest grid (3 pixels are enough)."""
+    as_dict = fake_recipe_dict(index, roles, len(an.regions))
+    recipe = recipe_by_route(route, as_dict)
+    if not kit.contains_filled_circle(an, recipe, 3 * recipe.tuning.mesh_step):
+        as_dict["tuning"]["mesh_step"] = 1
+        recipe = recipe_by_route(route, as_dict)
+    assert kit.contains_filled_circle(an, recipe, 3 * recipe.tuning.mesh_step), "the generator must draw a round body"
+    return as_dict, recipe
 
 
 def recipe_by_route(route: int, as_dict: dict) -> Recipe | None:
@@ -244,8 +260,8 @@ def test_bulk_generated_drawings_are_valid_analyses_with_a_round_body():
 def test_bulk_realistic_drawings_build_and_keep_every_guarantee(build, kit, index):
     labels, colours, kinds, roles = fake_drawing(index)
     an = SketchAnalysis.from_labels(labels_in_format(labels, index % 5), colours, kinds)
-    recipe = recipe_by_route(index % 3, fake_recipe_dict(index, roles, len(colours)))
-    result = build(an, recipe)  # G12: the body is a filled circle of radius >= 6 and is never skipped
+    _, recipe = fake_recipe(kit, an, index, roles, index % 3)
+    result = build(an, recipe)  # G12: the body holds a filled circle of radius >= 3 steps and is never skipped
     kit.check_all(result, an, recipe)
     body_colour = tuple(an.region(roles["body"][0]).color)
     used = kit.colour_set(result.mesh)
@@ -262,7 +278,7 @@ def test_bulk_realistic_drawings_build_and_keep_every_guarantee(build, kit, inde
 def test_bulk_recipe_from_object_dict_and_json_text_give_the_same_piece(build, kit, index):
     labels, colours, kinds, roles = fake_drawing(index)
     an = SketchAnalysis.from_labels(labels, colours, kinds)
-    as_dict = fake_recipe_dict(index, roles, len(colours))
+    as_dict, _ = fake_recipe(kit, an, index, roles, 0)  # a grid on which G12 promises a model
     made = [recipe_by_route(route, as_dict) for route in range(3)]
     assert made[0] == made[1] == made[2]
     results = [build(an, recipe) for recipe in made]
@@ -276,7 +292,7 @@ def test_bulk_recipe_json_file_round_trip_rebuilds_the_same_piece(build, kit, in
     read back with model_validate_json - "change a word, rebuild"."""
     labels, colours, kinds, roles = fake_drawing(index)
     an = SketchAnalysis.from_labels(labels, colours, kinds)
-    recipe = Recipe.model_validate(fake_recipe_dict(index, roles, len(colours)))
+    _, recipe = fake_recipe(kit, an, index, roles, 0)  # a grid on which G12 promises a model
     path = tmp_path / "recipe.json"
     path.write_text(recipe.model_dump_json(indent=2), encoding="utf-8")
     reread = Recipe.model_validate_json(path.read_text(encoding="utf-8"))
@@ -290,7 +306,7 @@ def test_bulk_label_map_in_every_accepted_form_gives_the_same_piece(build, kit, 
     meshes = []
     for which in range(5):
         an = SketchAnalysis.from_labels(labels_in_format(labels, which), colours, kinds)
-        meshes.append(kit.mesh_bytes(build(an, None).mesh))
+        meshes.append(kit.mesh_bytes(build(an, kit.small_recipe()).mesh))
     assert all(m == meshes[0] for m in meshes[1:])
 
 
@@ -319,8 +335,9 @@ def test_bulk_many_tiny_drawings_with_default_and_made_up_recipes(build, kit):
             "thickness": rnd.choice(["flat", "thin", "normal", "round"]),
             "base": rnd.choice(["disc", "square", "none"]),
             "back": rnd.choice(["plain", "mirror"]),
+            "tuning": {"mesh_step": 1, "texture_size": 256},  # radius 3 pixels = 3 steps on the finest grid
         }
-        recipe = None if index % 4 == 3 else recipe_by_route(index % 3, as_dict)
+        recipe = kit.small_recipe() if index % 4 == 3 else recipe_by_route(index % 3, as_dict)
         try:
             result = build(an, recipe)
         except ShapeEmptyError:

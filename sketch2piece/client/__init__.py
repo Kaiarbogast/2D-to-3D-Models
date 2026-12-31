@@ -13,6 +13,12 @@ same network imports to use it::
     files = s2p.download(piece["id"], "assets/dragon", keys=["glb", "sprites", "sprites_meta"])
     print(files["glb"])                           # assets/dragon/dragon.glb
 
+    # later in the game: the dragon picks up a sword, then loses it again
+    piece = s2p.add_item(piece["id"], "sword.png", "sword", placement="beside", x=0.85, y=0.45, scale=0.5)
+    s2p.download(piece["id"], "assets/dragon")    # same file names, new content
+    piece = s2p.change_item(piece["id"], "sword", rotate_deg=30)
+    piece = s2p.remove_item(piece["id"], "sword")
+
 This is ONE file that needs nothing but Python itself (3.8 or newer).  You may
 copy it on its own into your application, for example as
 ``sketch2piece_client.py``, and ``from sketch2piece_client import Client``.
@@ -155,6 +161,9 @@ _EARLY_ANSWER_WAIT_S = 0.1
 request on its head alone (see ``Client._talk``)."""
 
 _PIECE_ID_RE = re.compile(r"p[0-9a-f]{16}")
+_ITEM_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
+"""An item's name within a piece: 1-40 letters, digits, '-' or '_', the first
+a letter or digit."""
 _URL_RE = re.compile(
     r"(?P<scheme>[Hh][Tt][Tt][Pp][Ss]?)://"
     r"(?P<host>\[[^\[\]]*\]|[^/?#@:\[\]\\]+)"
@@ -264,13 +273,33 @@ def _parse_url(url: Any) -> Tuple[bool, str, int, str]:
 
 
 def _checked_id(piece_id: Any) -> str:
-    """``piece_id`` if it is a piece id - else ClientInputError (nothing is sent)."""
-    if not isinstance(piece_id, str) or _PIECE_ID_RE.fullmatch(piece_id) is None:
+    """``piece_id`` if it is a piece id - else ClientInputError (nothing is sent).
+
+    What is returned is the checked text itself, as a plain ``str``: it
+    becomes part of an address, so nothing unchecked may ride along."""
+    match = _PIECE_ID_RE.fullmatch(piece_id) if isinstance(piece_id, str) else None
+    if match is None:
         raise ClientInputError(
             "piece_id must be a piece id as given by the server (the letter p and 16 hexadecimal "
             "digits, like p0123456789abcdef), not %s" % _short(piece_id, 40)
         )
-    return piece_id
+    return match.group(0)
+
+
+def _checked_item_id(item_id: Any) -> str:
+    """``item_id`` if it is an item id - else ClientInputError (nothing is sent).
+
+    An item id is 1 to 40 characters, each an ASCII letter, a digit, '-' or
+    '_', the first one a letter or digit.  None, an empty text and any other
+    type are refused.  Like a piece id it becomes part of an address, so the
+    checked text itself is returned, as a plain ``str``."""
+    match = _ITEM_ID_RE.fullmatch(item_id) if isinstance(item_id, str) else None
+    if match is None:
+        raise ClientInputError(
+            "item_id must be 1 to 40 letters, digits, '-' or '_', starting with a letter or digit "
+            "(like sword or shield-2), not %s" % _short(item_id, 60)
+        )
+    return match.group(0)
 
 
 def _checked_text(value: Any, what: str) -> str:
@@ -311,6 +340,20 @@ def _checked_texts(value: Any, what: str) -> List[str]:
     return items
 
 
+_ITEM_SETTINGS = (
+    ("placement", _checked_text),
+    ("x", _checked_number),
+    ("y", _checked_number),
+    ("scale", _checked_number),
+    ("rotate_deg", _checked_number),
+    ("flip", _checked_flag),
+    ("thickness", _checked_text),
+    ("hidden", _checked_flag),
+)
+"""How an item is worn: each setting's name and the check of its type, in the
+order they are written into a request."""
+
+
 def _default_name(path: str) -> str:
     """The base name for the model files when none was given: the sketch's
     file name without its ending, every character that is not an ASCII
@@ -324,25 +367,37 @@ def _default_name(path: str) -> str:
     return name
 
 
-def _read_sketch(sketch: Any) -> Tuple[bytes, str]:
-    """The picture's bytes and the default piece name - else ClientInputError."""
-    if isinstance(sketch, (bytes, bytearray)):
-        if not sketch:
-            raise ClientInputError("sketch is empty: it must be the bytes of a picture file")
-        return bytes(sketch), "piece"
-    if not isinstance(sketch, (str, os.PathLike)):
+def _default_item_id(path: str) -> str:
+    """The id for an item when none was given: the drawing's file name without
+    its ending, every character that is not an ASCII letter, digit, '-' or
+    '_' replaced by '_'.  So that the result is always an id the server
+    accepts, leading '_' / '-' are dropped, it is cut to 40 characters, and
+    "item" is used when nothing usable is left."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return re.sub(r"[^A-Za-z0-9_-]", "_", stem).lstrip("_-")[:40] or "item"
+
+
+def _read_picture(picture: Any, what: str) -> Tuple[bytes, Optional[str]]:
+    """The bytes of a picture given as a file's path or as bytes, and the path
+    as text (None when bytes were given) - else ClientInputError.  ``what`` is
+    the argument's name for the message ("sketch" or "drawing")."""
+    if isinstance(picture, (bytes, bytearray)):
+        if not picture:
+            raise ClientInputError("%s is empty: it must be the bytes of a picture file" % what)
+        return bytes(picture), None
+    if not isinstance(picture, (str, os.PathLike)):
         raise ClientInputError(
-            "sketch must be the path of a picture file or the bytes of one, not %s" % _kind(sketch)
+            "%s must be the path of a picture file or the bytes of one, not %s" % (what, _kind(picture))
         )
     path = None
     try:
-        path = os.fspath(sketch)
+        path = os.fspath(picture)
     except Exception:
         path = None
     if not isinstance(path, str):
-        raise ClientInputError("sketch must be the path of a picture file as text, or the bytes of one")
+        raise ClientInputError("%s must be the path of a picture file as text, or the bytes of one" % what)
     if not path:
-        raise ClientInputError("sketch is an empty text: it must be the path of a picture file")
+        raise ClientInputError("%s is an empty text: it must be the path of a picture file" % what)
     data = None
     problem = None
     try:
@@ -356,10 +411,40 @@ def _read_sketch(sketch: Any) -> Tuple[bytes, str]:
     except Exception as exc:
         problem = "cannot be read (%s)" % type(exc).__name__
     if problem is not None:
-        raise ClientInputError("sketch file %s %s" % (_short(path), problem))
+        raise ClientInputError("%s file %s %s" % (what, _short(path), problem))
     if not data:
-        raise ClientInputError("sketch file %s is empty" % _short(path))
-    return data, _default_name(path)
+        raise ClientInputError("%s file %s is empty" % (what, _short(path)))
+    return data, path
+
+
+def _read_sketch(sketch: Any) -> Tuple[bytes, str]:
+    """The sketch's bytes and the default piece name - else ClientInputError."""
+    data, path = _read_picture(sketch, "sketch")
+    return data, "piece" if path is None else _default_name(path)
+
+
+def _item_settings(settings: Mapping[str, Any]) -> dict:
+    """Those of an item's settings that were given (are not None), each
+    checked for its TYPE - else ClientInputError.  Whether a value is one the
+    server accepts (a known placement, a number in range) is the server's
+    decision."""
+    given = {}
+    for name, check in _ITEM_SETTINGS:
+        if settings[name] is not None:
+            given[name] = check(settings[name], name)
+    return given
+
+
+def _item_body(request: dict) -> bytes:
+    """An item request as the JSON text to send - else ClientInputError."""
+    body = None
+    try:
+        body = json.dumps(request, allow_nan=False).encode("ascii")
+    except Exception:  # e.g. a whole number with thousands of digits
+        body = None
+    if body is None:
+        raise ClientInputError("the item's settings cannot be written as JSON: a number in them is not an ordinary one")
+    return body
 
 
 def _plain_json(value: Any) -> Any:
@@ -426,6 +511,30 @@ def _error_problem(error: Any) -> Optional[str]:
     return None
 
 
+def _items_problem(items: Any) -> Optional[str]:
+    """None if ``items`` is a list of Items (contracts/server.yaml), else what
+    is wrong: every item must be a JSON object with a text 'id', and those of
+    its settings that are there must have the right type."""
+    if not isinstance(items, list):
+        return "'items' is not a list"
+    for item in items:
+        if not isinstance(item, dict):
+            return "'items' holds something that is not a JSON object"
+        if not isinstance(item.get("id"), str):
+            return "'items' holds an item without a text 'id'"
+        for field in ("placement", "thickness"):
+            if item.get(field) is not None and not isinstance(item[field], str):
+                return "an item's '%s' is not text" % field
+        for field in ("x", "y", "scale", "rotate_deg"):
+            value = item.get(field)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+                return "an item's '%s' is not a number" % field
+        for field in ("flip", "hidden"):
+            if item.get(field) is not None and not isinstance(item[field], bool):
+                return "an item's '%s' is not true or false" % field
+    return None
+
+
 def _piece_problem(doc: Any) -> Optional[str]:
     """None if ``doc`` is a PieceDocument (contracts/server.yaml), else what is
     wrong.  Fields this client does not know are left alone."""
@@ -461,6 +570,12 @@ def _piece_problem(doc: Any) -> Optional[str]:
         for address in files.values():
             if not isinstance(address, str):
                 return "a piece's 'files' holds something that is not an address"
+    if doc.get("revision") is not None and _count_problem(doc, "revision") is not None:
+        return "a piece's 'revision' is not a count"
+    if doc.get("items") is not None:
+        problem = _items_problem(doc["items"])
+        if problem is not None:
+            return "a piece's " + problem
     return None
 
 
@@ -701,8 +816,11 @@ class Client:
           never followed.
         * Wrong arguments raise ClientInputError before anything is sent.
         * An error answer raises ServerRefusedError (``status``, ``kind``,
-          ``message``): 401 = password missing or wrong, 404 = unknown piece,
-          409 = piece not finished, 503 = server busy.
+          ``message``): 401 = password missing or wrong, 404 = unknown piece
+          or item, 409 = not possible now (piece not finished, item id taken
+          ...; see ``kind``), 503 = server busy.  ``kind`` and ``message``
+          are the server's own words, unchanged - except that the password,
+          should it occur in them, is blotted out.
         * No connection, a timeout, an answer that is not what a sketch2piece
           server sends, or an answer larger than MAX_DOWNLOAD_BYTES raises
           ServerUnreachableError.
@@ -1011,6 +1129,178 @@ class Client:
         """
         return self._guarded(self._delete, piece_id)
 
+    # -- items: what a piece wears ------------------------------------------
+    def add_item(
+        self,
+        piece_id: str,
+        drawing: SketchInput,
+        item_id: str | None = None,
+        *,
+        placement: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        scale: float | None = None,
+        rotate_deg: float | None = None,
+        flip: bool | None = None,
+        thickness: str | None = None,
+        hidden: bool | None = None,
+    ) -> dict:
+        """Put an item (armour, a weapon, a hat ...) on a finished piece.
+
+        Inputs
+            piece_id   a piece id as the server gave it
+            drawing    the item's picture: the path of a picture file (str or
+                       path object), or the bytes of one (bytes / bytearray)
+            item_id    the item's name within the piece: 1 to 40 ASCII
+                       letters, digits, '-' or '_', the first a letter or
+                       digit.  None = the drawing's file name without its
+                       ending, with every character that is not an ASCII
+                       letter, digit, '-' or '_' replaced by '_' - leading
+                       '_' / '-' dropped and cut to 40 characters so the
+                       server accepts it - and "item" for bytes or when
+                       nothing usable is left
+            placement  how it is worn (text): "front" (the server's default),
+                       "beside", "behind", "painted" or "erase"
+            x, y       where the centre of the drawing goes on the piece's
+                       canvas (numbers): 0-1 from left to right and from top
+                       to bottom
+            scale      height of the drawing as a share of the canvas height
+                       (a number)
+            rotate_deg clockwise turn in degrees (a number)
+            flip       True = mirror the drawing left-to-right
+            thickness  "flat", "thin", "normal" or "round" (text)
+            hidden     True = keep it with the piece but build without it
+            Settings left at None are not sent; the server then uses its
+            defaults (drawn where it was drawn, worn in front).
+
+        The client checks only the TYPES of the settings; whether a value is
+        one the server knows or is in range is the server's decision (it
+        answers 400 and names the field).  Exactly one
+        ``POST /api/pieces/<piece id>/items`` is sent per call.  Its body is
+        JSON with ``id``, the picture as base64 in ``drawing``, and those of
+        the settings that are not None.
+
+        Output - the piece's new document, a dict, once the server has
+        rebuilt the piece: status "done", ``revision`` one higher, ``items``
+        with the new item at the end.  The addresses in ``files`` are the
+        same as before but their content is new - fetch or download them
+        again.
+
+        Errors - after any of them the piece on the server is as it was.
+            ClientInputError        ``piece_id`` is not a piece id; ``item_id``
+                                    is not such a name (also ""); the drawing
+                                    is neither a path nor bytes (also None),
+                                    the file does not exist, is a folder or
+                                    cannot be read, the file or the bytes are
+                                    empty; a setting has the wrong type (True
+                                    is not a number, 1 is not a flag).
+                                    Nothing is sent.
+            ServerRefusedError      404 no such piece; 409 with ``.kind``
+                                    'ItemExists' (the id is taken),
+                                    'TooManyItems', 'Busy' (another change of
+                                    this piece is still running - try again),
+                                    'NotReady' (the piece is not finished) or
+                                    'NotChangeable' (the server no longer has
+                                    its drawings); 422 the piece could not be
+                                    rebuilt with this item, e.g. the picture
+                                    is not a readable picture; 400 a value
+                                    the server does not accept; 401 password;
+                                    413 picture too large; 503 server busy.
+            ServerUnreachableError  no usable answer - also an answer that is
+                                    not the document of a finished piece.  If
+                                    the request timed out the change may
+                                    still have been made: look with ``get``.
+        """
+        settings = {
+            "placement": placement, "x": x, "y": y, "scale": scale, "rotate_deg": rotate_deg, "flip": flip,
+            "thickness": thickness, "hidden": hidden,
+        }
+        return self._guarded(self._add_item, piece_id, drawing, item_id, settings)
+
+    def change_item(
+        self,
+        piece_id: str,
+        item_id: str,
+        *,
+        drawing: SketchInput | None = None,
+        placement: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        scale: float | None = None,
+        rotate_deg: float | None = None,
+        flip: bool | None = None,
+        thickness: str | None = None,
+        hidden: bool | None = None,
+    ) -> dict:
+        """Change how an item is worn, or its drawing.
+
+        Inputs
+            piece_id   a piece id
+            item_id    the item's id as given when it was put on
+            drawing    a new picture for the item (path or bytes, as in
+                       ``add_item``); None = keep the picture
+            placement ... hidden
+                       as in ``add_item``; None = leave as it is
+        Only what is given changes; everything else stays.  At least one of
+        ``drawing`` and the settings must be given.
+
+        Exactly one ``PATCH /api/pieces/<piece id>/items/<item id>`` is sent
+        per call; its body is JSON with only what was given (a new drawing as
+        base64 in ``drawing``).  Types are checked here, values by the server
+        (see ``add_item``).
+
+        Output - the piece's new document, a dict: status "done",
+        ``revision`` one higher, the item in ``items`` changed.  Fetch or
+        download the files again.
+
+        Errors - after any of them the piece on the server is as it was.
+            ClientInputError        nothing to change was given (everything
+                                    None); ``piece_id`` is not a piece id;
+                                    ``item_id`` is not an item id (also None
+                                    or ""); a drawing that is not a readable,
+                                    non-empty picture file or bytes; a
+                                    setting of the wrong type.  Nothing is
+                                    sent.
+            ServerRefusedError      404 no such piece, or no such item on it;
+                                    409 'Busy', 'NotReady' or 'NotChangeable';
+                                    422 the piece could not be rebuilt with
+                                    this change; 400, 401, 413, 503 as in
+                                    ``add_item``.
+            ServerUnreachableError  as in ``add_item``.
+        """
+        settings = {
+            "placement": placement, "x": x, "y": y, "scale": scale, "rotate_deg": rotate_deg, "flip": flip,
+            "thickness": thickness, "hidden": hidden,
+        }
+        return self._guarded(self._change_item, piece_id, item_id, drawing, settings)
+
+    def remove_item(self, piece_id: str, item_id: str) -> dict:
+        """Take an item off a piece.
+
+        Inputs
+            piece_id  a piece id
+            item_id   the item's id as given when it was put on
+
+        Exactly one ``DELETE /api/pieces/<piece id>/items/<item id>`` is
+        sent per call (no body).
+
+        Output - the piece's new document, a dict: status "done",
+        ``revision`` one higher, the item gone from ``items``.  Fetch or
+        download the files again.
+
+        Errors - after any of them the piece on the server is as it was.
+            ClientInputError        ``piece_id`` is not a piece id or
+                                    ``item_id`` is not an item id (also None
+                                    or ""); nothing is sent.
+            ServerRefusedError      404 no such piece, or no such item on it;
+                                    409 'Busy', 'NotReady' or 'NotChangeable';
+                                    422 the piece could not be rebuilt
+                                    without the item; 401 password; 503
+                                    server busy.
+            ServerUnreachableError  as in ``add_item``.
+        """
+        return self._guarded(self._remove_item, piece_id, item_id)
+
     # -- behind the public interface -----------------------------------------
     def _guarded(self, work: Any, *args: Any) -> Any:
         """Run one public call so that only ClientErrors come out of it and
@@ -1100,7 +1390,7 @@ class Client:
 
     def _wait(self, piece_id: Any, timeout_s: Any, poll_s: Any) -> dict:
         started = time.monotonic()
-        _checked_id(piece_id)
+        piece_id = _checked_id(piece_id)
         patience = _positive_seconds(timeout_s, "timeout_s")
         pause = _positive_seconds(poll_s, "poll_s")
         return self._until_finished(piece_id, started + patience, pause, patience)
@@ -1175,12 +1465,65 @@ class Client:
         self._check_status(status, data, (204, 200))
         return None
 
+    def _add_item(self, piece_id: Any, drawing: Any, item_id: Any, settings: Mapping[str, Any]) -> dict:
+        piece = _checked_id(piece_id)
+        request: dict = {"id": "", "drawing": ""}
+        if item_id is not None:
+            request["id"] = _checked_item_id(item_id)
+        request.update(_item_settings(settings))
+        picture, path = _read_picture(drawing, "drawing")
+        if item_id is None:
+            request["id"] = "item" if path is None else _default_item_id(path)
+        request["drawing"] = base64.b64encode(picture).decode("ascii")
+        return self._changed(
+            self._ask("POST", "/api/pieces/%s/items" % piece, body=_item_body(request), expect=(200, 201))
+        )
+
+    def _change_item(self, piece_id: Any, item_id: Any, drawing: Any, settings: Mapping[str, Any]) -> dict:
+        piece = _checked_id(piece_id)
+        item = _checked_item_id(item_id)
+        given = _item_settings(settings)
+        request: dict = {}
+        if drawing is not None:
+            picture, _path = _read_picture(drawing, "drawing")
+            request["drawing"] = base64.b64encode(picture).decode("ascii")
+        request.update(given)
+        if not request:
+            raise ClientInputError(
+                "change_item was given nothing to change: pass a new drawing or at least one of placement, x, y, "
+                "scale, rotate_deg, flip, thickness, hidden"
+            )
+        return self._changed(
+            self._ask("PATCH", "/api/pieces/%s/items/%s" % (piece, item), body=_item_body(request))
+        )
+
+    def _remove_item(self, piece_id: Any, item_id: Any) -> dict:
+        piece = _checked_id(piece_id)
+        item = _checked_item_id(item_id)
+        return self._changed(self._ask("DELETE", "/api/pieces/%s/items/%s" % (piece, item)))
+
     # -- what the server's answers mean ------------------------------------
     def _piece(self, doc: Any) -> dict:
         """``doc`` if it is a piece's document - else ServerUnreachableError."""
         problem = _piece_problem(doc)
         if problem is not None:
             raise self._not_ours(problem)
+        return doc
+
+    def _changed(self, doc: Any) -> dict:
+        """The answer to a change of a piece's items: the document of the
+        rebuilt piece.  The server answers a change only when the rebuild has
+        ended, and a change that did not work leaves the piece finished as it
+        was - so anything but the document of a finished piece is not what a
+        sketch2piece server sends.  (A document that says "failed" raises
+        PieceFailedError, as it does everywhere else.)"""
+        doc = self._piece(doc)
+        if doc["status"] == "failed":
+            raise self._failed(doc)
+        if doc["status"] != "done":
+            raise self._not_ours(
+                "the answer to a change must be the finished piece, but its status is '%s'" % doc["status"]
+            )
         return doc
 
     def _failed(self, doc: dict, status: Optional[int] = None) -> PieceFailedError:

@@ -6,7 +6,9 @@ The client is tested against a stand-in server written here from
   * listens on 127.0.0.1, on a port chosen by the system, and nowhere else;
   * writes down every request it receives (method, address, headers, body);
   * behaves like a sketch2piece server by default (health, making pieces,
-    asking again, files, zip, removing, password, 400/404/409/411/415);
+    asking again, files, zip, removing, password, 400/404/409/411/415, and -
+    contract revision 3 - putting items on a piece, changing them and taking
+    them off, with a new ``revision`` and new file contents each time);
   * can be told to misbehave: any status, any body, any header, a delay,
     hanging up without a word, raw bytes that are not a web answer at all, a
     Content-Length that lies, an answer that never ends.
@@ -46,6 +48,11 @@ HOST = "127.0.0.1"
 ID_RE = re.compile(r"p[0-9a-f]{16}")
 SAFE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 REQUEST_FIELDS = ("sketch", "description", "name", "use_model", "recipe", "height_mm", "mesh_step", "sprites", "work_size", "formats", "wait")
+# items (server.yaml: ItemRequest, ItemChange, Item)
+ITEM_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
+ITEM_SETTINGS = ("placement", "x", "y", "scale", "rotate_deg", "flip", "thickness", "hidden")
+ITEM_DEFAULTS = {"placement": "front", "x": 0.5, "y": 0.5, "scale": 1.0, "rotate_deg": 0.0, "flip": False, "thickness": None, "hidden": False}
+MAX_ITEMS = 12
 CANARY = "CANARY-outside-the-download-folder-41c7"
 EVIL = b"EVIL-CONTENT-written-where-it-must-not-be-9e2f"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -159,8 +166,9 @@ class Seen:
         self.path = target.split("?", 1)[0]
         self.headers = headers
         self.body = body
-        self.fields = None  # the JSON object of a POST /api/pieces that could be read
+        self.fields = None  # the JSON object of a POST /api/pieces (or of an item request) that could be read
         self.sketch = None  # ... and its picture, decoded
+        self.drawing = None  # the picture of an item request, decoded
 
     def header(self, name: str, default=None):
         for key, value in self.headers:
@@ -194,6 +202,24 @@ class FakePiece:
         self.asked = 0
         self.extra: dict = {}  # put on top of the document as it is (also to break it)
         self.drop: tuple = ()  # fields left out of the document (to break it)
+        self.revision = 0  # how often its items were changed
+        self.items: list[dict] = []  # what it wears, in the order it was put on
+        self.drawings: dict[str, bytes] = {}  # item id -> the picture that was sent for it
+
+    def wear(self, item_id: str = "sword", drawing: bytes = b"a drawing", **settings) -> dict:
+        """Put an item on without a request (to prepare a test)."""
+        item = {"id": item_id, **ITEM_DEFAULTS, **settings}
+        self.items.append(item)
+        self.drawings[item_id] = drawing
+        self.rebuilt()
+        return item
+
+    def rebuilt(self) -> None:
+        """One more change was made: the revision goes up and every file has
+        new content under its old address."""
+        self.revision += 1
+        for key, (address, content) in list(self.files.items()):
+            self.files[key] = [address, content[:8] + fake_bytes(f"{self.id}/{key}/revision {self.revision}")]
 
     def put(self, key: str, name_or_address: str, content: bytes) -> str:
         """List a file.  A plain name gets the usual address; anything else is
@@ -232,6 +258,8 @@ class FakePiece:
             "timings_s": {"total": 0.25} if done else None,
             "files": {key: address for key, (address, _) in self.files.items()} if done else {},
             "bundle": f"/api/pieces/{self.id}/bundle.zip" if done else None,
+            "revision": self.revision,
+            "items": [dict(item) for item in self.items],
         }
         document.update(self.extra)
         for field in self.drop:
@@ -407,6 +435,10 @@ class FakeServer:
         self.finish_as = "done"
         self.build_delay = 0.0
         self.failure = {"kind": "SketchEmptyError", "message": "Nothing was drawn in the picture."}
+        # what a change of a piece's items does: done | failed (422) | crashed (500) | busy (503) |
+        # changing (409 Busy) | notchangeable (409)
+        self.item_mode = "done"
+        self.item_failure = {"kind": "SketchInputError", "message": "The picture of the item is not a readable picture."}
         self.health_extra: dict = {}
         self._counter = 0
         self._httpd = _Httpd(self)
@@ -532,6 +564,9 @@ class FakeServer:
                 del self.pieces[piece.id]
                 return Reply(204)
             return self._error(405, "MethodNotAllowed", "Not that way.")
+        match = re.fullmatch(r"/api/pieces/([^/]+)/items(?:/([^/]*))?", path)
+        if match:
+            return self._items(seen, match.group(1), match.group(2))
         match = re.fullmatch(r"/api/pieces/(p[0-9a-f]{16})/bundle\.zip", path)
         if match and method == "GET":
             piece = self.pieces.get(match.group(1))
@@ -622,6 +657,112 @@ class FakeServer:
             return Reply(500 if self.mode == "crashed" else 422, json_body=piece.document(), delay=self.build_delay)
         piece.finish("done")
         return Reply(201, json_body=piece.document(), headers=location, delay=self.build_delay)
+
+
+    # -- items (S19 - S23, as server.yaml describes them) --------------------------
+    def _items(self, seen: Seen, pid: str, item_id: str | None) -> Reply:
+        method = seen.method
+        if method not in (("POST",) if item_id is None else ("PATCH", "DELETE")):
+            return self._error(405, "MethodNotAllowed", "Not that way.")
+        piece = self.pieces.get(pid)
+        if piece is None:
+            return self._error(404, "NotFound", "There is no such piece.")
+        fields: dict = {}
+        if method != "DELETE":
+            refusal = self._item_body(seen, adding=method == "POST")
+            if refusal is not None:
+                return refusal
+            fields = seen.fields
+        if piece.status != "done":
+            return self._error(409, "NotReady", "The piece is not finished.")
+        worn = {item["id"]: item for item in piece.items}
+        if method == "POST":
+            if fields["id"] in worn:
+                return self._error(409, "ItemExists", f"The piece already wears an item called {fields['id']}.")
+            if len(piece.items) >= MAX_ITEMS:
+                return self._error(409, "TooManyItems", f"A piece can wear at most {MAX_ITEMS} items.")
+        elif item_id not in worn:
+            return self._error(404, "NotFound", "The piece wears no such item.")
+        refusals = {
+            "busy": (503, "Busy", "Too many requests are waiting; try again later.", {"Retry-After": "5"}),
+            "changing": (409, "Busy", "Another change of this piece is still running; try again.", None),
+            "notchangeable": (409, "NotChangeable", "The server no longer has the drawings of this piece.", None),
+            "failed": (422, self.item_failure["kind"], self.item_failure["message"], None),
+            "crashed": (500, "InternalError", "Something went wrong on the server while rebuilding.", None),
+        }
+        if self.item_mode in refusals:
+            status, kind, message, headers = refusals[self.item_mode]
+            reply = self._error(status, kind, message, headers)
+            reply.delay = self.build_delay if self.item_mode in ("failed", "crashed") else 0.0
+            return reply
+        settings = {key: value for key, value in fields.items() if key in ITEM_SETTINGS and (value is not None or method == "POST")}
+        if method == "POST":
+            piece.items.append({"id": fields["id"], **ITEM_DEFAULTS, **settings})
+            piece.drawings[fields["id"]] = seen.drawing
+        elif method == "PATCH":
+            worn[item_id].update(settings)
+            if seen.drawing is not None:
+                piece.drawings[item_id] = seen.drawing
+        else:
+            piece.items.remove(worn[item_id])
+            piece.drawings.pop(item_id, None)
+        piece.rebuilt()
+        return Reply(200, json_body=piece.document(), delay=self.build_delay)
+
+    def _item_body(self, seen: Seen, adding: bool) -> Reply | None:
+        """Read the body of an item request into ``seen.fields`` and
+        ``seen.drawing`` - or say why it is refused."""
+        bad = lambda message: self._error(400, "BadRequest", message)  # noqa: E731
+        if seen.header("Content-Length") is None:
+            return self._error(411, "LengthRequired", "The request has no Content-Length.")
+        if (seen.header("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+            return self._error(415, "UnsupportedMediaType", "The request is not application/json.")
+        try:
+            fields = json.loads(seen.body.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            return bad("The body is not JSON.")
+        if not isinstance(fields, dict):
+            return bad("The body is not a JSON object.")
+        known = (("id", "drawing") if adding else ("drawing",)) + ITEM_SETTINGS
+        for key in fields:
+            if key not in known:
+                return bad(f"Unknown field: {key}")
+        if adding and not (isinstance(fields.get("id"), str) and ITEM_ID_RE.fullmatch(fields["id"])):
+            return bad("id: not a usable item id")
+        drawing = fields.get("drawing")
+        picture = None
+        if drawing is not None or adding:
+            if not isinstance(drawing, str):
+                return bad("drawing: missing")
+            try:
+                picture = base64.b64decode(drawing, validate=True)
+            except (binascii.Error, ValueError):
+                return bad("drawing: not valid base64")
+            if not picture:
+                return bad("drawing: empty")
+        checks = (
+            ("placement", lambda value: value in ("front", "beside", "behind", "painted", "erase")),
+            ("x", lambda value: _number(value) and -1 <= value <= 2),
+            ("y", lambda value: _number(value) and -1 <= value <= 2),
+            ("scale", lambda value: _number(value) and 0.05 <= value <= 4),
+            ("rotate_deg", lambda value: _number(value) and -360 <= value <= 360),
+            ("flip", lambda value: isinstance(value, bool)),
+            ("thickness", lambda value: value in ("flat", "thin", "normal", "round")),
+            ("hidden", lambda value: isinstance(value, bool)),
+        )
+        for key, accepts in checks:
+            if key not in fields:
+                continue
+            nothing_is_fine = not adding or key == "thickness"  # in a change, null means "leave it"
+            if fields[key] is None and nothing_is_fine:
+                continue
+            if isinstance(fields[key], (list, dict)) or not accepts(fields[key]):
+                return bad(f"{key}: not acceptable")
+        if not adding and all(value is None for value in fields.values()):
+            return bad("Nothing to change: give at least one field.")
+        seen.fields = fields
+        seen.drawing = picture
+        return None
 
 
 def _number(value) -> bool:
@@ -786,6 +927,10 @@ def kit() -> SimpleNamespace:
         HOST=HOST,
         ID_RE=ID_RE,
         REQUEST_FIELDS=REQUEST_FIELDS,
+        ITEM_SETTINGS=ITEM_SETTINGS,
+        ITEM_DEFAULTS=ITEM_DEFAULTS,
+        ITEM_ID_RE=ITEM_ID_RE,
+        MAX_ITEMS=MAX_ITEMS,
         CANARY=CANARY,
         EVIL=EVIL,
         PNG_SIGNATURE=PNG_SIGNATURE,

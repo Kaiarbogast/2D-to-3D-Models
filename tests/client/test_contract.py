@@ -2,8 +2,11 @@
 
 Written from ``contracts/client.py`` and ``contracts/server.yaml`` only.  The
 client talks to the stand-in server of conftest.py, which keeps a record of
-every request and can be told to misbehave.  Each rule K1 - K10 has tests
-named after it; the methods and the "stands on its own" promise follow.
+every request and can be told to misbehave.  Each rule K1 - K12 has tests
+named after it; the methods and the "stands on its own" promise follow, and
+at the end what contract revision 3 added: the three methods for the items a
+piece wears (K11, K12) and K5 as it is now spelled out (the server's own
+words exactly - minus the password).
 
 Nothing here contacts anything but 127.0.0.1, on ports chosen by the system.
 """
@@ -42,7 +45,7 @@ PASSWORD = "Cl1ent-pa55/word+=:~z"
 GOOD_ID = "p0123456789abcdef"
 OTHER_ID = "pfedcba9876543210"
 PICTURE = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) + b"the test picture"
-METHODS = ("health", "build", "get", "wait", "pieces", "fetch", "download", "bundle", "delete")
+METHODS = ("health", "build", "get", "wait", "pieces", "fetch", "download", "bundle", "delete", "add_item", "change_item", "remove_item")
 
 CALLS = {
     "health": lambda client, lab: client.health(),
@@ -55,13 +58,17 @@ CALLS = {
     "download": lambda client, lab: client.download(GOOD_ID, lab.root / "downloaded"),
     "bundle": lambda client, lab: client.bundle(GOOD_ID),
     "delete": lambda client, lab: client.delete(GOOD_ID),
+    "add_item": lambda client, lab: client.add_item(GOOD_ID, PICTURE, "hat"),
+    "change_item": lambda client, lab: client.change_item(GOOD_ID, "sword", x=0.25),
+    "remove_item": lambda client, lab: client.remove_item(GOOD_ID, "sword"),
 }
 
 
 def served(lab, token=None, **settings):
-    """A stand-in server that already knows one finished piece, GOOD_ID."""
+    """A stand-in server that already knows one finished piece, GOOD_ID,
+    which wears one item, "sword"."""
     fake = lab.fake(token, **settings)
-    fake.add_piece("dragon", pid=GOOD_ID)
+    fake.add_piece("dragon", pid=GOOD_ID).wear("sword")
     return fake
 
 
@@ -75,6 +82,9 @@ def tour(client, lab):
     client.fetch(piece["id"], "glb")
     client.download(piece["id"], lab.folder(), keys=["glb", "recipe"])
     client.bundle(piece["id"])
+    client.add_item(piece["id"], PICTURE, "hat", placement="beside")
+    client.change_item(piece["id"], "hat", rotate_deg=30)
+    client.remove_item(piece["id"], "hat")
     client.delete(piece["id"])
     return piece
 
@@ -266,8 +276,15 @@ def test_K2_the_password_never_shows_in_an_error_or_in_what_is_chained_to_it(lab
         scenes += [
             (f"{how}: 401", lambda c=wrong: c.get(GOOD_ID)),
             (f"{how}: 401 on build", lambda c=wrong: c.build(PICTURE)),
+            (f"{how}: 401 on an item", lambda c=wrong: c.add_item(GOOD_ID, PICTURE, "hat")),
+            (f"{how}: 401 on a change", lambda c=wrong: c.change_item(GOOD_ID, "sword", x=0.5)),
+            (f"{how}: 401 on taking off", lambda c=wrong: c.remove_item(GOOD_ID, "sword")),
             (f"{how}: bad id", lambda c=wrong: c.get("not an id")),
+            (f"{how}: bad item id", lambda c=wrong: c.remove_item(GOOD_ID, "not an item id")),
+            (f"{how}: nothing to change", lambda c=wrong: c.change_item(GOOD_ID, "sword")),
             (f"{how}: bad sketch", lambda c=wrong: c.build(lab.root / "no-such-picture.png")),
+            (f"{how}: bad drawing", lambda c=wrong: c.add_item(GOOD_ID, lab.root / "no-such-picture.png", "hat")),
+            (f"{how}: bad setting", lambda c=wrong: c.add_item(GOOD_ID, PICTURE, "hat", x="left")),
             (f"{how}: not a server", lambda c=make(open_fake.url, timeout_s=20): c.health()),
             (f"{how}: not a web answer", lambda c=make(open_fake.url, timeout_s=20): c.pieces()),
             (f"{how}: hung up", lambda c=make(open_fake.url, timeout_s=20): c.build(PICTURE)),
@@ -279,6 +296,8 @@ def test_K2_the_password_never_shows_in_an_error_or_in_what_is_chained_to_it(lab
     good = Client(fake.url, PASSWORD, timeout_s=20)
     play([
         ("unknown piece", lambda: good.get(OTHER_ID)),
+        ("unknown item", lambda: good.remove_item(GOOD_ID, "helmet")),
+        ("item id taken", lambda: good.add_item(GOOD_ID, PICTURE, "sword")),
         ("unknown key", lambda: good.fetch(GOOD_ID, "no-such-key")),
         ("failed piece", lambda: good.wait(failed.id, timeout_s=5, poll_s=0.05)),
         ("never finished", lambda: good.wait(waiting.id, timeout_s=0.3, poll_s=0.05)),
@@ -364,6 +383,7 @@ def test_K4_every_method_asks_at_the_address_the_contract_gives(lab):
     expected = {
         ("GET", "/api/health"), ("POST", "/api/pieces"), ("GET", f"/api/pieces/{pid}"), ("GET", "/api/pieces"),
         ("GET", piece["files"]["glb"]), ("GET", piece["files"]["recipe"]), ("GET", f"/api/pieces/{pid}/bundle.zip"),
+        ("POST", f"/api/pieces/{pid}/items"), ("PATCH", f"/api/pieces/{pid}/items/hat"), ("DELETE", f"/api/pieces/{pid}/items/hat"),
         ("DELETE", f"/api/pieces/{pid}"),
     }
     assert set(fake.log()) == expected
@@ -379,13 +399,19 @@ def test_K4_every_method_asks_at_the_address_the_contract_gives(lab):
     ("build_nowait", {("POST", "/api/pieces")}),
     ("bundle", {("GET", f"/api/pieces/{GOOD_ID}/bundle.zip"), ("GET", f"/api/pieces/{GOOD_ID}")}),
     ("delete", {("DELETE", f"/api/pieces/{GOOD_ID}"), ("GET", f"/api/pieces/{GOOD_ID}")}),
+    ("add_item", {("POST", f"/api/pieces/{GOOD_ID}/items")}),
+    ("change_item", {("PATCH", f"/api/pieces/{GOOD_ID}/items/sword")}),
+    ("remove_item", {("DELETE", f"/api/pieces/{GOOD_ID}/items/sword")}),
 ])
 def test_K4_a_method_sends_nothing_but_its_own_requests(lab, name, allowed):
     fake = served(lab)
     CALLS[name](Client(fake.url, timeout_s=20), lab)
     assert set(fake.log()) <= allowed and fake.log(), fake.log()
-    assert len(fake.seen("POST")) == (1 if name.startswith("build") else 0)
-    assert len(fake.seen("DELETE")) == (1 if name == "delete" else 0)
+    assert len(fake.seen("POST")) == (1 if name.startswith("build") or name == "add_item" else 0)
+    assert len(fake.seen("DELETE")) == (1 if name in ("delete", "remove_item") else 0)
+    assert len(fake.seen("PATCH")) == (1 if name == "change_item" else 0)
+    if name.endswith("_item"):
+        assert len(fake.log()) == 1, f"K11: {name} sends exactly one request, saw {fake.log()}"
 
 
 def hostile_addresses(other_url: str) -> list[str]:
@@ -471,7 +497,8 @@ def test_K4_a_redirect_to_another_address_is_not_followed(lab, kit, status):
             call(client, lab)
             pytest.fail(f"{name}: followed a {status} redirect to another address")
     assert other.connections == 0, "the client went where a redirect sent it (and would have carried the password and the sketch along)"
-    assert len(fake.seen("POST")) == 2 and len(fake.seen("DELETE")) == 1
+    # (two builds and one new item; one piece and one item removed; one item changed - each tried once, none sent again)
+    assert (len(fake.seen("POST")), len(fake.seen("DELETE")), len(fake.seen("PATCH"))) == (3, 2, 1)
 
 
 def test_K4_a_redirect_spelled_without_http_is_not_followed_either(lab, kit):
@@ -552,6 +579,8 @@ def test_K5_an_error_answer_raises_ServerRefusedError_with_status_kind_and_messa
         assert type(error.status) is int and not isinstance(error, PieceFailedError)
         if name.startswith("build"):
             assert fake.log() == [("POST", "/api/pieces")], f"a refused build must not be sent again ({fake.log()})"
+        if name.endswith("_item"):
+            assert len(fake.log()) == 1, f"a refused change must not be sent again ({fake.log()})"
 
 
 def test_K5_an_error_on_the_file_itself_is_reported(lab, kit):
@@ -678,7 +707,8 @@ NOT_JSON = [
 WRONG_SHAPE = [b"[]", b"null", b"42", b'"text"', b"true", b"NaN", b"{}", b'{"hello": "world"}', b'[{"id": "p0123456789abcdef", "status": "done"}]']
 
 
-@pytest.mark.parametrize("name", ["health", "build", "build_nowait", "get", "wait", "pieces", "fetch", "download"])
+@pytest.mark.parametrize("name", ["health", "build", "build_nowait", "get", "wait", "pieces", "fetch", "download",
+                                  "add_item", "change_item", "remove_item"])
 def test_K6_an_answer_that_is_not_the_promised_json_raises_ServerUnreachableError(lab, kit, name):
     fake = served(lab)
     client = Client(fake.url, timeout_s=10)
@@ -834,6 +864,9 @@ def test_K6_something_that_is_not_a_piece_id_raises_ClientInputError_before_anyt
             ("download", lambda: client.download(bad, lab.root / "dl")),
             ("bundle", lambda: client.bundle(bad)),
             ("delete", lambda: client.delete(bad)),
+            ("add_item", lambda: client.add_item(bad, PICTURE, "hat")),
+            ("change_item", lambda: client.change_item(bad, "sword", hidden=True)),
+            ("remove_item", lambda: client.remove_item(bad, "sword")),
         ):
             with pytest.raises(ClientInputError):
                 call()
@@ -1588,6 +1621,18 @@ try:
     client.get("not an id")
 except s2p.ClientInputError:
     out["input_error"] = True
+out["dressed"] = client.add_item(piece["id"], pathlib.Path(sys.argv[3]), placement="beside", x=0.85)
+out["changed"] = client.change_item(piece["id"], "green_dragon", rotate_deg=30)
+out["glb_dressed"] = client.fetch(piece["id"], "glb").hex()
+try:
+    client.add_item(piece["id"], b"a picture", "green_dragon")
+except s2p.ServerRefusedError as refused:
+    out["taken"] = [refused.status, refused.kind]
+try:
+    client.change_item(piece["id"], "green_dragon")
+except s2p.ClientInputError:
+    out["nothing_to_change"] = True
+out["undressed"] = client.remove_item(piece["id"], "green_dragon")
 out["deleted"] = client.delete(piece["id"])
 out["foreign"] = sorted(name for name in sys.modules if name.split(".")[0] not in sys.stdlib_module_names and name not in ("sketch2piece_client", "__main__"))
 print(json.dumps(out))
@@ -1653,6 +1698,658 @@ def test_the_file_copied_alone_under_another_name_works_against_a_server(lab, ki
     assert zipfile.ZipFile(io.BytesIO(bytes.fromhex(out["zip"]))).read("green_dragon.glb") == bytes.fromhex(out["glb"])
     assert out["listed"] == [piece["id"]]
     assert out["refused"] == [404, "NotFound", True] and out["wrong_password"] == 401 and out["input_error"] is True
+    # ... and the three item methods (the item is named after the drawing's file)
+    assert out["dressed"]["revision"] == 1 and out["dressed"]["status"] == "done"
+    assert [(item["id"], item["placement"], item["x"]) for item in out["dressed"]["items"]] == [("green_dragon", "beside", 0.85)]
+    assert out["changed"]["revision"] == 2 and out["changed"]["items"][0]["rotate_deg"] == 30
+    assert out["glb_dressed"] != out["glb"], "after a change the same address has new content"
+    assert out["taken"] == [409, "ItemExists"] and out["nothing_to_change"] is True
+    assert out["undressed"]["revision"] == 3 and out["undressed"]["items"] == []
+    put_on = fake.seen("POST", f"/api/pieces/{piece['id']}/items")[0]
+    assert put_on.drawing == PICTURE and put_on.json() == {
+        "id": "green_dragon", "drawing": base64.b64encode(PICTURE).decode("ascii"), "placement": "beside", "x": 0.85,
+    }
     assert out["deleted"] is None and fake.pieces == {}
     for request in fake.requests:
         assert request.header("Authorization") in (f"Bearer {PASSWORD}", "Bearer wrong")
+
+
+# ==========================================================================
+# ==========================================================================
+#   Contract revision 3: what a piece wears  (K11, K12, and K5 spelled out)
+# ==========================================================================
+# ==========================================================================
+DRAWING = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 3 + b"\r\n\x00\x1a the drawing of an item \r\n"
+DRAWING_B64 = base64.b64encode(DRAWING).decode("ascii")
+ITEMS_AT = f"/api/pieces/{GOOD_ID}/items"
+ITEM_CALLS = {name: CALLS[name] for name in ("add_item", "change_item", "remove_item")}
+ITEM_REQUESTS = {"add_item": ("POST", ITEMS_AT), "change_item": ("PATCH", ITEMS_AT + "/sword"), "remove_item": ("DELETE", ITEMS_AT + "/sword")}
+
+
+def only_request(fake, method: str, path: str):
+    """K11: the call sent exactly this one request and nothing else."""
+    assert fake.log() == [(method, path)], f"exactly one request ({method} {path}) per call, saw {fake.log()}"
+    return fake.requests[0]
+
+
+def worn(document: dict, item_id: str) -> dict:
+    (item,) = [item for item in document["items"] if item["id"] == item_id]
+    return item
+
+
+# --------------------------------------------------------------------------
+# K11  one request each, only what was given, the new document comes back
+# --------------------------------------------------------------------------
+def test_K11_add_item_sends_one_post_with_the_id_the_drawing_and_nothing_else(lab):
+    fake = served(lab)
+    before = fake.pieces[GOOD_ID].document()
+    document = Client(fake.url, timeout_s=10).add_item(GOOD_ID, DRAWING, "hat")
+    request = only_request(fake, "POST", ITEMS_AT)
+    assert request.header("Content-Type", "").split(";")[0].strip().lower() == "application/json"
+    assert request.header("Content-Length") == str(len(request.body))
+    assert json.loads(request.body.decode("utf-8")) == {"id": "hat", "drawing": DRAWING_B64}, "only the fields that were given are sent"
+    assert request.drawing == DRAWING, "the drawing must travel as plain base64, byte for byte"
+    # ... and the piece's new document comes back, as the server sent it
+    assert document == fake.pieces[GOOD_ID].document()
+    assert document["status"] == "done" and document["revision"] == before["revision"] + 1
+    assert [item["id"] for item in document["items"]] == ["sword", "hat"]
+    assert document["files"] == before["files"], "the addresses of the files stay the same"
+
+
+def test_K11_change_item_sends_one_patch_at_the_items_address(lab):
+    fake = served(lab)
+    before = fake.pieces[GOOD_ID].document()
+    document = Client(fake.url, timeout_s=10).change_item(GOOD_ID, "sword", rotate_deg=30)
+    request = only_request(fake, "PATCH", ITEMS_AT + "/sword")
+    assert request.header("Content-Type", "").split(";")[0].strip().lower() == "application/json"
+    assert json.loads(request.body.decode("utf-8")) == {"rotate_deg": 30}, "only what is to change is sent"
+    assert document == fake.pieces[GOOD_ID].document()
+    assert document["revision"] == before["revision"] + 1 and worn(document, "sword")["rotate_deg"] == 30
+
+
+def test_K11_remove_item_sends_one_delete_without_a_body(lab):
+    fake = served(lab)
+    before = fake.pieces[GOOD_ID].document()
+    document = Client(fake.url, timeout_s=10).remove_item(GOOD_ID, "sword")
+    request = only_request(fake, "DELETE", ITEMS_AT + "/sword")
+    assert request.body == b"" and request.header("Content-Length", "0") == "0", "taking an item off sends no body"
+    assert document == fake.pieces[GOOD_ID].document()
+    assert document["items"] == [] and document["revision"] == before["revision"] + 1 and document["status"] == "done"
+
+
+SETTINGS = [
+    ("placement", "front"), ("placement", "beside"), ("placement", "behind"), ("placement", "painted"), ("placement", "erase"),
+    ("x", 0), ("x", 0.85), ("x", -1), ("x", 2.0), ("y", 0), ("y", 0.45), ("y", 1),
+    ("scale", 0.05), ("scale", 0.5), ("scale", 4),
+    ("rotate_deg", 0), ("rotate_deg", 30), ("rotate_deg", -360), ("rotate_deg", 12.5),
+    ("flip", True), ("flip", False),
+    ("thickness", "flat"), ("thickness", "thin"), ("thickness", "normal"), ("thickness", "round"),
+    ("hidden", True), ("hidden", False),
+]
+
+
+@pytest.mark.parametrize("field,value", SETTINGS, ids=lambda entry: repr(entry))
+def test_K11_a_given_setting_is_sent_as_it_is_and_the_others_are_not(lab, kit, field, value):
+    """Also the "nothing" values count as given: 0, 0.0 and False are sent."""
+    for name in ("add_item", "change_item"):
+        fake = served(lab)
+        client = Client(fake.url, timeout_s=10)
+        if name == "add_item":
+            document = client.add_item(GOOD_ID, DRAWING, "hat", **{field: value})
+            body = only_request(fake, "POST", ITEMS_AT).json()
+            assert body == {"id": "hat", "drawing": DRAWING_B64, field: value}, f"{name}: {field}={value!r}"
+        else:
+            document = client.change_item(GOOD_ID, "sword", **{field: value})
+            body = only_request(fake, "PATCH", ITEMS_AT + "/sword").json()
+            assert body == {field: value}, f"{name}: {field}={value!r}"
+        assert isinstance(body[field], bool) == isinstance(value, bool), f"{name}: {field}={value!r} arrived as {body[field]!r}"
+        assert document == fake.pieces[GOOD_ID].document()
+        assert worn(document, "hat" if name == "add_item" else "sword")[field] == value
+
+
+def test_K11_every_setting_given_at_once_arrives(lab):
+    settings = dict(placement="beside", x=0.85, y=0.45, scale=0.5, rotate_deg=-30, flip=True, thickness="thin", hidden=False)
+    fake = served(lab)
+    client = Client(fake.url, timeout_s=10)
+    document = client.add_item(GOOD_ID, DRAWING, "hat", **settings)
+    assert only_request(fake, "POST", ITEMS_AT).json() == {"id": "hat", "drawing": DRAWING_B64, **settings}
+    assert worn(document, "hat") == {"id": "hat", **settings}
+    fake.forget()
+    newer = DRAWING + b"redrawn"
+    changed = dict(placement="behind", x=0, y=1, scale=4, rotate_deg=0, flip=False, thickness="round", hidden=True)
+    document = client.change_item(GOOD_ID, "hat", drawing=newer, **changed)
+    request = only_request(fake, "PATCH", ITEMS_AT + "/hat")
+    assert request.json() == {"drawing": base64.b64encode(newer).decode("ascii"), **changed}
+    assert request.drawing == newer and fake.pieces[GOOD_ID].drawings["hat"] == newer
+    assert worn(document, "hat") == {"id": "hat", **changed}
+
+
+def test_K11_change_item_with_only_a_new_drawing_sends_just_the_drawing(lab):
+    fake = served(lab)
+    document = Client(fake.url, timeout_s=10).change_item(GOOD_ID, "sword", drawing=DRAWING)
+    request = only_request(fake, "PATCH", ITEMS_AT + "/sword")
+    assert request.json() == {"drawing": DRAWING_B64}
+    assert request.drawing == DRAWING
+    assert document == fake.pieces[GOOD_ID].document()
+
+
+@pytest.mark.parametrize("form", ["str", "Path", "PathLike", "bytes", "bytearray"])
+def test_K11_the_drawing_may_be_a_path_or_the_bytes_and_arrives_byte_for_byte(lab, kit, form):
+    data = kit.PNG_SIGNATURE + kit.ALL_BYTES * 40 + b"\r\n\x00\x1a tail \r\n\x00"
+    path = lab.sketch_file("sword.png", data)
+    drawing = {"str": str(path), "Path": path, "PathLike": _PathLike(path), "bytes": data, "bytearray": bytearray(data)}[form]
+    fake = served(lab)
+    client = Client(fake.url, timeout_s=10)
+    client.add_item(GOOD_ID, drawing, "hat")
+    assert only_request(fake, "POST", ITEMS_AT).drawing == data
+    fake.forget()
+    client.change_item(GOOD_ID, "hat", drawing=drawing)
+    assert only_request(fake, "PATCH", ITEMS_AT + "/hat").drawing == data
+    assert path.read_bytes() == data, "the drawing's file must be left as it was"
+
+
+@pytest.mark.parametrize("item_id", ["a", "0", "Z9", "a-b_C", "sword", "x" * 40, "9" * 40, "item", "base", "CamelCase-1_2"])
+def test_K11_the_item_id_goes_into_the_address_exactly_as_given(lab, item_id):
+    fake = served(lab)
+    client = Client(fake.url, timeout_s=10)
+    document = client.add_item(GOOD_ID, DRAWING, item_id) if item_id != "sword" else fake.pieces[GOOD_ID].document()
+    assert [item["id"] for item in document["items"]][-1] == item_id
+    fake.forget()
+    client.change_item(GOOD_ID, item_id, hidden=True)
+    only_request(fake, "PATCH", f"{ITEMS_AT}/{item_id}")
+    fake.forget()
+    client.remove_item(GOOD_ID, item_id)
+    only_request(fake, "DELETE", f"{ITEMS_AT}/{item_id}")
+    assert item_id not in [item["id"] for item in fake.pieces[GOOD_ID].items]
+
+
+@pytest.mark.parametrize("filename,expected", [
+    ("staff.png", "staff"),
+    ("Red-Hat_2.PNG", "Red-Hat_2"),
+    ("my sword.png", "my_sword"),
+    ("cape.final.jpeg", "cape_final"),
+    ("wand (v2)!.webp", "wand__v2__"),
+    ("a+b=c.bmp", "a_b_c"),
+    ("shield", "shield"),
+    ("7.gif", "7"),
+    ("bow&arrow,2.png", "bow_arrow_2"),
+    ("x" * 40 + ".png", "x" * 40),
+    ("a" * 55 + ".png", "a" * 40),
+    ("b" * 39 + " and more.png", "b" * 39 + "_"),
+    ("c" * 38 + "!t!.png", "c" * 38 + "_t"),
+])
+def test_K11_without_an_item_id_the_item_is_called_after_the_drawings_file(lab, filename, expected):
+    """The file name without its ending, every character that is not a
+    letter, digit, '-' or '_' replaced by '_', cut to 40 characters."""
+    fake = served(lab)
+    path = lab.sketch_file(filename, DRAWING)
+    document = Client(fake.url, timeout_s=10).add_item(GOOD_ID, path)
+    assert only_request(fake, "POST", ITEMS_AT).json() == {"id": expected, "drawing": DRAWING_B64}
+    assert document["items"][-1]["id"] == expected
+
+
+@pytest.mark.parametrize("drawing", [DRAWING, bytearray(DRAWING)], ids=["bytes", "bytearray"])
+def test_K11_without_an_item_id_bytes_are_called_item(lab, drawing):
+    fake = served(lab)
+    document = Client(fake.url, timeout_s=10).add_item(GOOD_ID, drawing, placement="behind")
+    assert only_request(fake, "POST", ITEMS_AT).json() == {"id": "item", "drawing": DRAWING_B64, "placement": "behind"}
+    assert document["items"][-1]["id"] == "item"
+
+
+@pytest.mark.parametrize("filename", ["!!!.png", "( ).png", "+++", "=.jpeg", "___.png", "-_-.png"])
+def test_K11_a_file_name_with_nothing_usable_in_it_gives_item(lab, filename):
+    """Not one letter or digit in it: nothing usable is left."""
+    fake = served(lab)
+    path = lab.sketch_file(filename, DRAWING)
+    Client(fake.url, timeout_s=10).add_item(GOOD_ID, path)
+    assert only_request(fake, "POST", ITEMS_AT).json()["id"] == "item"
+
+
+def test_K11_a_given_item_id_wins_over_the_file_name(lab):
+    fake = served(lab)
+    path = lab.sketch_file("my sword.png", DRAWING)
+    Client(fake.url, timeout_s=10).add_item(GOOD_ID, str(path), "custom-id")
+    assert only_request(fake, "POST", ITEMS_AT).json()["id"] == "custom-id"
+
+
+@pytest.mark.parametrize("filename", ["(old) hat.png", "_private.png", "-dash.png", "\u043c\u0435\u0447 blade.png", " blade.png",
+                                      "\u00e9\u00e8\u00ea.png", "\u9f8d.png", "\u00e9p\u00e9e.png"])
+def test_K11_a_file_name_whose_cleaned_form_is_no_item_id_does_no_harm(lab, filename):
+    """After the replacing, the name starts with '_' or '-', which no item
+    id may - or it is written in another alphabet, and what counts as a
+    'letter' is not spelled out.  What the client then does is not spelled
+    out either: it may refuse, it may send it and pass the server's refusal
+    on, or it may send a usable id ('item' included) - but nothing else may
+    come out, and nothing unusable may be accepted."""
+    fake = served(lab)
+    path = lab.sketch_file(filename, DRAWING)
+    before = fake.pieces[GOOD_ID].document()
+    try:
+        document = Client(fake.url, timeout_s=10).add_item(GOOD_ID, path)
+    except ClientInputError:
+        assert fake.connections == 0
+    except ServerRefusedError as refused:
+        assert refused.status == 400 and fake.pieces[GOOD_ID].document() == before
+    else:
+        assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", document["items"][-1]["id"])
+    assert len(fake.requests) <= 1
+
+
+def test_K11_the_new_document_is_handed_back_exactly_as_the_server_sent_it(lab):
+    fake = served(lab)
+    piece = fake.pieces[GOOD_ID]
+    piece.extra = {"future_field": {"nested": [1, 2.5, None, "text"]}, "warnings": ["items: 'hat' covers the face"]}
+    client = Client(fake.url, timeout_s=10)
+    for call in (lambda: client.add_item(GOOD_ID, DRAWING, "hat", x=0.25), lambda: client.change_item(GOOD_ID, "hat", flip=True),
+                 lambda: client.remove_item(GOOD_ID, "hat")):
+        document = call()
+        assert document == json.loads(json.dumps(piece.document()))
+        assert document["future_field"] == {"nested": [1, 2.5, None, "text"]}
+        assert type(document) is dict and type(document["items"]) is list
+
+
+def test_K11_the_example_from_the_contract(lab, kit):
+    """The lines from the top of contracts/client.py, one after the other."""
+    fake = lab.fake()
+    sketches = lab.folder("pictures")
+    (sketches / "dragon.png").write_bytes(PICTURE)
+    (sketches / "sword.png").write_bytes(DRAWING)
+    lab.mp.chdir(sketches)
+    s2p = Client(fake.url)
+    piece = s2p.build("dragon.png", "a green dragon with red wings")
+    first = s2p.download(piece["id"], "assets/dragon", keys=["glb", "sprites", "sprites_meta"])
+    plain = first["glb"].read_bytes()
+    fake.forget()
+
+    piece = s2p.add_item(piece["id"], "sword.png", "sword", placement="beside", x=0.85, y=0.45, scale=0.5)
+    assert only_request(fake, "POST", f"/api/pieces/{piece['id']}/items").json() == {
+        "id": "sword", "drawing": DRAWING_B64, "placement": "beside", "x": 0.85, "y": 0.45, "scale": 0.5,
+    }
+    assert (piece["status"], piece["revision"]) == ("done", 1)
+    assert piece["items"] == [{**kit.ITEM_DEFAULTS, "id": "sword", "placement": "beside", "x": 0.85, "y": 0.45, "scale": 0.5}]
+    second = s2p.download(piece["id"], "assets/dragon", keys=["glb", "sprites", "sprites_meta"])
+    assert second.keys() == first.keys() and [path.name for path in second.values()] == [path.name for path in first.values()]
+    assert second["glb"].read_bytes() != plain, "the same address has new content after a change: fetch or download it again"
+    assert second["glb"].read_bytes() == fake.pieces[piece["id"]].files["glb"][1]
+
+    piece = s2p.change_item(piece["id"], "sword", rotate_deg=30)
+    assert piece["revision"] == 2 and piece["items"][0]["rotate_deg"] == 30 and piece["items"][0]["placement"] == "beside"
+    piece = s2p.remove_item(piece["id"], "sword")
+    assert piece["revision"] == 3 and piece["items"] == [] and piece["status"] == "done"
+    assert s2p.get(piece["id"]) == piece
+
+
+def test_K11_K3_a_slow_rebuild_within_the_limit_is_waited_for_and_one_beyond_it_is_not_sent_again(lab, kit):
+    fake = served(lab, build_delay=0.6)
+    document = Client(fake.url, timeout_s=20).add_item(GOOD_ID, DRAWING, "cape")
+    assert document["revision"] == 2 and only_request(fake, "POST", ITEMS_AT)
+    fake.forget()
+    fake.build_delay = 30.0
+    impatient = Client(fake.url, timeout_s=0.4)
+    for name, call in ITEM_CALLS.items():
+        fake.forget()
+        with pytest.raises(ServerUnreachableError):
+            kit.within(15, call, impatient, lab)
+        assert len(fake.log()) == 1, f"{name}: a change that ran into the time limit must not be sent again ({fake.log()})"
+
+
+def test_K11_K2_the_password_travels_with_the_three_requests(lab):
+    fake = served(lab, PASSWORD)
+    client = Client(fake.url, PASSWORD, timeout_s=10)
+    client.add_item(GOOD_ID, DRAWING, "hat")
+    client.change_item(GOOD_ID, "hat", x=0.25)
+    client.remove_item(GOOD_ID, "hat")
+    assert [request.method for request in fake.requests] == ["POST", "PATCH", "DELETE"]
+    assert all(request.all_headers("Authorization") == [f"Bearer {PASSWORD}"] for request in fake.requests)
+    without = Client(fake.url, timeout_s=10)
+    for call in ITEM_CALLS.values():
+        with pytest.raises(ServerRefusedError) as caught:
+            call(without, lab)
+        assert caught.value.status == 401
+
+
+# --------------------------------------------------------------------------
+# K12  refusals and failures
+# --------------------------------------------------------------------------
+REFUSALS = [
+    (404, "NotFound", "There is no such piece."),
+    (404, "NotFound", "The piece wears no such item."),
+    (409, "ItemExists", "The piece already wears an item called sword."),
+    (409, "TooManyItems", "A piece can wear at most 12 items."),
+    (409, "Busy", "Another change of this piece is still running; try again."),
+    (409, "NotReady", "The piece is not finished."),
+    (409, "NotChangeable", "The server no longer has the drawings of this piece."),
+    (422, "SketchInputError", "The picture of the item is not a readable picture."),
+    (422, "SketchEmptyError", "Nothing was drawn in the picture."),
+    (422, "ItemsInputError", "An item cannot be placed there."),
+    (400, "BadRequest", "x: must be between -1 and 2."),
+    (401, "Unauthorized", "The password is missing or wrong."),
+    (413, "TooLarge", "The request is larger than the server accepts."),
+    (500, "InternalError", "Something went wrong on the server while rebuilding."),
+    (503, "Busy", "Too many requests are already waiting; try again later."),
+]
+
+
+@pytest.mark.parametrize("name", list(ITEM_CALLS))
+def test_K12_a_refused_or_failed_change_raises_ServerRefusedError_saying_why_and_is_not_sent_again(lab, kit, name):
+    fake = served(lab)
+    client = Client(fake.url, timeout_s=10)
+    before = fake.pieces[GOOD_ID].document()
+    for status, kind, message in REFUSALS:
+        fake.rules.clear()
+        fake.forget()
+        fake.on(None, None, kit.Reply(status, json_body=kit.error_body(kind, message), headers={"Retry-After": "1"} if status == 503 else None))
+        with pytest.raises(ServerRefusedError) as caught:
+            ITEM_CALLS[name](client, lab)
+        error = caught.value
+        assert (error.status, error.kind, error.message) == (status, kind, message), f"{name}: {status} {kind}"
+        assert type(error.status) is int
+        assert not isinstance(error, PieceFailedError), (
+            f"{name}: {status} {kind} - a change that fails leaves the piece as it was; there is no failed piece to report"
+        )
+        assert fake.log() == [ITEM_REQUESTS[name]], f"{name}: after a {status} {kind} the request must not be sent again ({fake.log()})"
+    assert fake.pieces[GOOD_ID].document() == before
+
+
+def test_K12_the_servers_own_refusals_arrive_as_they_are(lab, kit):
+    """Not forced answers this time: the stand-in server decides as a
+    sketch2piece server would."""
+    fake = served(lab)
+    piece = fake.pieces[GOOD_ID]
+    unfinished = fake.add_piece("slow", status="running", polls_left=10**6)
+    client = Client(fake.url, timeout_s=10)
+
+    def refused(call, status, kind):
+        before = piece.document()
+        with pytest.raises(ServerRefusedError) as caught:
+            call()
+        assert (caught.value.status, caught.value.kind) == (status, kind), repr(caught.value)
+        assert not isinstance(caught.value, PieceFailedError)
+        assert piece.document() == before, "after a refusal the piece on the server is exactly as it was"
+
+    refused(lambda: client.add_item(OTHER_ID, DRAWING, "hat"), 404, "NotFound")
+    refused(lambda: client.change_item(OTHER_ID, "sword", x=0.5), 404, "NotFound")
+    refused(lambda: client.remove_item(OTHER_ID, "sword"), 404, "NotFound")
+    refused(lambda: client.change_item(GOOD_ID, "helmet", x=0.5), 404, "NotFound")
+    refused(lambda: client.remove_item(GOOD_ID, "helmet"), 404, "NotFound")
+    refused(lambda: client.remove_item(GOOD_ID, "SWORD"), 404, "NotFound")
+    refused(lambda: client.add_item(GOOD_ID, DRAWING, "sword"), 409, "ItemExists")
+    refused(lambda: client.add_item(unfinished.id, DRAWING, "hat"), 409, "NotReady")
+    for mode, status, kind in (("changing", 409, "Busy"), ("notchangeable", 409, "NotChangeable"), ("failed", 422, "SketchInputError"),
+                               ("crashed", 500, "InternalError"), ("busy", 503, "Busy")):
+        fake.item_mode = mode
+        for call in (lambda: client.add_item(GOOD_ID, DRAWING, "hat"), lambda: client.change_item(GOOD_ID, "sword", drawing=DRAWING),
+                     lambda: client.remove_item(GOOD_ID, "sword")):
+            refused(call, status, kind)
+    fake.item_mode = "done"
+    for number in range(kit.MAX_ITEMS - 1):
+        client.add_item(GOOD_ID, DRAWING, f"item{number}")
+    assert len(piece.items) == kit.MAX_ITEMS
+    refused(lambda: client.add_item(GOOD_ID, DRAWING, "onemore"), 409, "TooManyItems")
+    assert client.remove_item(GOOD_ID, "sword")["revision"] == piece.revision, "what is allowed still works afterwards"
+
+
+def test_K12_values_of_the_right_type_that_the_server_refuses_are_refused_one_way_or_the_other(lab):
+    """A placement that does not exist, a number out of range: the client
+    may refuse it itself or pass the server's refusal on."""
+    fake = served(lab)
+    before = fake.pieces[GOOD_ID].document()
+    client = Client(fake.url, timeout_s=10)
+    for settings in ({"placement": "sideways"}, {"placement": ""}, {"x": 5}, {"y": -1.5}, {"scale": 0}, {"scale": 4.5}, {"rotate_deg": 1000},
+                     {"thickness": "fat"}, {"x": float("nan")}, {"scale": float("inf")}, {"rotate_deg": float("-inf")}):
+        for call in (lambda: client.add_item(GOOD_ID, DRAWING, "hat", **settings), lambda: client.change_item(GOOD_ID, "sword", **settings)):
+            with pytest.raises((ClientInputError, ServerRefusedError)) as caught:
+                call()
+                pytest.fail(f"{settings} was accepted")
+            if isinstance(caught.value, ServerRefusedError):
+                assert caught.value.status == 400
+    assert fake.pieces[GOOD_ID].document() == before
+
+
+BAD_ITEM_IDS = [
+    "", " ", "-hat", "_hat", "my hat", "hat.png", "hat.", "../hat", "hat/..", "..", ".", "h" * 41, "h" * 64, "hat\n", "\thut",
+    " hat", "hat ", "a/b", "a\\b", "a:b", "a*b", "hat?x=1", "hat#x", "%68at", "hat%00", "hat\x00", "sword/../sword", "sword/", "/sword",
+    5, 1.5, True, b"hat", ["hat"], ("hat",), {"id": "hat"},
+]
+
+
+def test_K12_something_that_is_not_an_item_id_raises_ClientInputError_before_anything_is_sent(lab):
+    fake = served(lab)
+    client = Client(fake.url, timeout_s=10)
+    for bad in BAD_ITEM_IDS + [None]:
+        calls = [("change_item", lambda: client.change_item(GOOD_ID, bad, x=0.5)), ("remove_item", lambda: client.remove_item(GOOD_ID, bad))]
+        if bad is not None:  # (for add_item, None means "name it after the drawing")
+            calls.append(("add_item", lambda: client.add_item(GOOD_ID, DRAWING, bad)))
+        for label, call in calls:
+            with pytest.raises(ClientInputError):
+                call()
+                pytest.fail(f"{label}(item_id={bad!r}) was accepted")
+    assert fake.connections == 0, f"a request was sent for something that is not an item id: {fake.log()}"
+
+
+@pytest.mark.parametrize("item_id", ["h\u00e4t", "\uff48\uff41\uff54", "\u043c\u0435\u0447", "\u5263", "sw\u00f6rd"])
+def test_K12_an_item_id_in_another_alphabet_is_refused_one_way_or_the_other(lab, item_id):
+    """What counts as a 'letter' is not spelled out.  The server takes only
+    A-Z, a-z: so the client refuses such an id itself, or the server's
+    refusal comes back - nothing is changed, and nothing but the client's own
+    errors comes out."""
+    fake = served(lab)
+    before = fake.pieces[GOOD_ID].document()
+    client = Client(fake.url, timeout_s=10)
+    for call in (lambda: client.add_item(GOOD_ID, DRAWING, item_id), lambda: client.change_item(GOOD_ID, item_id, x=0.5),
+                 lambda: client.remove_item(GOOD_ID, item_id)):
+        with pytest.raises(ClientError) as caught:
+            call()
+        if isinstance(caught.value, ServerRefusedError):
+            assert caught.value.status in (400, 404)
+    assert fake.pieces[GOOD_ID].document() == before
+
+
+def test_K12_something_that_is_not_a_piece_id_raises_ClientInputError_before_anything_is_sent(lab):
+    fake = served(lab)
+    client = Client(fake.url, timeout_s=10)
+    for bad in BAD_IDS:
+        for label, call in (
+            ("add_item", lambda: client.add_item(bad, DRAWING, "hat")),
+            ("change_item", lambda: client.change_item(bad, "sword", x=0.5)),
+            ("remove_item", lambda: client.remove_item(bad, "sword")),
+        ):
+            with pytest.raises(ClientInputError):
+                call()
+                pytest.fail(f"{label}(piece_id={bad!r}) was accepted")
+    assert fake.connections == 0, f"a request was sent for something that is not a piece id: {fake.log()}"
+
+
+WRONG_ITEM_ARGUMENTS = {
+    "drawing is a number": lambda c, lab: c.add_item(GOOD_ID, 5, "hat"),
+    "drawing is None": lambda c, lab: c.add_item(GOOD_ID, None, "hat"),
+    "drawing is a list": lambda c, lab: c.add_item(GOOD_ID, [DRAWING], "hat"),
+    "drawing is a dict": lambda c, lab: c.add_item(GOOD_ID, {"drawing": DRAWING}, "hat"),
+    "drawing is an open file": lambda c, lab: c.add_item(GOOD_ID, io.BytesIO(DRAWING), "hat"),
+    "drawing is empty bytes": lambda c, lab: c.add_item(GOOD_ID, b"", "hat"),
+    "drawing is an empty bytearray": lambda c, lab: c.add_item(GOOD_ID, bytearray(), "hat"),
+    "drawing file does not exist": lambda c, lab: c.add_item(GOOD_ID, str(lab.root / "nowhere" / "hat.png"), "hat"),
+    "drawing path does not exist": lambda c, lab: c.add_item(GOOD_ID, lab.root / "missing.png"),
+    "drawing path is a folder": lambda c, lab: c.add_item(GOOD_ID, lab.root, "hat"),
+    "drawing file is empty": lambda c, lab: c.add_item(GOOD_ID, lab.sketch_file("empty.png", b""), "hat"),
+    "drawing is an empty path": lambda c, lab: c.add_item(GOOD_ID, "", "hat"),
+    "new drawing is a number": lambda c, lab: c.change_item(GOOD_ID, "sword", drawing=5),
+    "new drawing is a list": lambda c, lab: c.change_item(GOOD_ID, "sword", drawing=[DRAWING]),
+    "new drawing is empty bytes": lambda c, lab: c.change_item(GOOD_ID, "sword", drawing=b""),
+    "new drawing does not exist": lambda c, lab: c.change_item(GOOD_ID, "sword", drawing=lab.root / "missing.png"),
+    "new drawing file is empty": lambda c, lab: c.change_item(GOOD_ID, "sword", drawing=lab.sketch_file("empty.png", b"")),
+    "new drawing is a folder": lambda c, lab: c.change_item(GOOD_ID, "sword", drawing=str(lab.root), x=0.5),
+    "nothing to change": lambda c, lab: c.change_item(GOOD_ID, "sword"),
+    "nothing to change, spelled out": lambda c, lab: c.change_item(
+        GOOD_ID, "sword", drawing=None, placement=None, x=None, y=None, scale=None, rotate_deg=None, flip=None, thickness=None, hidden=None),
+}
+for _method, _first in (("add_item", (DRAWING, "hat")), ("change_item", ("sword",))):
+    for _field, _values in {
+        "placement": (5, b"beside", ["beside"], {"placement": "beside"}, True),
+        "x": ("0.5", [0.5], {"x": 0.5}, b"1"),
+        "y": ("top", (0.5,), b"0"),
+        "scale": ("big", [1], {}),
+        "rotate_deg": ("30", [30], b"30"),
+        "flip": ("yes", "", [True], {}),
+        "thickness": (5, ["thin"], b"thin", 1.5),
+        "hidden": ("no", "", [False], ()),
+    }.items():
+        for _value in _values:
+            WRONG_ITEM_ARGUMENTS[f"{_method}: {_field} is {_value!r}"] = (
+                lambda c, lab, method=_method, first=_first, field=_field, value=_value: getattr(c, method)(GOOD_ID, *first, **{field: value})
+            )
+
+
+@pytest.mark.parametrize("label", list(WRONG_ITEM_ARGUMENTS))
+def test_K12_a_wrong_argument_raises_ClientInputError_before_anything_is_sent(lab, label):
+    fake = served(lab)
+    client = Client(fake.url, timeout_s=10)
+    with pytest.raises(ClientInputError):
+        WRONG_ITEM_ARGUMENTS[label](client, lab)
+    assert fake.connections == 0, f"{label}: a request was sent all the same ({fake.log()})"
+
+
+def test_K12_one_wrong_setting_among_good_ones_stops_the_whole_request(lab):
+    fake = served(lab)
+    client = Client(fake.url, timeout_s=10)
+    with pytest.raises(ClientInputError):
+        client.add_item(GOOD_ID, DRAWING, "hat", placement="beside", x=0.5, y=0.5, scale=1, rotate_deg=0, flip=False, thickness="thin", hidden="no")
+    with pytest.raises(ClientInputError):
+        client.change_item(GOOD_ID, "sword", drawing=DRAWING, x="left", flip=True)
+    with pytest.raises(ClientInputError):
+        client.change_item(GOOD_ID, "sword", drawing=lab.root / "missing.png", flip=True)
+    assert fake.connections == 0
+
+
+@pytest.mark.parametrize("name", list(ITEM_CALLS))
+def test_K12_K6_an_answer_to_a_change_that_is_no_piece_document_raises_ServerUnreachableError(lab, kit, name):
+    fake = served(lab)
+    client = Client(fake.url, timeout_s=10)
+    answers = [kit.Reply(200, json_body=body) for body in ({}, [], None, "done", 5, {"items": []}, {"id": GOOD_ID}, {"status": "done"}, {"error": None})]
+    answers += [kit.Reply(200, body=b""), kit.Reply(200, body=b"<html>ok</html>", content_type="text/html"), kit.Reply(204), kit.Reply(close=True),
+                kit.Reply(raw=b"\x00\x01 not a web answer \xff\r\n\r\n")]
+    for reply in answers:
+        fake.rules.clear()
+        fake.forget()
+        fake.on(None, None, reply)
+        with pytest.raises(ServerUnreachableError):
+            ITEM_CALLS[name](client, lab)
+            pytest.fail(f"{name} accepted {reply.body[:40]!r} ({reply.status}) as the piece's new document")
+        assert len(fake.log()) <= 1
+
+
+# --------------------------------------------------------------------------
+# K5 spelled out: the server's own words - minus the password
+# --------------------------------------------------------------------------
+ODD_WORDS = [("NotFound", ""), ("X", " "), ("0", "0"), ("Busy", "  padded  "), ("K" * 80, "m" * 2000), ("N\u00e9", "line one\nline two\ttab"),
+             (" ", "\u00a0"), ("ItemExists", "null"), ("not a name at all!", "The piece already wears 'sword'.\r\n"), ("\u2602", "\u6b8b\u5ff5 \u2602")]
+
+
+@pytest.mark.parametrize("name", list(CALLS))
+def test_K5_every_method_carries_odd_and_empty_kinds_and_messages_exactly(lab, kit, name):
+    """Not tidied up, not trimmed, not replaced by wording of the client's
+    own - and that for every method, old and new."""
+    fake = served(lab)
+    client = Client(fake.url, timeout_s=10)
+    for status in (409, 422):
+        for kind, message in ODD_WORDS:
+            fake.rules.clear()
+            fake.on(None, None, kit.Reply(status, json_body=kit.error_body(kind, message)))
+            with pytest.raises(ServerRefusedError) as caught:
+                CALLS[name](client, lab)
+            assert (caught.value.status, caught.value.kind, caught.value.message) == (status, kind, message), f"{name}: {kind!r} / {message!r}"
+
+
+def assert_blotted(got: str, sent: str, secret: str, what: str) -> None:
+    """``got`` is ``sent`` with every occurrence of ``secret`` blotted out
+    and everything else still there, in order."""
+    assert secret not in got, f"{what}: the password shows"
+    rest = sent.split(secret)
+    assert got.startswith(rest[0]) and got.endswith(rest[-1]), f"{what}: what was around the password must stay ({got!r})"
+    position = 0
+    for part in rest:
+        found = got.find(part, position)
+        assert found >= 0, f"{what}: {part!r} was lost from {got!r}"
+        position = found + len(part)
+
+
+def shown(problem: BaseException, kit) -> str:
+    """What a person gets to see of an error: its text, kind and message, and
+    the texts of everything chained to it."""
+    parts = [str(current) for current in kit.chain(problem)] + [repr(problem.args)]
+    parts += [str(getattr(problem, "kind", "")), str(getattr(problem, "message", ""))]
+    return "\n".join(parts)
+
+
+ECHOES = [
+    (401, "Unauthorized", "'Bearer {pw}' is not the password of this server."),
+    (403, "Forbidden", "{pw}"),
+    (400, "Bad{pw}", "the password is in the kind"),
+    (409, "Busy", "start {pw} middle {pw}{pw} end"),
+    (422, "SketchInputError", "  {pw}\n"),
+    (500, "{pw}", "{pw}"),
+]
+
+
+@pytest.mark.parametrize("how", ["argument", "environment"])
+@pytest.mark.parametrize("name", list(CALLS))
+def test_K5_K2_the_password_is_blotted_out_of_kind_and_message_and_the_rest_stays(lab, kit, name, how):
+    """A server that says the password back (in its error's kind or message)
+    must not get it into the caller's error text, log or screen."""
+    fake = served(lab, PASSWORD)
+    if how == "environment":
+        lab.mp.setenv(TOKEN_ENV_VAR, PASSWORD)
+        client = Client(fake.url, timeout_s=10)
+    else:
+        client = Client(fake.url, PASSWORD, timeout_s=10)
+    for status, kind, message in ECHOES:
+        kind, message = kind.format(pw=PASSWORD), message.format(pw=PASSWORD)
+        fake.rules.clear()
+        fake.on(None, None, kit.Reply(status, json_body=kit.error_body(kind, message)))
+        with pytest.raises(ServerRefusedError) as caught:
+            CALLS[name](client, lab)
+        error = caught.value
+        assert error.status == status
+        assert PASSWORD not in shown(error, kit), f"{name}: the password shows in the error for {status}"
+        assert_blotted(error.kind, kind, PASSWORD, f"{name}: kind of {status}")
+        assert_blotted(error.message, message, PASSWORD, f"{name}: message of {status}")
+    # ... while words that merely look like it, or hold a part of it, are the server's own and stay
+    for kind, message in (("Unauthorized", PASSWORD[:-1]), ("Unauthorized", PASSWORD[1:] + " " + PASSWORD.upper()), ("NotFound", "")):
+        fake.rules.clear()
+        fake.on(None, None, kit.Reply(404, json_body=kit.error_body(kind, message)))
+        with pytest.raises(ServerRefusedError) as caught:
+            CALLS[name](client, lab)
+        assert (caught.value.kind, caught.value.message) == (kind, message), f"{name}: only the password itself is blotted out"
+
+
+def test_K5_K2_the_password_is_blotted_out_of_a_failed_pieces_error_too(lab, kit):
+    fake = served(lab, PASSWORD)
+    client = Client(fake.url, PASSWORD, timeout_s=10)
+    kind, message = f"Sketch{PASSWORD}Error", f"Nothing was drawn ({PASSWORD}) in the picture."
+    fake.failure = {"kind": kind, "message": message}
+    fake.mode = "failed"
+    failed = fake.add_piece("blank", status="failed")
+    failed.error = dict(fake.failure)
+    later = fake.add_piece("later", status="running", final="failed")
+    later.error = dict(fake.failure)
+    for label, call in (("build", lambda: client.build(PICTURE, "blank")), ("wait", lambda: client.wait(failed.id, timeout_s=5, poll_s=0.05)),
+                        ("wait, later", lambda: client.wait(later.id, timeout_s=5, poll_s=0.05))):
+        with pytest.raises(PieceFailedError) as caught:
+            call()
+        error = caught.value
+        assert PASSWORD not in str(error) and PASSWORD not in repr(error.args), f"{label}: the password shows in the error"
+        assert_blotted(error.kind, kind, PASSWORD, f"{label}: kind")
+        assert_blotted(error.message, message, PASSWORD, f"{label}: message")
+        assert error.piece["status"] == "failed" and error.piece["id"]
+
+
+def test_K5_K2_without_a_password_nothing_is_blotted(lab, kit):
+    fake = served(lab)
+    lab.mp.delenv(TOKEN_ENV_VAR, raising=False)
+    client = Client(fake.url, timeout_s=10)
+    for name, call in CALLS.items():
+        fake.rules.clear()
+        fake.on(None, None, kit.Reply(409, json_body=kit.error_body("Busy", f"{PASSWORD} and [password] and *** and <hidden>")))
+        with pytest.raises(ServerRefusedError) as caught:
+            call(client, lab)
+        assert caught.value.message == f"{PASSWORD} and [password] and *** and <hidden>", name

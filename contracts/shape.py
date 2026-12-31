@@ -30,7 +30,9 @@ HOW THE DRAWING MAPS INTO SPACE (see contracts/mesh.py for the axes)
       bounding box - and when items were stacked on the piece
       (``analysis.layer_boxes`` is not empty), the middle of the piece's own
       drawing, ``analysis.base_box``, so that a piece does not jump sideways
-      when it picks up a sword.
+      when it picks up a sword.  A spun body (style PAWN) turns about the
+      vertical line X = 0; a spun part (build LATHE) turns about the vertical
+      centre line of its own regions.
     * picture up/down     -> Y.   The lowest point of the finished piece
       (underside of the stand, or the flat-cut bottom) is at Y = 0.
     * toward the viewer   -> +Z.  Z = 0 is the mid-plane of the main body.
@@ -319,7 +321,10 @@ class ShapeBuilder(Protocol):
             G16 A FRONT PART DOES NOT FATTEN THE BODY.  The body continues
                 under a FRONT part only where the body's own regions surround
                 it: holes that FRONT parts leave in the body's outline are
-                filled in, and nothing more.  Where a FRONT part sticks out
+                filled in, and so is a narrow slot right across the body (a
+                belt, a strap - up to about one and a half times the part's
+                own width) so that the piece stays in one piece; nothing
+                more.  Where a FRONT part sticks out
                 past the body, only the part itself is built - so a flat
                 sword held in front of a figure stays a flat sword.  Checked
                 as: a FLAT FRONT part sticks out sideways from a NORMAL body

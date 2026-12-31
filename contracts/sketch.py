@@ -577,8 +577,13 @@ class SketchLayer(ContractModel):
          frame;
       4. put down with the centre of its frame at ``(x * W, y * H)``.
     With the defaults, a drawing made on a canvas of the same shape as the
-    base lands exactly where it was drawn.  Whatever ends up outside the
-    canvas is kept, not cut off.
+    base lands exactly where it was drawn.  An extra is kept WHEREVER its
+    placement puts it - partly or wholly outside the canvas too (a sword
+    held out beside the piece, a hat above it): nothing is cut off and the
+    raster simply covers everything that was drawn.  The limits of ``x``,
+    ``y`` and ``scale`` below are the only limits on how far out that can
+    be.  Because the whole stack has to fit the working size (G1), a piece
+    with an item far outside its picture is read at a coarser resolution.
     """
 
     source: Any
@@ -644,9 +649,12 @@ class SketchAnalyzer(Protocol):
                 too, while a round pupil is not.  A DARK stroke is always an
                 outline.  A stroke of any OTHER colour is an outline when it
                 is drawn around or across something - when at least a third
-                of its edge lies against other regions rather than against
+                of its edge lies against solid shapes rather than against
                 paper (count the pixel sides where the region meets something
-                else; the share of them that meet another region) - so a
+                else; the share of them that meet the body of another
+                region.  Edge that lies against a dark line, against another
+                stroke or against a hair-thin sliver left by scribbling does
+                not count as lying against a shape) - so a
                 brown line drawn round a green tree top is an outline, while
                 a coloured line standing on its own (a snake drawn as one
                 green stroke, a sword blade) is a solid shape;
@@ -668,13 +676,18 @@ class SketchAnalyzer(Protocol):
             G12 THE PLAYER'S OWN PICTURE.  With ``options.keep_picture`` (the
                 default) ``picture`` holds the drawing itself: the same crop
                 that became the region map, resized to exactly ``s`` picture
-                pixels per working pixel.  ``s`` is the smallest whole number
-                from 1 to MAX_PICTURE_SCALE that does not shrink the original
-                (MAX_PICTURE_SCALE if even that shrinks it): 1 for an
-                original whose drawing is no bigger than the raster,
-                MAX_PICTURE_SCALE for one whose drawing is at least
-                ``MAX_PICTURE_SCALE * work_size`` pixels across.  Nothing
-                else is done to it - colours are not reduced, cleaned,
+                pixels per working pixel.  ``s`` is chosen so that the
+                player's drawing is never made smaller than it was drawn, as
+                far as the cap allows.  With k = how many pixels of the
+                original one working pixel covers (the factor by which the
+                crop was reduced to make the region map; 1 or less when it
+                was not reduced), ``s`` is the smallest whole number from 1
+                to MAX_PICTURE_SCALE that is at least k, and
+                MAX_PICTURE_SCALE when k is larger than that.  (A k up to
+                0.05 above a whole number may be treated as that whole
+                number.)  So an original that was not reduced gets 1, one
+                reduced 3.3 times gets 4, and one reduced 4 times or more
+                gets MAX_PICTURE_SCALE.  Nothing else is done to it - colours are not reduced, cleaned,
                 smoothed or changed - so wherever the original shows one flat
                 colour the picture shows that same colour (each channel
                 within 3) at every spot at least two working pixels away from
@@ -696,9 +709,11 @@ class SketchAnalyzer(Protocol):
                 shut - no region of the strokes grows across it, the
                 enclosed region simply ends there - and ``picture`` (G12)
                 stays as the player drew it.  A warning says that an opening
-                in an outline was treated as closed.  ``gap_ratio`` 0
-                switches this off; ``close_gaps_px`` bridges hairline breaks
-                of a few pixels as before.
+                in an outline was treated as closed - also when it was only a
+                hairline break bridged by ``close_gaps_px``, so that every
+                closed opening is reported.  ``gap_ratio`` 0 switches all of
+                this off: ``close_gaps_px`` then bridges hairline breaks of a
+                few pixels exactly as before, without a warning.
 
         Warnings (in ``SketchAnalysis.warnings``, never raised)
             * no background could be found, the whole picture was used
@@ -778,9 +793,12 @@ class SketchAnalyzer(Protocol):
                 top, the base's paper colour everywhere else.
                 ``background_color`` is the base's paper colour.
             A6  AN EXTRA WITH NOTHING TO SHOW is not an error.  A blank
-                picture, one placed off the canvas, or one completely covered
-                gives a warning that names its position in ``extras``
-                (counting from 1), and the rest is built normally.
+                picture, or one completely covered or rubbed out, gives a
+                warning that names its position in ``extras`` (counting from
+                1), and the rest is built normally.  Being outside the canvas
+                is NOT such a case: an extra placed wholly beside, above or
+                below the base picture is kept and shown there (see
+                :class:`SketchLayer`).
             A7  Same inputs give the identical result.
 
         Errors

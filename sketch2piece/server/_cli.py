@@ -39,6 +39,7 @@ _MODEL_OPTIONS = {
     "kind": "--model",
     "model": "--model-name",
     "url": "--model-url",
+    "questions": "--questions",
     "api_key_env": "--api-key-env",
 }
 
@@ -118,6 +119,9 @@ def _build_parser() -> _Parser:
                         help="do not send the region picture to the model (for models that cannot see)")
     parser.add_argument("--think", action="store_true",
                         help="let a 'thinking' model reason before it answers (slower)")
+    parser.add_argument("--questions", choices=("full", "basic"), default="full",
+                        help="how much the model is asked: full = everything, part by part (default); "
+                             "basic = three multiple-choice questions - quick, and reliable with a very small model")
     parser.add_argument("--api-key-env", default=None, metavar="NAME",
                         help="name of the environment variable holding the model server's access token, "
                              "if it wants one")
@@ -161,6 +165,7 @@ def _config_from(options: argparse.Namespace) -> ServerConfig:
             url=options.model_url,
             send_image=not options.no_image,
             think=options.think,
+            questions=options.questions,
             api_key_env=options.api_key_env,
         )
     except ValidationError as error:
@@ -256,7 +261,10 @@ def _model_text(model: ModelConfig) -> str:
     except ValueError:
         where = "?"
     server_kind = "Ollama server" if kind == "ollama" else "OpenAI-compatible server"
-    return "'%s' on the %s at %s" % (printable(model.model, 80), server_kind, printable(where, 80))
+    text = "'%s' on the %s at %s" % (printable(model.model, 80), server_kind, printable(where, 80))
+    if model.questions.value == "basic":
+        text += " (asked the short question)"
+    return text
 
 
 def _announce(server, config: ServerConfig, password_set: bool) -> None:
@@ -291,6 +299,8 @@ def _announce(server, config: ServerConfig, password_set: bool) -> None:
         lines.append("  Password:              not required.")
     lines.append("  Model:                 %s" % _model_text(config.model))
     lines.append("  Pieces kept:           the newest %d; older ones are removed." % config.max_pieces)
+    lines.append("                         Each piece is kept with the drawings it was made from (they are")
+    lines.append("                         needed to change its items) - never handed out, removed with it.")
     lines.append("")
     lines.append("  To try it, open the address in a web browser. Press Ctrl+C here to stop the server.")
     if open_to_network:
@@ -378,8 +388,9 @@ def _run(argv: Sequence[str] | None) -> int:
     previous = _watch_signals()
     try:
         try:
-            # Load the piece-building part now, so that a broken installation
+            # Load the piece-building parts now, so that a broken installation
             # shows at start-up and the first request does not pay for it.
+            from sketch2piece.items import add_item, modify_item, remove_item  # noqa: F401
             from sketch2piece.pipeline import build_piece  # noqa: F401
         except KeyboardInterrupt:
             raise
@@ -418,8 +429,8 @@ def main(argv: Sequence[str] | None = None) -> int:
               only, port 8765, pieces kept in ``served``, no model.
               Options: --host, --port, --data, --token-env, --allow-browser,
               --model, --model-name, --model-url, --no-image, --think,
-              --api-key-env, --blender, --blender-path, --max-upload-mb,
-              --workers, --keep (``--help`` lists them).
+              --questions, --api-key-env, --blender, --blender-path,
+              --max-upload-mb, --workers, --keep (``--help`` lists them).
 
     What it does
         Prints, in plain words, the address to use on this computer, the

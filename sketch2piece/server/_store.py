@@ -1,30 +1,73 @@
 """The pieces the server knows, and the queue that builds them (private).
 
 This is everything that is not web traffic: the table of pieces, the folder
-each one lives in, the workers that call the pipeline, tidying up old pieces,
-reading pieces back after a restart, and handing out a piece's files.
+each one lives in, the workers that call the pipeline, changing what a piece
+wears, tidying up old pieces, reading pieces back after a restart, and
+handing out a piece's files.
+
+What is kept where (one folder per piece, ``<data folder>/<piece id>``)
+    piece.json            the piece's document - what callers are told
+    r<revision>/          the files of the piece as it is now: the ONLY
+                          place a file is ever handed out from
+    drawings/base         the drawing the piece was made from
+    drawings/item-<id>    one drawing per item the piece wears
+    base_recipe.json      the piece's own recipe, reused when items change
+    build_settings.json   how the piece was asked for (description, size ...)
 
 Rules of the house
     * A piece's folder is always ``<data folder>/<piece id>`` - an id the
       server made up itself.  No other folder is ever created or removed.
     * A file is only ever opened by looking its name up in the piece's own
       table of files (built from what the build reported, or from the saved
-      ``piece.json`` after a restart).  A name from a caller is never joined
-      onto a folder.
-    * The uploaded picture and a sent recipe live in a temporary folder
-      outside the data folder and are removed as soon as the build ends.
+      ``piece.json`` after a restart), and only if it then really sits
+      directly in ``<piece folder>/r<revision>``.  A name from a caller is
+      never joined onto a folder.
+    * THE DRAWINGS ARE PRIVATE.  Nothing under ``drawings/`` is in any table
+      of files, so no address and no zip can reach it; the check above would
+      refuse it even if it were.  They are removed with the piece, and an
+      item's drawing is removed when the item is taken off or its drawing is
+      replaced.
+    * An item id becomes part of a file name (``item-<id>``) only after it
+      has passed the contract's rule for item ids.
+    * A recipe sent with a request lives in a temporary folder outside the
+      data folder and is removed as soon as the build ends.
 
 One place per piece
     Everything about a piece hangs on its ``_Piece`` record: the document,
     the folder, the table of files and the lock for its files.  A build is a
-    ``_Job`` that goes ``submit`` -> queue -> ``_run`` -> ``_finish``; that
-    path is the only one that changes a piece's status or files.  Two things
-    can never happen to the same piece at once: its status (kept under the
-    store's lock) says whether it is waiting or being built, and everything
-    else that would touch it - removing it now, building it again later -
-    is refused or has to wait while it is.  An operation that rebuilds an
-    existing piece would enter at the queue with a ``_Job`` for the same
-    record and leave through ``_finish`` like a first build.
+    ``_Job`` that goes into the one queue and is run by a worker.  There are
+    two kinds: the FIRST build of a new piece (``submit`` -> ``_run`` ->
+    ``_finish``) and the REBUILD after a change of its items
+    (``add_item`` / ``modify_item`` / ``remove_item`` -> ``_run_change`` ->
+    ``_finish_change``).  Two things can never happen to the same piece at
+    once: its status says whether its first build is waiting or running, and
+    its ``changing`` mark - set and cleared under the store's lock - is held
+    from the moment a change is accepted until it has ended.  A second
+    change, removing the piece and tidying it away are all refused or put
+    off while the mark is set.
+
+How a change stays safe
+    While a change is rebuilt the piece answers exactly as before (S22): the
+    new files go into a new folder ``r<N>`` and the old document and table
+    stay in place.  Only when the new revision is complete - built, described
+    and saved as ``piece.json`` - are document and table switched, together,
+    under the lock.  After that (or after a failure) ``_settle`` makes the
+    folder agree with the document again: revision folders other than the
+    current one go, a drawing that belongs to no item goes, and a drawing
+    that was put aside for a change that did not happen comes back.  The same
+    routine runs when a piece is read back after a restart, so a change cut
+    short by a crash leaves the piece as it was before it (S14).
+
+A rebuild that outlives its server
+    A build cannot be interrupted.  ``stop`` waits a few seconds for running
+    builds, and then for whatever has ended to be written down; a build that
+    is still running after that is abandoned and its result thrown away when
+    it returns.  If another server is started on the same data folder in the
+    same program meanwhile, the abandoned rebuild must not disturb it: the
+    piece it is rebuilding cannot be changed, removed or tidied away by any
+    server until it has returned (``_REBUILDING``), and what it leaves behind
+    is cleared by the server that looks after the folder now, not by the one
+    that was stopped (``_KEEPERS``).
 """
 
 from __future__ import annotations
@@ -41,14 +84,30 @@ import threading
 import time
 import zipfile
 from pathlib import Path
-from typing import IO, Callable
+from typing import IO, Any, Callable, Literal, Mapping
 
-from contracts.common import Sketch2PieceError
+from pydantic import Field
+
+from contracts.common import SAFE_NAME_PATTERN, ContractModel, Sketch2PieceError
+from contracts.export import ExportFormat
 from contracts.interpret import ModelConfig
-from contracts.pipeline import BuildReport, BuildRequest
+from contracts.items import (
+    MAX_ITEMS,
+    Item,
+    ItemExistsError,
+    ItemNotFoundError,
+    ItemsInputError,
+    Outfit,
+    TooManyItemsError,
+)
+from contracts.pipeline import BuildReport, BuildRequest, RecipeOrigin
+from contracts.recipe import Recipe
 from contracts.server import (
+    DRAWINGS_DIR,
     HIDDEN_FILE_KEYS,
     PIECE_DOCUMENT_FILE,
+    ItemChange,
+    ItemRequest,
     PieceDocument,
     PieceError,
     PieceRequest,
@@ -59,16 +118,25 @@ from contracts.server import (
 from contracts.sketch import SketchOptions
 
 from ._common import (
+    BASE_DRAWING,
+    BASE_RECIPE,
     CHUNK,
+    ITEM_BACKUP_RE,
+    ITEM_FILE_RE,
     MAX_DOCUMENT_BYTES,
     NEVER_SERVED_NAMES,
     PIECE_ID_RE,
+    REVISION_DIR_RE,
+    SETTINGS_FILE,
     SPOOL_BYTES,
     Scrubber,
+    is_item_id,
     is_servable_name,
+    item_drawing_name,
     micros_to_text,
     now_micros,
     printable,
+    revision_dir_name,
     text_to_micros,
 )
 
@@ -76,8 +144,50 @@ _INTERNAL_MESSAGE = (
     "Something unexpected went wrong on the server while building this piece. "
     "The person running the server can see a note about it in the server's window."
 )
+_INTERNAL_CHANGE = (
+    "Something unexpected went wrong on the server while changing this piece; it is as it was before. "
+    "The person running the server can see a note about it in the server's window."
+)
+_NO_PIECE = "There is no piece with this id on this server."
+_NO_ITEM = "This piece has no item of that name."
+_NOT_CHANGEABLE = (
+    "The server no longer has the drawings this piece was made from, so it cannot be changed. "
+    "Make the piece again."
+)
 _FINISHED = (PieceStatus.DONE, PieceStatus.FAILED)
+_SWEEP_SECONDS = 1.0
+"""How often an idle worker tries again to remove an old revision's folder
+that could not be removed when it was replaced (a file in it was in use)."""
+_RECORDING_PATIENCE_S = 5.0
+"""How long ``stop`` waits, beyond its patience with running builds, for a
+build that HAS ended to be written down (a moment of disk work)."""
 _isjunction = getattr(os.path, "isjunction", lambda path: False)
+
+# A rebuild cannot be interrupted.  When a server is stopped in the middle of
+# one, the rebuild goes on for a while in the background, and another server
+# may be started on the same data folder in the same program before it has
+# ended.  These two tables make sure such a late rebuild never disturbs the
+# pieces of the server that came after it:
+#   * the server that read a data folder last is the one that looks after it;
+#     a late rebuild of an earlier server tidies nothing there any more;
+#   * while a rebuild of a piece is still running - whichever server started
+#     it - that piece is not changed, removed or tidied away by any server.
+_REGISTRY_LOCK = threading.Lock()
+_KEEPERS: dict[str, object] = {}
+_REBUILDING: dict[tuple[str, str], int] = {}
+
+
+def _folder_key(path: object) -> str:
+    """One spelling for a data folder, whatever way it was written."""
+    text = os.fspath(path)  # type: ignore[arg-type]
+    try:
+        return os.path.normcase(os.path.realpath(text))
+    except (OSError, ValueError):
+        return os.path.normcase(os.path.abspath(text))
+
+Wardrobe = Callable[[], tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any]]]
+"""Gives the three public functions of the items module, in this order:
+``add_item``, ``modify_item``, ``remove_item`` (contracts/items.py)."""
 
 
 class StoreBusy(Exception):
@@ -90,12 +200,38 @@ class StoreBusy(Exception):
 
 
 class StoreStopping(Exception):
-    """The server is shutting down and takes no new pieces."""
+    """The server is shutting down and takes no new work."""
 
 
 class StoreFailure(Exception):
-    """The server could not set a new piece up (folder or temporary file
-    could not be written)."""
+    """The server could not set a piece or a change up (a folder or a file
+    could not be written).  Nothing of the request is left behind."""
+
+
+class ChangeRefused(Exception):
+    """A change of a piece's items is refused (S23).  ``status`` is the web
+    status code, ``kind`` the short error name and ``message`` one or two
+    plain sentences.  Nothing has been changed."""
+
+    def __init__(self, status: int, kind: str, message: str) -> None:
+        super().__init__(kind)
+        self.status = status
+        self.kind = kind
+        self.message = message
+
+
+class _Settings(ContractModel):
+    """The private ``build_settings.json``: what the request that made a
+    piece asked for, so that a rebuild asks for the same (S20)."""
+
+    version: Literal[1] = 1
+    name: str = Field("piece", pattern=SAFE_NAME_PATTERN)
+    description: str = Field("", max_length=10_000)
+    height_mm: float | None = Field(None, ge=5.0, le=500.0)
+    mesh_step: int | None = Field(None, ge=1, le=8)
+    sprites: int | None = Field(None, ge=0, le=64)
+    work_size: int | None = Field(None, ge=16, le=512)
+    formats: tuple[ExportFormat, ...] | None = None
 
 
 class _Piece:
@@ -103,7 +239,7 @@ class _Piece:
 
     __slots__ = (
         "id", "name", "folder", "status", "doc", "files", "created_key", "finish_key",
-        "http_status", "announced", "finalising", "dropped", "removed", "io_lock",
+        "http_status", "announced", "finalising", "dropped", "removed", "changing", "io_lock",
     )
 
     def __init__(self, piece_id: str, name: str, folder: Path, doc: PieceDocument, created_key: tuple) -> None:
@@ -113,7 +249,9 @@ class _Piece:
         self.status = doc.status
         self.doc = doc
         self.files: dict[str, str] = {}
-        """plain file name -> path on disk; filled when the piece is DONE."""
+        """plain file name -> path on disk, always inside the folder of the
+        document's revision; filled when the piece is DONE and replaced,
+        together with ``doc``, when a change has been rebuilt."""
         self.created_key = created_key
         self.finish_key: tuple = ()
         self.http_status = 201
@@ -125,53 +263,82 @@ class _Piece:
         self.dropped = False
         """True when the piece will never be finished (the server stopped)."""
         self.removed = False
+        self.changing = False
+        """True from the moment a change of the piece's items is accepted
+        until it has ended.  While it is set the piece is not changed a
+        second time, not removed and not tidied away."""
         self.io_lock = threading.Lock()
-        """Held while one of the piece's files is open or its folder is being
-        removed, so that the two never overlap (Windows cannot delete a file
-        that is open)."""
+        """Held while one of the piece's files is being copied for a caller
+        or one of its folders is being removed, so that the two never overlap
+        (Windows cannot delete a file that is open)."""
 
 
-class _Job:
-    """One waiting build: the piece, where its upload was parked, and the
-    request's settings."""
+class _Change:
+    """One accepted change of a piece's items, from acceptance to its end.
+    The request that asked for it waits on this."""
 
-    __slots__ = ("piece", "tmp_dir", "sketch", "recipe_file", "settings", "clean")
+    __slots__ = ("piece", "outfit", "done", "finalising", "dropped", "status", "document", "error")
+
+    def __init__(self, piece: _Piece, outfit: Outfit) -> None:
+        self.piece = piece
+        self.outfit = outfit
+        """What the piece wears if the change succeeds."""
+        self.done = False
+        self.finalising = False
+        self.dropped = False
+        """True when the change will never be finished (the server stopped)."""
+        self.status = 0
+        self.document: PieceDocument | None = None
+        self.error: PieceError | None = None
+
+
+class _Plan:
+    """What a change request asks for, already checked by the contract's
+    models: ``kind`` is 'add', 'modify' or 'remove'."""
+
+    __slots__ = ("kind", "item_id", "item", "fields", "drawing")
 
     def __init__(
         self,
-        piece: _Piece,
-        tmp_dir: str,
-        sketch: str,
-        recipe_file: str | None,
-        settings: dict,
-        clean: Callable[[object], str],
+        kind: str,
+        item_id: str,
+        item: Item | None = None,
+        fields: Mapping[str, Any] | None = None,
+        drawing: bytes | None = None,
     ) -> None:
+        self.kind = kind
+        self.item_id = item_id
+        self.item = item
+        self.fields = dict(fields or {})
+        self.drawing = drawing
+
+
+class _Job:
+    """One waiting build.  For the first build of a piece: where a sent
+    recipe was parked and the request's settings.  For a rebuild: the ready
+    BuildRequest and the change it belongs to."""
+
+    __slots__ = (
+        "piece", "tmp_dir", "sketch", "recipe_file", "settings", "use_model", "clean", "change", "request", "notes",
+        "marked",
+    )
+
+    def __init__(self, piece: _Piece, clean: Callable[[object], str]) -> None:
         self.piece = piece
-        self.tmp_dir = tmp_dir
-        self.sketch = sketch
-        self.recipe_file = recipe_file
-        self.settings = settings
         self.clean = clean
         """Takes the server's folders out of a text (S12): the whole path of
-        this job's temporary files becomes ``<server>``, and so does the path
-        of the data folder wherever it starts a longer path."""
-
-
-def _sketch_ending(data: bytes) -> str:
-    """A fitting file ending for the uploaded picture, judged by its first
-    bytes; ``.img`` when it is none of the known picture types (the pipeline
-    then says so in its own words)."""
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return ".png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return ".jpg"
-    if data[:6] in (b"GIF87a", b"GIF89a"):
-        return ".gif"
-    if data.startswith(b"BM"):
-        return ".bmp"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return ".webp"
-    return ".img"
+        this job's drawings and temporary files becomes ``<server>``, and so
+        does the path of the data folder wherever it starts a longer path."""
+        self.tmp_dir: str | None = None
+        self.sketch: Path | None = None
+        self.recipe_file: str | None = None
+        self.settings: _Settings | None = None
+        self.use_model = True
+        self.change: _Change | None = None
+        self.request: BuildRequest | None = None
+        self.notes: tuple[str, ...] = ()
+        self.marked = False
+        """True while this job's rebuild is entered in ``_REBUILDING``."""
 
 
 def _remove_quietly(path: str | None) -> None:
@@ -192,12 +359,67 @@ def _rmtree(path: str) -> None:
         shutil.rmtree(path, onerror=_force_remove)
 
 
+def _is_link(path: str) -> bool:
+    return os.path.islink(path) or bool(_isjunction(path))
+
+
+def _is_plain_dir(path: object) -> bool:
+    """True when ``path`` is a real folder - not a link or a junction to one."""
+    text = os.fspath(path)  # type: ignore[arg-type]
+    try:
+        return not _is_link(text) and stat.S_ISDIR(os.lstat(text).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def _is_plain_file(path: object) -> bool:
+    """True when ``path`` is a real file - not a link, not a folder."""
+    text = os.fspath(path)  # type: ignore[arg-type]
+    try:
+        return not _is_link(text) and stat.S_ISREG(os.lstat(text).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def _write_whole(path: object, text: str) -> None:
+    """Write a small text file, complete or not at all."""
+    target = os.fspath(path)  # type: ignore[arg-type]
+    partial = target + ".tmp"
+    try:
+        with open(partial, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            if not text.endswith("\n"):
+                handle.write("\n")
+        os.replace(partial, target)
+    except BaseException:
+        try:
+            os.remove(partial)
+        except OSError:
+            pass
+        raise
+
+
+def _try_file(action: Callable[[], None]) -> bool:
+    """Do one small file operation, with a few more tries when the file is
+    in use for a moment.  True when it worked (or there was nothing to do)."""
+    for attempt in range(4):
+        try:
+            action()
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            time.sleep(0.05 * (attempt + 1))
+    return False
+
+
 class PieceStore:
     """The table of pieces, their folders, and the workers that build them.
 
     Every method may be called from any thread.  Methods never raise on
-    account of what a caller of the web interface sent; the three exceptions
-    above are the only ones ``submit`` raises.
+    account of what a caller of the web interface sent, except for the
+    exceptions defined above, which ``submit`` and the three item methods
+    raise to say that a request is turned away.
     """
 
     def __init__(
@@ -208,10 +430,12 @@ class PieceStore:
         tmp_root: str,
         scrubber: Scrubber,
         note: Callable[[str], None],
+        wardrobe: Wardrobe,
     ) -> None:
         self.config = config
         self.data_dir = data_dir
         self._build = build
+        self._wardrobe = wardrobe
         self._tmp_root = tmp_root
         self._scrub = scrubber
         self._note = note
@@ -226,6 +450,13 @@ class PieceStore:
         self._last_stamp = 0
         self._sequence = 0
         self._average_build_s: float | None = None
+        self._leftovers: set[_Piece] = set()
+        """Pieces with an old revision's folder that could not be removed
+        yet; idle workers try again every little while."""
+        self._recording = 0
+        """How many builds have ended and are being written down right now."""
+        self._key = _folder_key(data_dir)
+        self._token = object()
 
     # ------------------------------------------------------------------
     # small helpers (call with the lock held where the name says so)
@@ -248,22 +479,83 @@ class PieceStore:
             return 5
         return int(min(120, max(1, math.ceil(average))))
 
+    def _took_locked(self, seconds: float) -> None:
+        if self._average_build_s is None:
+            self._average_build_s = seconds
+        else:
+            self._average_build_s = 0.7 * self._average_build_s + 0.3 * seconds
+
+    def _full_locked(self) -> bool:
+        return self._running + self._queued >= self.config.workers + self.config.max_queue
+
+    # where things are inside a piece's folder --------------------------
+    @staticmethod
+    def _base_drawing(piece: _Piece) -> Path:
+        return piece.folder / DRAWINGS_DIR / BASE_DRAWING
+
+    @staticmethod
+    def _item_drawing(piece: _Piece, item_id: str) -> Path:
+        # item_drawing_name refuses everything that is not a valid item id
+        return piece.folder / DRAWINGS_DIR / item_drawing_name(item_id)
+
+    @staticmethod
+    def _revision_dir(piece: _Piece, revision: int) -> Path:
+        return piece.folder / revision_dir_name(revision)
+
+    def _own_folder(self, piece: _Piece) -> bool:
+        """True when the piece's folder is what it must be: a folder named
+        like a piece id directly inside the data folder."""
+        folder = piece.folder
+        return folder.parent == self.data_dir and PIECE_ID_RE.fullmatch(folder.name) is not None
+
+    # a rebuild that outlives its server ----------------------------------
+    def _rebuilding(self, piece: _Piece) -> bool:
+        """True while a rebuild of this piece is running anywhere in this
+        program - also one that a server which was stopped since had started
+        on the same data folder and that has not ended yet."""
+        return bool(_REBUILDING.get((self._key, piece.id)))
+
+    def _settle_late(self, piece: _Piece) -> None:
+        """``_settle`` for a rebuild the server gave up waiting for: only if
+        no other server has taken over the data folder meanwhile (that one
+        tidied the piece's folder itself when it started, and may have
+        changed the piece since).  Never raises."""
+        with _REGISTRY_LOCK:
+            if _KEEPERS.get(self._key) is not self._token:
+                return
+            try:
+                self._settle(piece)
+            except Exception:
+                pass
+
     # ------------------------------------------------------------------
     # S14 - reading finished pieces back on start
     # ------------------------------------------------------------------
     def adopt(self) -> None:
-        """Make every finished piece found in the data folder known again.
+        """Make every finished piece found in the data folder known again,
+        with its items and its revision.
 
         A folder counts when it sits directly in the data folder, is a real
         folder (not a link), is named like a piece id and holds a
         ``piece.json`` that is a valid document for that same id with status
         DONE or FAILED and file addresses of the shape the contract describes
-        (``/api/pieces/<id>/files/<plain name>``).  Everything else is left
-        alone and ignored.  Afterwards the oldest pieces beyond
-        ``max_pieces`` are removed (S13).
+        (``/api/pieces/<id>/files/<plain name>``).  Its files are looked for
+        in ``r<revision>`` and nowhere else.  Everything else in the data
+        folder is left alone and ignored.
+
+        Afterwards the oldest pieces beyond ``max_pieces`` are removed (S13),
+        and each remaining piece's folder is made to agree with its document:
+        what a change left behind that was cut short by the server stopping
+        is cleared away, so the piece is as it was before that change.
+
+        From here on this store is the one that looks after the data folder
+        (see ``_KEEPERS``).
 
         Errors: ServerStartError when the data folder cannot be listed.
         """
+        self._key = _folder_key(self.data_dir)
+        with _REGISTRY_LOCK:  # waits for a late tidy-up of an earlier server to end
+            _KEEPERS[self._key] = self._token
         try:
             with os.scandir(self.data_dir) as listing:
                 entries = list(listing)
@@ -287,6 +579,15 @@ class PieceStore:
             victims = self._take_victims_locked()
         for victim in victims:
             self._remove_folder(victim)
+        for _, _, piece in found:
+            if not piece.removed:
+                try:
+                    self._settle(piece)
+                except Exception as exc:  # never keep the server from starting
+                    self._note(
+                        "the folder of piece %s could not be tidied (%s)"
+                        % (piece.id, printable(type(exc).__name__, 60))
+                    )
 
     def _adopt_one(self, entry: os.DirEntry) -> _Piece | None:
         name = entry.name
@@ -307,18 +608,22 @@ class PieceStore:
         if doc.id != name or doc.status not in _FINISHED:
             return None
         # The addresses in it must have the shape the contract describes -
-        # they decide which files of the folder may be handed out.
+        # they decide which files of the revision's folder may be handed out.
         if doc.bundle not in (None, "/api/pieces/%s/bundle.zip" % name):
             return None
         files: dict[str, str] = {}
         prefix = "/api/pieces/%s/files/" % name
+        try:
+            home = os.path.join(entry.path, revision_dir_name(doc.revision))
+        except ValueError:
+            return None
         for address in doc.files.values():
             if not address.startswith(prefix):
                 return None
             file_name = address[len(prefix):]
             if not is_servable_name(file_name):
                 return None
-            files[file_name] = os.path.join(entry.path, file_name)
+            files[file_name] = os.path.join(home, file_name)
         if doc.status is not PieceStatus.DONE:
             files = {}
         created = text_to_micros(doc.created)
@@ -353,43 +658,87 @@ class PieceStore:
 
     def _work(self) -> None:
         while True:
+            job: _Job | None = None
+            sweep: list[_Piece] = []
             with self._cond:
-                while not self._queue and not self._stopping:
-                    self._cond.wait()
-                if self._stopping:
-                    return
-                job = self._queue.popleft()
-                piece = job.piece
-                self._queued -= 1
-                self._running += 1
-                piece.status = PieceStatus.RUNNING
-                piece.doc = PieceDocument(
-                    id=piece.id, name=piece.name, status=PieceStatus.RUNNING, created=piece.doc.created
-                )
-            self._run(job)
+                while True:
+                    if self._stopping:
+                        return
+                    if self._queue:
+                        job = self._queue.popleft()
+                        piece = job.piece
+                        self._queued -= 1
+                        self._running += 1
+                        if job.change is None:
+                            piece.status = PieceStatus.RUNNING
+                            piece.doc = PieceDocument(
+                                id=piece.id, name=piece.name, status=PieceStatus.RUNNING, created=piece.doc.created
+                            )
+                        break
+                    if not self._leftovers:
+                        self._cond.wait()
+                    elif not self._cond.wait(_SWEEP_SECONDS):
+                        sweep = list(self._leftovers)  # nothing to build for a while: tidy
+                        break
+            if job is None:
+                self._sweep(sweep)
+            elif job.change is None:
+                self._run(job)
+            else:
+                self._run_change(job)
+
+    def _sweep(self, pieces: list[_Piece]) -> None:
+        """Try again to remove revision folders that are older than what
+        their piece serves now.  Only ever touches ``r<M>`` with M below the
+        piece's current revision, so it cannot get in the way of a change
+        that is being rebuilt (that one writes a HIGHER revision)."""
+        for piece in pieces:
+            try:
+                with self._cond:
+                    if piece.removed or piece.status is not PieceStatus.DONE:
+                        self._leftovers.discard(piece)
+                        continue
+                    current = piece.doc.revision
+                left = False
+                for number in self._revision_numbers(piece):
+                    if number < current and not self._remove_revision(piece, number, tries=1):
+                        left = True
+                if not left:
+                    with self._cond:
+                        self._leftovers.discard(piece)
+            except Exception:
+                pass
+
+    def _optional_fields(self, settings: _Settings) -> dict:
+        """The BuildRequest fields that are only given when the request that
+        made the piece gave them (otherwise the pipeline's defaults apply)."""
+        fields: dict = {}
+        if settings.sprites is not None:
+            fields["sprite_frames"] = settings.sprites
+        if settings.work_size is not None:
+            fields["sketch_options"] = SketchOptions(work_size=settings.work_size)
+        if settings.formats is not None:
+            fields["formats"] = settings.formats
+        return fields
 
     def _build_request(self, job: _Job) -> BuildRequest:
-        """The BuildRequest of rule S2."""
+        """The BuildRequest of rule S2 (the first build of a piece)."""
         config = self.config
         settings = job.settings
+        assert settings is not None and job.sketch is not None
         fields: dict = {
-            "sketch": Path(job.sketch),
-            "out_dir": job.piece.folder,
-            "description": settings["description"],
-            "name": settings["name"],
-            "model": config.model if settings["use_model"] else ModelConfig(),
+            "sketch": job.sketch,
+            "out_dir": self._revision_dir(job.piece, 0),
+            "description": settings.description,
+            "name": settings.name,
+            "model": config.model if job.use_model else ModelConfig(),
             "recipe_file": Path(job.recipe_file) if job.recipe_file else None,
-            "height_mm": settings["height_mm"],
-            "mesh_step": settings["mesh_step"],
+            "height_mm": settings.height_mm,
+            "mesh_step": settings.mesh_step,
             "blender": config.blender,
             "blender_path": config.blender_path,
         }
-        if settings["sprites"] is not None:
-            fields["sprite_frames"] = settings["sprites"]
-        if settings["work_size"] is not None:
-            fields["sketch_options"] = SketchOptions(work_size=settings["work_size"])
-        if settings["formats"] is not None:
-            fields["formats"] = settings["formats"]
+        fields.update(self._optional_fields(settings))
         return BuildRequest(**fields)
 
     def _run(self, job: _Job) -> None:
@@ -415,7 +764,7 @@ class PieceStore:
                     % (piece.id, printable(type(exc).__name__, 60), self._safe_text(exc, job.clean)[:240])
                 )
             finally:
-                _remove_quietly(job.tmp_dir)  # S12: the upload goes as soon as the build ends
+                _remove_quietly(job.tmp_dir)  # S12: a sent recipe goes as soon as the build ends
             self._finish(piece, report, failure, time.monotonic() - started, job.clean)
         except BaseException as exc:  # last resort: never leave a piece RUNNING for ever
             self._note("piece %s could not be recorded: %s" % (piece.id, printable(type(exc).__name__, 60)))
@@ -432,8 +781,8 @@ class PieceStore:
             return ""
 
     def _expected_error(self, exc: Sketch2PieceError, clean: Callable[[object], str]) -> PieceError:
-        """The ``error`` of a piece whose build failed in an expected way
-        (S3): the class name and the message of the exception.  Never
+        """The ``error`` for a build that failed in an expected way (S3,
+        S21): the class name and the message of the exception.  Never
         raises."""
         message = self._safe_text(exc, clean)[:2000]
         try:
@@ -453,14 +802,14 @@ class PieceStore:
         seconds: float,
         clean: Callable[[object], str],
     ) -> None:
-        """Record how a build ended: save the document, make the piece DONE
-        or FAILED, tidy up old pieces, and only then let waiting callers
-        know.  This is the one place where a piece's status and files
-        change."""
+        """Record how a piece's first build ended: save the document (and,
+        for a finished piece, its own recipe for later changes), make the
+        piece DONE or FAILED, tidy up old pieces, and only then let waiting
+        callers know."""
         with self._cond:
             if self._abandoned:
                 # The server gave up waiting for this build (S14: it is not
-                # brought back), so nothing of it is kept.
+                # brought back), so nothing of it is kept - drawing included.
                 self._running -= 1
                 piece.dropped = True
                 self._cond.notify_all()
@@ -469,15 +818,42 @@ class PieceStore:
                 piece.finalising = True
                 finished = self._next_stamp_locked()
                 discard = False
+                self._recording += 1
         if discard:
             self._remove_folder(piece)
             return
+        try:
+            self._record(piece, report, failure, seconds, clean, finished)
+        finally:
+            with self._cond:
+                self._recording -= 1
+                self._cond.notify_all()
+
+    def _record(
+        self,
+        piece: _Piece,
+        report: BuildReport | None,
+        failure: tuple[int, PieceError] | None,
+        seconds: float,
+        clean: Callable[[object], str],
+        finished: int,
+    ) -> None:
+        """The second half of ``_finish``: everything that is written down
+        about a first build that has ended."""
         doc: PieceDocument | None = None
         files: dict[str, str] = {}
         http_status = 201
         if report is not None:
             try:
-                doc, files = self._done_document(piece, report, finished, clean)
+                doc, files = self._done_document(
+                    piece,
+                    report,
+                    clean,
+                    finished=micros_to_text(finished),
+                    revision=0,
+                    items=(),
+                    recipe_origin=report.recipe_origin,
+                )
             except Exception as exc:
                 self._note(
                     "the result of piece %s could not be described: %s"
@@ -494,6 +870,8 @@ class PieceStore:
                 finished=micros_to_text(finished),
                 error=error,
             )
+        elif report is not None:
+            self._save_base_recipe(piece, report.recipe)
         self._save_document(piece, doc)
         with self._cond:
             piece.doc = doc
@@ -502,15 +880,10 @@ class PieceStore:
             piece.http_status = http_status
             piece.finish_key = (finished, self._next_sequence_locked())
             self._running -= 1
-            if self._average_build_s is None:
-                self._average_build_s = seconds
-            else:
-                self._average_build_s = 0.7 * self._average_build_s + 0.3 * seconds
+            self._took_locked(seconds)
             victims = self._take_victims_locked()
             self._cond.notify_all()
-        for victim in victims:
-            if not self._remove_folder(victim):
-                self._note("the folder of the old piece %s could not be removed" % victim.id)
+        self._remove_victims(victims)
         with self._cond:
             piece.announced = True
             self._cond.notify_all()
@@ -540,19 +913,34 @@ class PieceStore:
             piece.announced = True
             self._cond.notify_all()
 
+    def _remove_victims(self, victims: list[_Piece]) -> None:
+        for victim in victims:
+            if not self._remove_folder(victim):
+                self._note("the folder of the old piece %s could not be removed" % victim.id)
+
     def _done_document(
-        self, piece: _Piece, report: BuildReport, finished: int, clean: Callable[[object], str]
+        self,
+        piece: _Piece,
+        report: BuildReport,
+        clean: Callable[[object], str],
+        *,
+        finished: str,
+        revision: int,
+        items: tuple[Item, ...],
+        recipe_origin: RecipeOrigin | None,
+        notes: tuple[str, ...] = (),
     ) -> tuple[PieceDocument, dict[str, str]]:
-        """The document of a finished piece (S4) and its table of files.
+        """The document of a finished build (S4, S21) and its table of files.
 
         A reported file is offered only when it really is a file sitting
-        directly in the piece's own folder and has a plain name; anything
-        else is left out and mentioned in the warnings.
+        directly in ``<piece folder>/r<revision>`` and has a plain name;
+        anything else - the drawings folder included - is left out and
+        mentioned in the warnings.
         """
-        folder_real = os.path.normcase(os.path.realpath(piece.folder))
+        home = os.path.normcase(os.path.join(os.path.realpath(piece.folder), revision_dir_name(revision)))
         addresses: dict[str, str] = {}
         files: dict[str, str] = {}
-        notes: list[str] = []
+        extra: list[str] = [text for text in notes if text]
         for key, path in report.files.items():
             if key in HIDDEN_FILE_KEYS:
                 continue
@@ -563,16 +951,18 @@ class PieceStore:
             except (OSError, ValueError):
                 problem = "it was not found"
             else:
-                if os.path.normcase(os.path.dirname(real)) != folder_real:
-                    problem = "it is not in the piece's own folder"
+                if os.path.normcase(os.path.dirname(real)) != home:
+                    problem = "it is not in the folder of the piece's files"
                 elif not os.path.isfile(real):
                     problem = "it is not a file"
                 elif file_name.lower() in NEVER_SERVED_NAMES:
                     problem = "that file is for the server's own use"
                 elif not is_servable_name(file_name):
                     problem = "its name cannot be used in an address"
+                elif file_name in files:
+                    problem = "another file of the piece has the same name"
             if problem is not None:
-                notes.append("server: the file reported as '%s' is not offered: %s." % (printable(key, 40), problem))
+                extra.append("server: the file reported as '%s' is not offered: %s." % (printable(key, 40), problem))
                 continue
             addresses[key] = "/api/pieces/%s/files/%s" % (piece.id, file_name)
             files[file_name] = real
@@ -593,45 +983,59 @@ class PieceStore:
             name=piece.name,
             status=PieceStatus.DONE,
             created=piece.doc.created,
-            finished=micros_to_text(finished),
-            warnings=tuple(self._safe_text(text, clean) for text in report.warnings) + tuple(notes),
+            finished=finished,
+            warnings=tuple(self._safe_text(text, clean) for text in report.warnings) + tuple(extra),
             recipe=recipe,
-            recipe_origin=report.recipe_origin,
+            recipe_origin=recipe_origin,
             stats=stats,
             timings_s=dict(report.timings_s),
             files=addresses,
             bundle="/api/pieces/%s/bundle.zip" % piece.id,
+            revision=revision,
+            items=tuple(items),
         )
         doc.model_dump_json()  # make sure it can be sent before calling the piece done
         return doc, files
 
-    def _save_document(self, piece: _Piece, doc: PieceDocument) -> None:
-        """Write ``piece.json`` (S4), complete or not at all."""
-        target = os.path.join(piece.folder, PIECE_DOCUMENT_FILE)
-        partial = target + ".tmp"
+    def _save_document(self, piece: _Piece, doc: PieceDocument) -> bool:
+        """Write ``piece.json`` (S4, S21), complete or not at all.  True when
+        it was written."""
         try:
             os.makedirs(piece.folder, exist_ok=True)
-            with open(partial, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(doc.model_dump_json(indent=2))
-                handle.write("\n")
-            os.replace(partial, target)
+            _write_whole(os.path.join(piece.folder, PIECE_DOCUMENT_FILE), doc.model_dump_json(indent=2))
+            return True
         except Exception as exc:
             self._note(
-                "the record of piece %s could not be saved (%s); it will not be known after a restart"
+                "the record of piece %s could not be saved (%s)"
                 % (piece.id, printable(type(exc).__name__, 60))
             )
-            try:
-                os.remove(partial)
-            except OSError:
-                pass
+            return False
+
+    def _save_base_recipe(self, piece: _Piece, recipe: Recipe) -> None:
+        """Keep the piece's own recipe as ``base_recipe.json`` in its folder
+        (S4), exactly as the build reported it, for later changes (S20)."""
+        try:
+            _write_whole(piece.folder / BASE_RECIPE, recipe.model_dump_json(indent=2))
+        except Exception as exc:
+            self._note(
+                "the recipe of piece %s could not be kept (%s); its items cannot be changed"
+                % (piece.id, printable(type(exc).__name__, 60))
+            )
 
     # ------------------------------------------------------------------
     # S13 - tidying up, and S7 - removing
     # ------------------------------------------------------------------
     def _take_victims_locked(self) -> list[_Piece]:
         """Forget the pieces that finished longest ago, beyond ``max_pieces``.
-        Returns them so that their folders can be removed without the lock."""
-        finished = [piece for piece in self._pieces.values() if piece.status in _FINISHED]
+        A piece whose items are being changed is left out of the count like a
+        piece that is still being built; it takes its place again when the
+        change has ended.  Returns the forgotten pieces so that their folders
+        can be removed without the lock."""
+        finished = [
+            piece
+            for piece in self._pieces.values()
+            if piece.status in _FINISHED and not piece.changing and not self._rebuilding(piece)
+        ]
         excess = len(finished) - self.config.max_pieces
         if excess <= 0:
             return []
@@ -640,36 +1044,144 @@ class PieceStore:
         for victim in victims:
             del self._pieces[victim.id]
             victim.removed = True
+            self._leftovers.discard(victim)
         return victims
 
     def _remove_folder(self, piece: _Piece) -> bool:
-        """Remove the folder the server made for ``piece``.  True when it is
-        gone afterwards.  Only ever touches ``<data folder>/<piece id>``, and
-        never follows a link."""
-        folder = piece.folder
-        if folder.parent != self.data_dir or PIECE_ID_RE.fullmatch(folder.name) is None:
+        """Remove the folder the server made for ``piece`` - files, drawings
+        and all.  True when it is gone afterwards.  Only ever touches
+        ``<data folder>/<piece id>``, and never follows a link."""
+        if not self._own_folder(piece):
             return False
-        with piece.io_lock:
-            path = os.fspath(folder)
-            if os.path.islink(path) or _isjunction(path):
-                return False
-            for attempt in range(4):
+        path = os.fspath(piece.folder)
+        for attempt in range(4):
+            # The lock is held for one try only, so that waiting for a file
+            # some other program has open never holds up anything else.
+            with piece.io_lock:
+                if _is_link(path):
+                    return False
                 try:
                     _rmtree(path)
                     return True
                 except FileNotFoundError:
                     return True
                 except OSError:
-                    time.sleep(0.05 * (attempt + 1))
-            return not os.path.lexists(path)
+                    pass
+            time.sleep(0.05 * (attempt + 1))
+        return not os.path.lexists(path)
+
+    def _revision_numbers(self, piece: _Piece) -> list[int]:
+        """The numbers N of the ``r<N>`` entries in the piece's folder."""
+        numbers: list[int] = []
+        try:
+            with os.scandir(piece.folder) as listing:
+                for entry in listing:
+                    match = REVISION_DIR_RE.fullmatch(entry.name)
+                    if match is not None:
+                        numbers.append(int(match.group(1)))
+        except OSError:
+            pass
+        return sorted(numbers)
+
+    def _remove_revision(self, piece: _Piece, revision: int, *, tries: int = 4) -> bool:
+        """Remove ``<piece folder>/r<revision>``.  True when it is gone
+        afterwards.  Never touches anything else and never follows a link (a
+        link of that name is left where it is and counts as not removed).
+
+        A file in it that another program has open cannot be deleted on
+        Windows: the removal is tried ``tries`` times with short pauses and
+        then given up for now (S22: whoever calls tries again later)."""
+        if not self._own_folder(piece):
+            return False
+        path = os.fspath(self._revision_dir(piece, revision))
+        for attempt in range(max(1, tries)):
+            # The lock is held for one try only: handing out the piece's
+            # current files never waits for the pauses between the tries.
+            with piece.io_lock:
+                if not os.path.lexists(path):
+                    return True
+                if not _is_plain_dir(path):
+                    return False
+                try:
+                    _rmtree(path)
+                    return True
+                except FileNotFoundError:
+                    return True
+                except OSError:
+                    pass
+            if attempt + 1 < tries:
+                time.sleep(0.05 * (attempt + 1))
+        return not os.path.lexists(path)
+
+    def _settle(self, piece: _Piece) -> tuple[bool, list[int]]:
+        """Make a piece's folder agree with its document.
+
+        * Every ``r<M>`` other than the document's revision is removed: the
+          previous revision after a change (S22), or what a change that
+          failed or was cut short had started to build (S21, S14).
+        * In ``drawings/``: a drawing that was put aside for a change
+          (``item-<id>.r<R>``) is put back if that change did not happen (the
+          document is still at revision R and still has the item), and
+          removed otherwise; then every ``item-<id>`` whose item the piece
+          does not wear is removed - the drawing of an item that was taken
+          off, or one sent with a change that did not happen (S12).
+
+        Must only be called while nothing else is changing the piece: when it
+        is read back on start, or by whoever holds its ``changing`` mark.
+
+        Returns ``(drawings_ok, left)``: whether the drawings are now as they
+        should be, and the numbers of the revision folders that could not be
+        removed.  Never raises on account of the disk.
+        """
+        with self._cond:
+            doc = piece.doc
+        if not self._own_folder(piece) or not _is_plain_dir(piece.folder):
+            return True, []
+        current = doc.revision
+        wearing = {item.id for item in doc.items}
+        left = [
+            number
+            for number in self._revision_numbers(piece)
+            if number != current and not self._remove_revision(piece, number)
+        ]
+        drawings = os.path.join(piece.folder, DRAWINGS_DIR)
+        if not _is_plain_dir(drawings):
+            return True, left
+        ok = True
+        try:
+            names = sorted(os.listdir(drawings))
+        except OSError:
+            return False, left
+        for name in names:
+            match = ITEM_BACKUP_RE.fullmatch(name)
+            if match is None:
+                continue
+            aside = os.path.join(drawings, name)
+            if not _is_plain_file(aside):
+                continue
+            item_id, number = match.group(1), int(match.group(2))
+            if number == current and item_id in wearing:
+                target = os.path.join(drawings, item_drawing_name(item_id))
+                ok &= _try_file(lambda: os.replace(aside, target))
+            else:
+                ok &= _try_file(lambda: os.remove(aside))
+        for name in names:
+            match = ITEM_FILE_RE.fullmatch(name)
+            if match is None or match.group(1) in wearing:
+                continue
+            stray = os.path.join(drawings, name)
+            if _is_plain_file(stray):
+                ok &= _try_file(lambda: os.remove(stray))
+        return ok, left
 
     def delete(self, piece_id: str) -> str:
-        """Remove a finished piece (S7).
+        """Remove a finished piece, drawings included (S7).
 
         Returns ``"removed"``; ``"unknown"`` when there is no such piece;
-        ``"busy"`` while it is queued or being built (nothing is removed); or
-        ``"failed"`` when its folder could not be removed (the piece is then
-        kept, so that it can be tried again).
+        ``"busy"`` while it is queued or being built and ``"changing"`` while
+        one of its items is being changed (nothing is removed in either
+        case); or ``"failed"`` when its folder could not be removed (the
+        piece is then kept, so that it can be tried again).
         """
         with self._cond:
             piece = self._pieces.get(piece_id)
@@ -677,8 +1189,11 @@ class PieceStore:
                 return "unknown"
             if piece.status not in _FINISHED:
                 return "busy"
+            if piece.changing or self._rebuilding(piece):
+                return "changing"
             del self._pieces[piece_id]
             piece.removed = True
+            self._leftovers.discard(piece)
         if self._remove_folder(piece):
             return "removed"
         with self._cond:
@@ -691,7 +1206,8 @@ class PieceStore:
     # what the web side asks
     # ------------------------------------------------------------------
     def counts(self) -> tuple[int, int, int]:
-        """(waiting, being built, known pieces) for the health document."""
+        """(builds waiting, builds running, known pieces) for the health
+        document.  Rebuilds after a change count as builds."""
         with self._cond:
             return self._queued, self._running, len(self._pieces)
 
@@ -701,67 +1217,74 @@ class PieceStore:
             pieces = sorted(self._pieces.values(), key=lambda piece: piece.created_key, reverse=True)
             return tuple(piece.doc for piece in pieces)
 
-    def look_up(self, piece_id: object) -> tuple[_Piece, PieceDocument, dict[str, str]] | None:
-        """The piece with this id, its document and its table of files as
-        they are right now; None when ``piece_id`` is not the id of a known
-        piece (including anything that is not a str)."""
+    def look_up(self, piece_id: object) -> tuple[_Piece, PieceDocument, frozenset[str]] | None:
+        """The piece with this id, its document and the names of its files as
+        they are right now (document and names always belong together); None
+        when ``piece_id`` is not the id of a known piece (including anything
+        that is not a str)."""
         if not isinstance(piece_id, str) or PIECE_ID_RE.fullmatch(piece_id) is None:
             return None
         with self._cond:
             piece = self._pieces.get(piece_id)
             if piece is None:
                 return None
-            return piece, piece.doc, piece.files
+            return piece, piece.doc, frozenset(piece.files)
 
     def submit(self, request: PieceRequest) -> _Piece:
         """Take a new piece in (S2, S11): make up its id, create its folder,
-        park the upload in a temporary file and put the build in the queue.
+        keep the drawing as ``drawings/base`` in it, note the request's
+        settings, park a sent recipe in a temporary file and put the build in
+        the queue.
 
         Errors
             StoreBusy      ``max_queue`` requests are already waiting; no
                            folder was created
             StoreStopping  the server is shutting down
-            StoreFailure   the folder or the temporary file could not be
-                           written; nothing is left behind
+            StoreFailure   the folder or a file could not be written; nothing
+                           is left behind
         """
-        config = self.config
         with self._cond:
             if self._stopping:
                 raise StoreStopping()
-            if self._running + self._queued >= config.workers + config.max_queue:
+            if self._full_locked():
                 raise StoreBusy(self._retry_after_locked())
             piece = self._new_piece_locked(request.name)
             self._pieces[piece.id] = piece
             self._queued += 1
         tmp_dir: str | None = None
         try:
-            tmp_dir = tempfile.mkdtemp(prefix="s2p-upload-", dir=self._tmp_root)
-            sketch = os.path.join(tmp_dir, "sketch" + _sketch_ending(request.sketch))
+            settings = _Settings(
+                name=request.name,
+                description=request.description,
+                height_mm=request.height_mm,
+                mesh_step=request.mesh_step,
+                sprites=request.sprites,
+                work_size=request.work_size,
+                formats=request.formats,
+            )
+            os.mkdir(piece.folder / DRAWINGS_DIR)
+            sketch = self._base_drawing(piece)
             with open(sketch, "wb") as handle:
                 handle.write(request.sketch)
+            _write_whole(piece.folder / SETTINGS_FILE, settings.model_dump_json(indent=2))
             recipe_file = None
             if request.recipe is not None:
+                tmp_dir = tempfile.mkdtemp(prefix="s2p-recipe-", dir=self._tmp_root)
                 recipe_file = os.path.join(tmp_dir, "recipe.json")
                 with open(recipe_file, "w", encoding="utf-8", newline="\n") as handle:
                     handle.write(request.recipe.model_dump_json(indent=2))
+            # The names of this job's own files, in every spelling (S12).
+            own = Scrubber([sketch, recipe_file, tmp_dir])
         except Exception:
             self._undo_admission(piece, tmp_dir)
             raise StoreFailure() from None
-        settings = {
-            "description": request.description,
-            "name": request.name,
-            "use_model": request.use_model,
-            "height_mm": request.height_mm,
-            "mesh_step": request.mesh_step,
-            "sprites": request.sprites,
-            "work_size": request.work_size,
-            "formats": request.formats,
-        }
-        # The names of this job's temporary files, in every spelling, while
-        # they still exist (S12).
-        own = Scrubber([sketch, recipe_file, tmp_dir])
         general = self._scrub
-        job = _Job(piece, tmp_dir, sketch, recipe_file, settings, lambda text: general.clean(own.clean(text)))
+        job = _Job(piece, lambda text: general.clean(own.clean(text)))
+        job.tmp_dir = tmp_dir
+        job.sketch = sketch
+        job.recipe_file = recipe_file
+        job.settings = settings
+        job.use_model = request.use_model
         with self._cond:
             stopping = self._stopping
             if not stopping:
@@ -795,10 +1318,7 @@ class PieceStore:
 
     def _undo_admission(self, piece: _Piece, tmp_dir: str | None) -> None:
         _remove_quietly(tmp_dir)
-        try:
-            os.rmdir(piece.folder)  # only ever the empty folder made a moment ago
-        except OSError:
-            pass
+        self._remove_folder(piece)  # only ever the folder made a moment ago - the drawing goes with it
         with self._cond:
             if self._pieces.get(piece.id) is piece:
                 del self._pieces[piece.id]
@@ -834,38 +1354,559 @@ class PieceStore:
             return piece.doc
 
     # ------------------------------------------------------------------
+    # S19 - S23: changing what a piece wears
+    # ------------------------------------------------------------------
+    def add_item(self, piece_id: str, request: ItemRequest) -> _Change:
+        """Put an item on a piece and queue the rebuild (S19, S20).
+
+        Inputs: the piece's id and a checked ItemRequest.  Output: the
+        accepted change; ``wait_change`` waits for its end.
+
+        Errors (nothing has changed when one is raised)
+            ChangeRefused  404 no such piece; 409 'NotReady' the piece is not
+                           DONE; 409 'Busy' another change of it is still
+                           being rebuilt; 409 'ItemExists' it already has an
+                           item of that name (also one that differs only in
+                           capital letters); 409 'TooManyItems'; 409
+                           'NotChangeable' its drawings or base recipe are
+                           gone; 500 'InternalError'
+            StoreBusy      the queue is full
+            StoreStopping  the server is shutting down
+            StoreFailure   the drawing could not be stored
+        """
+        item = Item(
+            id=request.id,
+            placement=request.placement,
+            x=request.x,
+            y=request.y,
+            scale=request.scale,
+            rotate_deg=request.rotate_deg,
+            flip=request.flip,
+            thickness=request.thickness,
+            hidden=request.hidden,
+        )
+        return self._begin_change(piece_id, _Plan("add", item.id, item=item, drawing=request.drawing))
+
+    def modify_item(self, piece_id: str, item_id: str, request: ItemChange) -> _Change:
+        """Change how an item is worn, or its drawing, and queue the rebuild
+        (S19, S20).  Only the fields that are given (not None) change; with
+        only a new drawing the outfit's revision still goes up by one.
+
+        Errors: as ``add_item``, but 404 also when the piece has no item
+        called ``item_id`` (or ``item_id`` is not a valid item id), and never
+        'ItemExists' or 'TooManyItems'.
+        """
+        fields = {
+            name: getattr(request, name)
+            for name in ("placement", "x", "y", "scale", "rotate_deg", "flip", "thickness", "hidden")
+            if getattr(request, name) is not None
+        }
+        return self._begin_change(piece_id, _Plan("modify", item_id, fields=fields, drawing=request.drawing))
+
+    def remove_item(self, piece_id: str, item_id: str) -> _Change:
+        """Take an item off and queue the rebuild (S19, S20).  Its drawing is
+        removed when the rebuild has succeeded.
+
+        Errors: as ``modify_item``.
+        """
+        return self._begin_change(piece_id, _Plan("remove", item_id))
+
+    def _begin_change(self, piece_id: object, plan: _Plan) -> _Change:
+        """The one way a change of a piece's items is accepted.
+
+        In this order (S23): the piece must be known, DONE and not being
+        changed already - it is then marked as changing; the new outfit is
+        worked out with the items module; the drawings and the base recipe
+        must still be there; the queue must have room; the request's drawing
+        is stored and the rebuild is queued.  If any step refuses, the mark
+        is taken off again and the piece is exactly as it was.
+        """
+        if not isinstance(piece_id, str) or not is_item_id(plan.item_id):
+            raise ChangeRefused(404, "NotFound", _NO_PIECE if not isinstance(piece_id, str) else _NO_ITEM)
+        with self._cond:
+            if self._stopping:
+                raise StoreStopping()
+            piece = self._pieces.get(piece_id)
+            if piece is None:
+                raise ChangeRefused(404, "NotFound", _NO_PIECE)
+            if piece.status is not PieceStatus.DONE:
+                if piece.status is PieceStatus.FAILED:
+                    text = "This piece could not be made, so it cannot be changed. Its document says why."
+                else:
+                    text = "This piece is not finished yet. Ask again in a moment."
+                raise ChangeRefused(409, "NotReady", text)
+            if piece.changing or self._rebuilding(piece):
+                raise ChangeRefused(
+                    409, "Busy", "Another change of this piece is still being rebuilt. Try again when it has finished."
+                )
+            piece.changing = True
+            doc = piece.doc
+        slot = False
+        touched = False
+        queued = False
+        try:
+            outfit = self._new_outfit(piece, doc, plan)
+            drawings_ok, left = self._settle(piece)
+            if not drawings_ok or outfit.revision in left:
+                self._note("the folder of piece %s could not be made ready for a change" % piece.id)
+                raise StoreFailure()
+            self._check_changeable(piece, outfit, new_drawing_for=plan.item_id if plan.kind == "add" else None)
+            with self._cond:
+                if self._stopping:
+                    raise StoreStopping()
+                if self._full_locked():
+                    raise StoreBusy(self._retry_after_locked())
+                self._queued += 1
+                slot = True
+            touched = True
+            job = self._prepare_change(piece, doc, outfit, plan)
+            with self._cond:
+                if self._stopping:
+                    raise StoreStopping()
+                self._queue.append(job)
+                queued = True
+                self._cond.notify_all()
+            assert job.change is not None
+            return job.change
+        except (ChangeRefused, StoreBusy, StoreStopping, StoreFailure):
+            raise
+        except BaseException as exc:
+            self._note(
+                "a change of piece %s could not be set up (%s)" % (piece.id, printable(type(exc).__name__, 60))
+            )
+            raise StoreFailure() from None
+        finally:
+            if not queued:
+                if touched:
+                    self._settle(piece)  # the request's drawing goes, the previous one comes back
+                with self._cond:
+                    if slot:
+                        self._queued -= 1
+                    piece.changing = False
+                    self._cond.notify_all()
+
+    def _new_outfit(self, piece: _Piece, doc: PieceDocument, plan: _Plan) -> Outfit:
+        """What the piece wears after the change, worked out with the public
+        functions of the items module (S19).  Raises ChangeRefused."""
+        try:
+            outfit = Outfit(revision=doc.revision, items=doc.items)
+        except ValueError:
+            raise ChangeRefused(409, "NotChangeable", _NOT_CHANGEABLE) from None
+        ids = [item.id for item in outfit.items]
+        if plan.kind == "add":
+            assert plan.item is not None
+            for known in ids:
+                if known == plan.item_id:
+                    raise ChangeRefused(
+                        409,
+                        "ItemExists",
+                        "This piece already has an item called '%s'. Choose another name, or change or "
+                        "remove that item." % known,
+                    )
+                if known.lower() == plan.item_id.lower():
+                    raise ChangeRefused(
+                        409,
+                        "ItemExists",
+                        "This piece already has an item called '%s'. A name that differs only in capital "
+                        "letters cannot be kept next to it; choose another name." % known,
+                    )
+        elif plan.item_id not in ids:
+            raise ChangeRefused(404, "NotFound", _NO_ITEM)
+        try:
+            add_item, modify_item, remove_item = self._wardrobe()
+            if plan.kind == "add":
+                new = add_item(outfit, plan.item)
+            elif plan.kind == "remove":
+                new = remove_item(outfit, plan.item_id)
+            elif plan.fields:
+                new = modify_item(outfit, plan.item_id, dict(plan.fields))
+            else:
+                # Only a new drawing: nothing about how the item is worn
+                # changes, but the outfit's revision still goes up by one.
+                new = Outfit(revision=outfit.revision + 1, items=outfit.items)
+        except ItemExistsError:
+            raise ChangeRefused(
+                409, "ItemExists", "This piece already has an item called '%s'." % plan.item_id
+            ) from None
+        except TooManyItemsError:
+            raise ChangeRefused(
+                409,
+                "TooManyItems",
+                "This piece already wears the most items allowed (%d). Take one off first." % MAX_ITEMS,
+            ) from None
+        except ItemNotFoundError:
+            raise ChangeRefused(404, "NotFound", _NO_ITEM) from None
+        except ItemsInputError as exc:
+            text = self._safe_text(exc, self._scrub.clean)[:1500] or "The change cannot be used."
+            raise ChangeRefused(400, "BadRequest", text) from None
+        except Sketch2PieceError as exc:
+            error = self._expected_error(exc, self._scrub.clean)
+            raise ChangeRefused(422, error.kind, error.message) from None
+        except BaseException as exc:
+            self._note(
+                "the new outfit of piece %s could not be worked out: %s: %s"
+                % (piece.id, printable(type(exc).__name__, 60), self._safe_text(exc, self._scrub.clean)[:240])
+            )
+            raise ChangeRefused(500, "InternalError", _INTERNAL_CHANGE) from None
+        expected = {item.id for item in outfit.items}
+        if plan.kind == "add":
+            expected.add(plan.item_id)
+        elif plan.kind == "remove":
+            expected.discard(plan.item_id)
+        if (
+            not isinstance(new, Outfit)
+            or new.revision <= doc.revision
+            or {item.id for item in new.items} != expected
+            or not all(is_item_id(item.id) for item in new.items)
+        ):
+            # Building into the folder that is being served, or with drawings
+            # the server does not have, must never happen.
+            self._note("the items module gave back an outfit that does not fit the change of piece %s" % piece.id)
+            raise ChangeRefused(500, "InternalError", _INTERNAL_CHANGE)
+        return new
+
+    def _check_changeable(self, piece: _Piece, outfit: Outfit, new_drawing_for: str | None) -> None:
+        """Raise ChangeRefused ('NotChangeable', S23) unless the piece's
+        folder still holds what a rebuild needs: the piece's drawing, its
+        base recipe, and the drawing of every item of ``outfit`` - except the
+        one that arrives with this very request."""
+        ok = (
+            self._own_folder(piece)
+            and _is_plain_dir(piece.folder)
+            and _is_plain_dir(piece.folder / DRAWINGS_DIR)
+            and _is_plain_file(self._base_drawing(piece))
+            and _is_plain_file(piece.folder / BASE_RECIPE)
+        )
+        if ok:
+            for item in outfit.items:
+                if item.id != new_drawing_for and not _is_plain_file(self._item_drawing(piece, item.id)):
+                    ok = False
+                    break
+        if not ok:
+            raise ChangeRefused(409, "NotChangeable", _NOT_CHANGEABLE)
+
+    def _settings_of(self, piece: _Piece, doc: PieceDocument) -> tuple[_Settings, str]:
+        """The settings of the request that made the piece, read from its
+        private ``build_settings.json``.  When that file is missing or
+        unusable (a piece from before it existed, or one put there by hand)
+        the settings are made up from the piece's document instead and a note
+        for the new document's warnings says so.  The name is always the
+        document's."""
+        path = os.path.join(piece.folder, SETTINGS_FILE)
+        try:
+            if not _is_plain_file(path) or os.path.getsize(path) > MAX_DOCUMENT_BYTES:
+                raise ValueError("no usable settings file")
+            with open(path, "rb") as handle:
+                settings = _Settings.model_validate_json(handle.read(MAX_DOCUMENT_BYTES + 1))
+            if settings.name != doc.name:
+                settings = settings.model_copy(update={"name": doc.name})
+            return settings, ""
+        except (OSError, ValueError):
+            pass
+        keys = set(doc.files)
+        formats = tuple(kind for kind in ExportFormat if kind.value in keys)
+        settings = _Settings(
+            name=doc.name,
+            formats=formats or None,
+            sprites=None if "sprites" in keys else 0,
+        )
+        return settings, (
+            "server: the settings this piece was first made with were not found on the server; "
+            "the usual ones were used for rebuilding it."
+        )
+
+    def _prepare_change(self, piece: _Piece, doc: PieceDocument, outfit: Outfit, plan: _Plan) -> _Job:
+        """Store the request's drawing and make the BuildRequest of rule S20.
+        The caller holds the piece's ``changing`` mark and undoes everything
+        with ``_settle`` if this (or anything after it) fails."""
+        config = self.config
+        if plan.drawing is not None:
+            target = os.fspath(self._item_drawing(piece, plan.item_id))
+            if plan.kind == "modify":
+                # The item's present drawing is put aside under a name that
+                # says which revision it belongs to; it comes back if the
+                # change does not happen and goes if it does.
+                os.replace(target, "%s.r%d" % (target, doc.revision))
+            with open(target, "wb") as handle:
+                handle.write(plan.drawing)
+        settings, note = self._settings_of(piece, doc)
+        sketch = self._base_drawing(piece)
+        pictures = {item.id: self._item_drawing(piece, item.id) for item in outfit.items}
+        fields: dict = {
+            "sketch": sketch,
+            "out_dir": self._revision_dir(piece, outfit.revision),
+            "description": settings.description,
+            "name": settings.name,
+            "model": ModelConfig(),  # changing an item never asks a model
+            "recipe_file": piece.folder / BASE_RECIPE,
+            "height_mm": settings.height_mm,
+            "mesh_step": settings.mesh_step,
+            "blender": config.blender,
+            "blender_path": config.blender_path,
+            "outfit": outfit,
+            "item_pictures": pictures,
+        }
+        fields.update(self._optional_fields(settings))
+        request = BuildRequest(**fields)
+        own = Scrubber([sketch, *pictures.values()])
+        general = self._scrub
+        job = _Job(piece, lambda text: general.clean(own.clean(text)))
+        job.request = request
+        job.change = _Change(piece, outfit)
+        job.notes = (note,) if note else ()
+        return job
+
+    def _run_change(self, job: _Job) -> None:
+        """One accepted change, run by a worker: the piece is entered in
+        ``_REBUILDING`` for as long as its rebuild runs - also when the
+        server has been stopped meanwhile - then rebuilt and recorded.  Never
+        raises."""
+        piece, change = job.piece, job.change
+        assert change is not None and job.request is not None
+        mark = (self._key, piece.id)
+        with _REGISTRY_LOCK:
+            _REBUILDING[mark] = _REBUILDING.get(mark, 0) + 1
+            job.marked = True
+        try:
+            self._rebuild(job)
+        finally:
+            self._unmark(job)
+
+    def _unmark(self, job: _Job) -> None:
+        """Take the job's rebuild out of ``_REBUILDING`` (once; calling it
+        again does nothing).  Done BEFORE the piece is free for the next
+        change, so that a caller who sends one the moment the answer arrives
+        is not turned away.  Never call it with the store's lock held."""
+        mark = (self._key, job.piece.id)
+        with _REGISTRY_LOCK:
+            if not job.marked:
+                return
+            job.marked = False
+            count = _REBUILDING.get(mark, 0) - 1
+            if count > 0:
+                _REBUILDING[mark] = count
+            else:
+                _REBUILDING.pop(mark, None)
+
+    def _rebuild(self, job: _Job) -> None:
+        """Run the build of a change and record how it ended.  Never raises."""
+        piece, change = job.piece, job.change
+        assert change is not None and job.request is not None
+        started = time.monotonic()
+        report: BuildReport | None = None
+        failure: tuple[int, PieceError] | None = None
+        try:
+            try:
+                outcome = self._build(job.request)
+                if isinstance(outcome, BuildReport):
+                    report = outcome
+                else:
+                    self._note(
+                        "the rebuild of piece %s gave back %s instead of a build report"
+                        % (piece.id, printable(type(outcome).__name__, 60))
+                    )
+            except Sketch2PieceError as exc:
+                failure = (422, self._expected_error(exc, job.clean))
+            except BaseException as exc:  # a build must never take the worker down
+                self._note(
+                    "the rebuild of piece %s failed unexpectedly: %s: %s"
+                    % (piece.id, printable(type(exc).__name__, 60), self._safe_text(exc, job.clean)[:240])
+                )
+            self._finish_change(job, report, failure, time.monotonic() - started)
+        except BaseException as exc:  # last resort: never leave a change hanging
+            self._note(
+                "the change of piece %s could not be recorded: %s" % (piece.id, printable(type(exc).__name__, 60))
+            )
+            self._finish_change_bare(job)
+
+    def _finish_change(
+        self,
+        job: _Job,
+        report: BuildReport | None,
+        failure: tuple[int, PieceError] | None,
+        seconds: float,
+    ) -> None:
+        """Record how a rebuild ended (S21, S22).
+
+        Success: the new document is made and saved as ``piece.json``; then
+        document and table of files are switched together; then the previous
+        revision's folder and the drawings no longer needed are removed.
+        Failure - of the build, or of describing or saving its result: the
+        piece keeps its document and files, and what the change had put into
+        its folder is taken out again.  Only then is the waiting caller told.
+        """
+        piece, change = job.piece, job.change
+        assert change is not None
+        with self._cond:
+            if self._abandoned:
+                # The server gave up waiting for this rebuild: the change is
+                # forgotten and the piece is as it was before it (S14).
+                self._running -= 1
+                change.dropped = True
+                self._cond.notify_all()
+                discard = True
+            else:
+                change.finalising = True
+                old = piece.doc
+                discard = False
+                self._recording += 1
+        if discard:
+            self._settle_late(piece)
+            return
+        try:
+            self._record_change(job, report, failure, seconds, old)
+        finally:
+            with self._cond:
+                self._recording -= 1
+                self._cond.notify_all()
+
+    def _record_change(
+        self,
+        job: _Job,
+        report: BuildReport | None,
+        failure: tuple[int, PieceError] | None,
+        seconds: float,
+        old: PieceDocument,
+    ) -> None:
+        """The second half of ``_finish_change``: everything that is written
+        down about a rebuild that has ended."""
+        piece, change = job.piece, job.change
+        assert change is not None
+        doc: PieceDocument | None = None
+        files: dict[str, str] = {}
+        if report is not None:
+            try:
+                doc, files = self._done_document(
+                    piece,
+                    report,
+                    job.clean,
+                    finished=old.finished or micros_to_text(now_micros()),
+                    revision=change.outfit.revision,
+                    items=change.outfit.items,
+                    recipe_origin=old.recipe_origin or report.recipe_origin,
+                    notes=job.notes,
+                )
+            except Exception as exc:
+                doc = None
+                self._note(
+                    "the result of the change of piece %s could not be described: %s"
+                    % (piece.id, printable(type(exc).__name__, 60))
+                )
+            # The saved record is what a restart goes by: without it the
+            # change has not happened.
+            if doc is not None and not self._save_document(piece, doc):
+                doc = None
+        if doc is None:
+            status, error = failure if failure is not None else (
+                500, PieceError(kind="InternalError", message=_INTERNAL_CHANGE)
+            )
+            self._settle(piece)  # the document is unchanged: the folder goes back to it
+            with self._cond:
+                change.status, change.error = status, error
+        else:
+            with self._cond:
+                piece.doc = doc  # S22: the document and the files switch together
+                piece.files = files
+            _, left = self._settle(piece)  # the previous revision goes
+            with self._cond:
+                change.status, change.document = 200, doc
+                if left:
+                    self._leftovers.add(piece)
+        self._unmark(job)
+        with self._cond:
+            self._running -= 1
+            self._took_locked(seconds)
+            piece.changing = False
+            victims = self._take_victims_locked()
+            self._cond.notify_all()
+        self._remove_victims(victims)
+        with self._cond:
+            change.done = True
+            self._cond.notify_all()
+
+    def _finish_change_bare(self, job: _Job) -> None:
+        """The last resort when recording a rebuild's end itself went wrong:
+        the caller is told 'InternalError' and the piece is free again.
+        Never raises."""
+        piece, change = job.piece, job.change
+        self._settle_late(piece)
+        self._unmark(job)
+        with self._cond:
+            if change is not None and not change.done and not change.dropped:
+                if piece.changing:
+                    self._running -= 1
+                    piece.changing = False
+                if change.status != 200:
+                    change.status = 500
+                    change.error = PieceError(kind="InternalError", message=_INTERNAL_CHANGE)
+                change.done = True
+            self._cond.notify_all()
+
+    def wait_change(self, change: _Change) -> tuple[str, int, PieceDocument | PieceError | None]:
+        """Wait until an accepted change has ended (S21: these requests
+        always wait).
+
+        Returns ``("done", 200, document)`` when the piece was rebuilt,
+        ``("failed", 422 or 500, error)`` when it could not be - the piece is
+        then exactly as it was - or ``("stopped", 503, None)`` when the
+        server is shutting down and the change is forgotten.
+        """
+        with self._cond:
+            while True:
+                if change.done:
+                    if change.status == 200 and change.document is not None:
+                        return "done", 200, change.document
+                    error = change.error or PieceError(kind="InternalError", message=_INTERNAL_CHANGE)
+                    return "failed", change.status if change.status in (422, 500) else 500, error
+                if change.dropped or (self._abandoned and not change.finalising):
+                    return "stopped", 503, None
+                self._cond.wait()
+
+    # ------------------------------------------------------------------
     # S6 - handing out files
     # ------------------------------------------------------------------
-    def _checked_path(self, piece: _Piece, path: str) -> str | None:
-        """``path`` if it still is a file directly inside the piece's own
-        folder, else None."""
+    def _checked_path(self, piece: _Piece, revision: int, path: str) -> str | None:
+        """``path`` if it is a file sitting directly in the piece's own
+        ``r<revision>`` folder, else None.  Links are resolved first, so a
+        file or folder that has been swapped for a link to somewhere else -
+        the drawings folder, for instance - is refused."""
         try:
+            if _is_link(os.fspath(piece.folder)):
+                return None
             real = os.path.realpath(path, strict=True)
             folder = os.path.realpath(piece.folder, strict=True)
         except (OSError, ValueError):
             return None
-        if os.path.normcase(os.path.dirname(real)) != os.path.normcase(folder) or not os.path.isfile(real):
+        home = os.path.normcase(os.path.join(folder, revision_dir_name(revision)))
+        if os.path.normcase(os.path.dirname(real)) != home or not os.path.isfile(real):
             return None
         return real
 
-    def open_file(self, piece: _Piece, files: dict[str, str], name: str) -> tuple[IO[bytes], int] | None:
-        """A copy of one listed file, ready to be sent: ``(stream, size)``.
+    def open_file(self, piece: _Piece, name: object) -> tuple[IO[bytes], int] | None:
+        """A copy of one of the piece's files as it is NOW, ready to be sent:
+        ``(stream, size)``.
 
-        ``name`` is looked up in ``files`` (the piece's own table) - it is
-        never used to build a path.  None when the name is not listed, the
-        piece was removed meanwhile, or the file is no longer there.  The
-        caller closes the stream.
+        ``name`` is looked up in the piece's own table of files - it is never
+        used to build a path - at the moment the copy is made, so a caller
+        who asks while a change is being switched in gets either the old file
+        or the new one, never nothing (S22).  None when the name is not
+        listed, the piece is not DONE or was removed meanwhile, or the file
+        is no longer there.  The caller closes the stream.
 
         Errors: OSError when the copy could not be made (for example the
         temporary folder is full).
         """
-        path = files.get(name) if isinstance(name, str) else None
-        if path is None:
+        if not isinstance(name, str):
             return None
         with piece.io_lock:
-            if piece.removed:
+            with self._cond:
+                if piece.removed or piece.status is not PieceStatus.DONE:
+                    return None
+                path = piece.files.get(name)
+                revision = piece.doc.revision
+            if path is None:
                 return None
-            real = self._checked_path(piece, path)
+            real = self._checked_path(piece, revision, path)
             if real is None:
                 return None
             spool = tempfile.SpooledTemporaryFile(max_size=SPOOL_BYTES, dir=self._tmp_root)
@@ -882,22 +1923,27 @@ class PieceStore:
         spool.seek(0)
         return spool, size
 
-    def open_bundle(self, piece: _Piece, files: dict[str, str]) -> tuple[IO[bytes], int] | None:
-        """A zip of every listed file, each under its plain name, ready to be
-        sent: ``(stream, size)``.  None when the piece was removed meanwhile.
-        A listed file that has vanished from disk is left out.  The caller
-        closes the stream.
+    def open_bundle(self, piece: _Piece) -> tuple[IO[bytes], int] | None:
+        """A zip of every file the piece lists NOW, each under its plain
+        name, ready to be sent: ``(stream, size)``.  All of them come from
+        the same revision.  The drawings are never in it: they are in no
+        table of files.  None when the piece is not DONE or was removed
+        meanwhile.  A listed file that has vanished from disk is left out.
+        The caller closes the stream.
 
         Errors: OSError when the zip could not be written.
         """
         with piece.io_lock:
-            if piece.removed:
-                return None
+            with self._cond:
+                if piece.removed or piece.status is not PieceStatus.DONE:
+                    return None
+                files = dict(piece.files)
+                revision = piece.doc.revision
             spool = tempfile.SpooledTemporaryFile(max_size=SPOOL_BYTES, dir=self._tmp_root)
             try:
                 with zipfile.ZipFile(spool, "w", compression=zipfile.ZIP_DEFLATED) as archive:
                     for name in sorted(files):
-                        real = self._checked_path(piece, files[name])
+                        real = self._checked_path(piece, revision, files[name])
                         if real is not None:
                             archive.write(real, arcname=name)
             except BaseException:
@@ -911,8 +1957,9 @@ class PieceStore:
     # stopping
     # ------------------------------------------------------------------
     def begin_stop(self) -> None:
-        """Take no new pieces and give up the ones still waiting.  Their
-        uploads are removed and so are their (still empty) folders."""
+        """Take no new work and give up what is still waiting.  A waiting new
+        piece goes entirely - folder and drawing; a waiting change is
+        forgotten and its piece is as it was before it."""
         with self._cond:
             if self._stopping:
                 return
@@ -920,14 +1967,20 @@ class PieceStore:
             dropped = list(self._queue)
             self._queue.clear()
             for job in dropped:
-                job.piece.dropped = True
                 self._queued -= 1
+                if job.change is not None:
+                    job.change.dropped = True
+                else:
+                    job.piece.dropped = True
             self._cond.notify_all()
         for job in dropped:
             _remove_quietly(job.tmp_dir)
             try:
-                os.rmdir(job.piece.folder)
-            except OSError:
+                if job.change is not None:
+                    self._settle(job.piece)
+                else:
+                    self._remove_folder(job.piece)
+            except Exception:
                 pass
 
     def finish_stop(self, grace: float) -> None:
@@ -943,7 +1996,18 @@ class PieceStore:
                 self._cond.wait(remaining)
             self._abandoned = True
             self._cond.notify_all()
+            # A build that had ended in time may still be being written down:
+            # wait for that, so that nothing changes on disk once stop() has
+            # returned (builds that end later are thrown away).
+            limit = time.monotonic() + _RECORDING_PATIENCE_S
+            while self._recording > 0:
+                remaining = limit - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(remaining)
             threads = list(self._threads)
+            leftovers = list(self._leftovers)
         for thread in threads:
             if thread is not threading.current_thread():
                 thread.join(timeout=0.5)
+        self._sweep(leftovers)

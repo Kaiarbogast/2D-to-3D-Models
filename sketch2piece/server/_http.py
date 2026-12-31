@@ -10,15 +10,22 @@ HOW A REQUEST IS HANDLED - the order matters and is deliberate
        comes before anything else is looked at, so an unauthorised caller
        learns nothing - not even whether an address exists - and nothing of
        the body is taken in.
-    4. ADDRESS and METHOD (S8).  Unknown address, unknown piece or unlisted
-       file -> 404; known address, wrong method -> 405.
-    5. For ``POST /api/pieces`` only, in this order:
+    4. ADDRESS and METHOD (S8).  Unknown address, unknown piece, unlisted
+       file, or an item the piece does not wear (also: an item id that is not
+       a valid one) -> 404; known address, wrong method -> 405.
+    5. For the requests that change something and wait for a build - a
+       piece that is not DONE cannot have its items changed -> 409
+       'NotReady' (S23); then, for the ones that carry a body
+       (``POST /api/pieces``, ``POST .../items``, ``PATCH .../items/<id>``),
+       in this order:
        no usable Content-Length -> 411 (400 if it is not a number);
        Content-Length above ``max_body_bytes`` -> 413;
        Content-Type not ``application/json`` -> 415;
        then, and only then, the body is read (exactly Content-Length bytes)
-       and checked with the contract's PieceRequest -> 400 when it does not
-       fit; then the queue is asked -> 503 when it is full.
+       and checked with the contract's model for it -> 400 when it does not
+       fit; then the store is asked -> for a change the refusals of S23
+       (409 'Busy', 'ItemExists', 'TooManyItems', 'NotChangeable'), and 503
+       when the queue is full.
     So a request that is unauthorised, misaddressed, too large or of the
     wrong type is answered WITHOUT its body being taken in.  After such an
     answer has been sent, what the caller is still sending is thrown away
@@ -53,6 +60,8 @@ from pydantic import ValidationError
 from contracts.server import (
     ErrorDocument,
     HealthDocument,
+    ItemChange,
+    ItemRequest,
     PieceError,
     PieceList,
     PieceRequest,
@@ -80,16 +89,17 @@ from ._common import (
     RequestLog,
     Scrubber,
     content_type_for,
+    is_item_id,
     printable,
 )
 from ._page import PAGE_BYTES, PAGE_POLICY
-from ._store import PieceStore, StoreBusy, StoreFailure, StoreStopping
+from ._store import ChangeRefused, PieceStore, StoreBusy, StoreFailure, StoreStopping
 
 _JSON = "application/json"
 _METHOD_RE = re.compile(rb"[A-Z]{1,24}")
-_ALL_METHODS = "GET, POST, DELETE"
+_ALL_METHODS = "GET, POST, PATCH, DELETE"
 _CORS_PREFLIGHT = (
-    ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
+    ("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS"),
     ("Access-Control-Allow-Headers", "Authorization, Content-Type"),
     ("Access-Control-Max-Age", "600"),
 )
@@ -232,14 +242,15 @@ def _split_address(target: str) -> list[str] | None:
     return [unquote(segment, encoding="utf-8", errors="replace") for segment in path.split("/")[1:]]
 
 
-def _describe_validation(error: ValidationError) -> str:
-    """A short plain message for a body that is not a valid PieceRequest.
-    It names the field and the rule that was broken, and never repeats the
-    value that was sent."""
+def _describe_validation(error: ValidationError, example: str) -> str:
+    """A short plain message for a body that does not fit the contract's
+    model for it.  It names the field and the rule that was broken, and never
+    repeats the value that was sent.  ``example`` shows what a body of the
+    right kind looks like."""
     try:
         problems = error.errors(include_url=False, include_input=False, include_context=False)
     except Exception:
-        return "The request body is not a valid piece request."
+        return "The request body is not valid."
     sentences: list[str] = []
     for problem in problems[:5]:
         kind = str(problem.get("type", ""))
@@ -249,7 +260,13 @@ def _describe_validation(error: ValidationError) -> str:
             sentences.append("The request body is not valid JSON.")
             continue
         if kind == "model_type" and not where:
-            sentences.append("The request body must be a JSON object, like {\"sketch\": \"...\"}.")
+            sentences.append("The request body must be a JSON object, like %s." % example)
+            continue
+        if not where:
+            # a rule about the body as a whole ("give at least one field")
+            if text.startswith("Value error, "):
+                text = text[len("Value error, "):]
+            sentences.append("The request body is not usable: %s." % printable_sentence(text).rstrip("."))
             continue
         field = ".".join(printable(part, 60) for part in where) or "request"
         if kind == "missing":
@@ -267,7 +284,7 @@ def _describe_validation(error: ValidationError) -> str:
         sentences.append("Field '%s': %s." % (field, text.rstrip(".")))
     if len(problems) > 5:
         sentences.append("(and %d more problems)" % (len(problems) - 5))
-    return " ".join(sentences)[:1500] or "The request body is not a valid piece request."
+    return " ".join(sentences)[:1500] or "The request body is not valid."
 
 
 def printable_sentence(text: str) -> str:
@@ -617,7 +634,7 @@ class PieceRequestHandler(BaseHTTPRequestHandler):
             else:
                 self._wrong_method("GET, POST")
         elif len(segments) in (3, 4, 5) and segments[:2] == ["api", "pieces"]:
-            self._piece(method, segments)
+            self._piece(method, segments, body_kind, body_length)
         else:
             self._not_found()
 
@@ -639,13 +656,24 @@ class PieceRequestHandler(BaseHTTPRequestHandler):
             ),
         )
 
-    def _piece(self, method: str, segments: list[str]) -> None:
-        """``/api/pieces/<id>``, ``.../bundle.zip`` and ``.../files/<name>``."""
+    def _piece(self, method: str, segments: list[str], body_kind: str, body_length: int) -> None:
+        """``/api/pieces/<id>``, ``.../bundle.zip``, ``.../files/<name>``,
+        ``.../items`` and ``.../items/<item id>``."""
         store = self.server.context.store
-        if len(segments) == 4 and segments[3] != "bundle.zip":
-            self._not_found()
-            return
-        if len(segments) == 5 and segments[3] != "files":
+        count = len(segments)
+        if count == 3:
+            what = "piece"
+        elif count == 4 and segments[3] == "bundle.zip":
+            what = "bundle"
+        elif count == 4 and segments[3] == "items":
+            what = "items"
+        elif count == 5 and segments[3] == "files":
+            what = "file"
+        elif count == 5 and segments[3] == "items" and is_item_id(segments[4]):
+            # Only a text that passes the contract's rule for item ids gets
+            # any further; every trick spelling ends here as "no such address".
+            what = "item"
+        else:
             self._not_found()
             return
         found = store.look_up(segments[2])
@@ -654,7 +682,25 @@ class PieceRequestHandler(BaseHTTPRequestHandler):
             return
         piece, document, files = found
 
-        if len(segments) == 3:
+        if what in ("items", "item"):
+            done = document.status is PieceStatus.DONE
+            if what == "item" and done and all(item.id != segments[4] for item in document.items):
+                self._not_found("This piece has no item of that name.")
+            elif what == "items" and method != "POST":
+                self._wrong_method("POST")
+            elif what == "item" and method not in ("PATCH", "DELETE"):
+                self._wrong_method("PATCH, DELETE")
+            elif not done:
+                if document.status is PieceStatus.FAILED:
+                    message = "This piece could not be made, so it cannot be changed. Its document says why."
+                else:
+                    message = "This piece is not finished yet. Ask again in a moment."
+                self._error(409, "NotReady", message)
+            else:
+                self._change(method, piece.id, segments[4] if what == "item" else None, body_kind, body_length)
+            return
+
+        if what == "piece":
             if method == "GET":
                 self._json(200, document)
             elif method == "DELETE":
@@ -664,6 +710,12 @@ class PieceRequestHandler(BaseHTTPRequestHandler):
                 elif outcome == "busy":
                     self._error(
                         409, "NotReady", "This piece is still waiting or being built; it can be removed once it has ended."
+                    )
+                elif outcome == "changing":
+                    self._error(
+                        409,
+                        "NotReady",
+                        "One of this piece's items is being changed; it can be removed once that has ended.",
                     )
                 elif outcome == "unknown":
                     self._not_found("There is no piece with this id on this server.")
@@ -676,7 +728,7 @@ class PieceRequestHandler(BaseHTTPRequestHandler):
             return
 
         done = document.status is PieceStatus.DONE
-        if len(segments) == 5 and done and segments[4] not in files:
+        if what == "file" and done and segments[4] not in files:
             self._not_found("This piece has no file of that name.")
             return
         if method != "GET":
@@ -686,11 +738,11 @@ class PieceRequestHandler(BaseHTTPRequestHandler):
             self._not_ready(document.status)
             return
         try:
-            if len(segments) == 4:
-                opened = store.open_bundle(piece, files)
+            if what == "bundle":
+                opened = store.open_bundle(piece)
                 kind = "application/zip"
             else:
-                opened = store.open_file(piece, files, segments[4])
+                opened = store.open_file(piece, segments[4])
                 kind = content_type_for(segments[4])
         except OSError:
             self._error(500, "InternalError", "The file could not be prepared just now. Try again in a moment.")
@@ -725,9 +777,12 @@ class PieceRequestHandler(BaseHTTPRequestHandler):
             return None
         return data
 
-    def _create(self, body_kind: str, body_length: int) -> None:
-        context = self.server.context
-        config = context.config
+    def _json_body(self, body_kind: str, body_length: int) -> bytearray | None:
+        """The body of a request that must carry JSON (S9), or None when the
+        request was turned away - it has then been answered: 411 without a
+        usable length, 413 when it is too long (nothing of it is read), 415
+        when it is not JSON, 400 when it stopped half way."""
+        config = self.server.context.config
         if body_kind in ("none", "chunked"):
             self._error(
                 411,
@@ -735,10 +790,10 @@ class PieceRequestHandler(BaseHTTPRequestHandler):
                 "The request must say how long its body is (a Content-Length header); "
                 "a body sent in chunks is not accepted.",
             )
-            return
+            return None
         if body_kind == "bad":
             self._error(400, "BadRequest", "The Content-Length header of the request is not a usable number.")
-            return
+            return None
         if body_length > config.max_body_bytes:
             self._error(
                 413,
@@ -746,7 +801,7 @@ class PieceRequestHandler(BaseHTTPRequestHandler):
                 "The request is larger than this server accepts (%d bytes at most). "
                 "A smaller picture file will do: the sketch is scaled down anyway." % config.max_body_bytes,
             )
-            return
+            return None
         media_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
         if media_type != _JSON:
             self._error(
@@ -754,41 +809,103 @@ class PieceRequestHandler(BaseHTTPRequestHandler):
                 "UnsupportedMediaType",
                 "The request body must be JSON, sent with the header 'Content-Type: application/json'.",
             )
-            return
-
+            return None
         body = self._read_body(body_length)
         if body is None:
             self._error(
                 400, "BadRequest", "The request body stopped before the announced number of bytes had arrived."
             )
-            return
-        try:
-            request = PieceRequest.model_validate_json(body)
-        except ValidationError as error:
-            self._error(400, "BadRequest", context.scrubber.clean(_describe_validation(error)))
-            return
-        except Exception:
-            self._error(400, "BadRequest", "The request body is not a valid piece request.")
-            return
-        finally:
-            del body
+        return body
 
-        wait = request.wait
+    def _checked(self, model, body: bytearray, example: str):
+        """``body`` read with one of the contract's request models, or None
+        when it does not fit - the request has then been answered 400 with a
+        message that names the field (S9)."""
         try:
-            piece = context.store.submit(request)
-        except StoreBusy as busy:
+            return model.model_validate_json(body)
+        except ValidationError as error:
+            scrubber = self.server.context.scrubber
+            self._error(400, "BadRequest", scrubber.clean(_describe_validation(error, example)))
+        except Exception:
+            self._error(400, "BadRequest", "The request body is not valid.")
+        return None
+
+    def _turned_away(self, problem: Exception) -> None:
+        """The answer when the store does not take a request in."""
+        if isinstance(problem, ChangeRefused):
+            self._error(problem.status, problem.kind, problem.message)
+        elif isinstance(problem, StoreBusy):
             self._error(
                 503,
                 "Busy",
                 "Too many pieces are already waiting to be built. Try again in a little while.",
-                (("Retry-After", str(busy.retry_after)),),
+                (("Retry-After", str(problem.retry_after)),),
             )
-            return
-        except StoreStopping:
+        elif isinstance(problem, StoreStopping):
             self._error(503, "Unavailable", "The server is shutting down.", (("Retry-After", "30"),))
+        else:
+            self._error(500, "InternalError", "The server could not store what was sent just now.")
+
+    def _change(
+        self, method: str, piece_id: str, item_id: str | None, body_kind: str, body_length: int
+    ) -> None:
+        """``POST .../items``, ``PATCH .../items/<item id>`` and
+        ``DELETE .../items/<item id>`` (S19 - S23): hand the change to the
+        store and answer when the piece has been rebuilt."""
+        store = self.server.context.store
+        try:
+            if method == "DELETE":
+                # No body belongs to this request; one that is sent anyway is
+                # not read.
+                change = store.remove_item(piece_id, item_id or "")
+            else:
+                body = self._json_body(body_kind, body_length)
+                if body is None:
+                    return
+                if method == "POST":
+                    request = self._checked(ItemRequest, body, '{"id": "sword", "drawing": "..."}')
+                else:
+                    request = self._checked(ItemChange, body, '{"x": 0.5}')
+                del body
+                if request is None:
+                    return
+                if method == "POST":
+                    change = store.add_item(piece_id, request)
+                else:
+                    change = store.modify_item(piece_id, item_id or "", request)
+                del request
+        except (ChangeRefused, StoreBusy, StoreStopping, StoreFailure) as problem:
+            self._turned_away(problem)
             return
-        except StoreFailure:
-            self._error(500, "InternalError", "The server could not store a new piece just now.")
+        outcome, status, result = store.wait_change(change)
+        if outcome == "done":
+            self._json(200, result)
+        elif outcome == "failed":
+            self._json(status, ErrorDocument(error=result))
+        else:
+            self._error(
+                503,
+                "Unavailable",
+                "The server was shut down before this change was finished; the piece is as it was.",
+                (("Retry-After", "30"),),
+            )
+
+    def _create(self, body_kind: str, body_length: int) -> None:
+        context = self.server.context
+        config = context.config
+        body = self._json_body(body_kind, body_length)
+        if body is None:
+            return
+        request = self._checked(PieceRequest, body, '{"sketch": "..."}')
+        del body
+        if request is None:
+            return
+
+        wait = request.wait
+        try:
+            piece = context.store.submit(request)
+        except (StoreBusy, StoreStopping, StoreFailure) as problem:
+            self._turned_away(problem)
             return
         finally:
             del request

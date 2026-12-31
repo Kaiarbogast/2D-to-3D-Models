@@ -5,11 +5,15 @@ contracts/pipeline.py only.  A stand-in ``build`` function plays the pipeline;
 the server is reached the way any program on the network reaches it: plain
 web requests, here always to 127.0.0.1 on a port chosen by the system.
 
-Every rule S1 - S18 has at least one test carrying its number.  On top of
+Every rule S1 - S23 has at least one test carrying its number.  On top of
 what each test checks itself, every answer is held to the rules that apply to
-all answers (see conftest.py): no server folder in it, no password in it, no
-traceback, errors are JSON error documents, cross-origin header only when
-switched on.
+all answers (see conftest.py): no server folder in it, no uploaded drawing in
+it, no password in it, no traceback, errors are JSON error documents,
+cross-origin header only when switched on.
+
+Since contract revision 3 a piece can wear items (contracts/items.py) and the
+server keeps the uploaded drawings, privately, with the piece.  The second
+half of this file (S19 - S23 and "the drawings stay private") is about that.
 """
 
 from __future__ import annotations
@@ -34,17 +38,21 @@ from contracts.blender import BlenderError
 from contracts.common import SAFE_NAME_PATTERN, Sketch2PieceError
 from contracts.export import ExportFormat, ExportIOError
 from contracts.interpret import BackendKind, ModelConfig, ModelUnavailableError
-from contracts.pipeline import BlenderMode, BuildRequest, PipelineInputError, RecipeOrigin
-from contracts.recipe import BaseShape, Build, Layer, Part, Recipe, Style, Tuning
+from contracts.items import ITEM_FIELDS, MAX_ITEM_ID_CHARS, MAX_ITEMS, OUTFIT_FILE, Item, Outfit, Placement
+from contracts.pipeline import BASE_RECIPE_FILE, BlenderMode, BuildRequest, PipelineInputError, RecipeOrigin
+from contracts.recipe import BaseShape, Build, Layer, Part, Recipe, Style, Thickness, Tuning
 from contracts.server import (
     API_VERSION,
     DEFAULT_PORT,
     DEFAULT_TOKEN_ENV,
+    DRAWINGS_DIR,
     HIDDEN_FILE_KEYS,
     PIECE_DOCUMENT_FILE,
     PIECE_ID_PATTERN,
     ErrorDocument,
     HealthDocument,
+    ItemChange,
+    ItemRequest,
     PieceDocument,
     PieceError,
     PieceList,
@@ -68,7 +76,7 @@ JSON_HEADERS = {"Content-Type": "application/json"}
 TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z")
 ALL_OPTIONS = (
     "--host", "--port", "--data", "--token-env", "--allow-browser", "--model", "--model-name",
-    "--model-url", "--no-image", "--think", "--api-key-env", "--blender", "--blender-path",
+    "--model-url", "--no-image", "--think", "--questions", "--api-key-env", "--blender", "--blender-path",
     "--max-upload-mb", "--workers", "--keep",
 )
 
@@ -108,15 +116,34 @@ def listing_of(folder: Path) -> set[str]:
     return {entry.name for entry in folder.iterdir()} if folder.is_dir() else set()
 
 
-def plant_piece(data: Path, pid: str, *, name: str = "planted", status: str = "done", created: str = "2026-01-05T10:00:00Z", files=None) -> dict:
+PLANTED_BASE = b"PLANTED-BASE-DRAWING " + bytes(range(64, 128))
+
+
+def planted_drawing(item_id: str) -> bytes:
+    return b"PLANTED-ITEM-DRAWING " + item_id.encode() + b" " + bytes(range(32, 96))
+
+
+def plant_piece(data: Path, pid: str, *, name: str = "planted", status: str = "done", created: str = "2026-01-05T10:00:00Z", files=None,
+                revision: int = 0, items=(), drawings: bool = True, base_recipe: bool = True) -> dict:
     """Write a piece folder by hand, the way an earlier run of the server
-    would have left it: ``<data>/<id>/`` with its files and piece.json."""
+    would have left it (see WHAT IS KEPT WHERE in contracts/server.py):
+    ``<data>/<id>/piece.json``, its files in ``r<revision>/``, the drawings
+    in ``drawings/`` and the piece's own recipe as ``base_recipe.json``."""
     folder = data / pid
     folder.mkdir(parents=True)
+    items = tuple(items)
     if status == "done":
         files = files if files is not None else {"glb": (f"{name}.glb", b"glTF planted " + pid.encode())}
+        (folder / f"r{revision}").mkdir()
         for filename, content in files.values():
-            (folder / filename).write_bytes(content)
+            (folder / f"r{revision}" / filename).write_bytes(content)
+        if drawings:
+            (folder / DRAWINGS_DIR).mkdir()
+            (folder / DRAWINGS_DIR / "base").write_bytes(PLANTED_BASE)
+            for item in items:
+                (folder / DRAWINGS_DIR / f"item-{item.id}").write_bytes(planted_drawing(item.id))
+        if base_recipe:
+            (folder / BASE_RECIPE_FILE).write_text(Recipe(subject="planted").model_dump_json(indent=2), encoding="utf-8")
         document = PieceDocument(
             id=pid,
             name=name,
@@ -133,6 +160,8 @@ def plant_piece(data: Path, pid: str, *, name: str = "planted", status: str = "d
             timings_s={"total": 0.5},
             files={key: f"/api/pieces/{pid}/files/{filename}" for key, (filename, _) in files.items()},
             bundle=f"/api/pieces/{pid}/bundle.zip",
+            revision=revision,
+            items=items,
         )
     elif status == "failed":
         document = PieceDocument(
@@ -352,7 +381,8 @@ def test_S2_build_request_carries_every_field_of_the_request(lab, mode):
     assert request.recipe_file is None
     assert request.blender is mode
     assert request.blender_path == blender_path
-    assert Path(request.out_dir).resolve() == (srv.data / doc["id"]).resolve()
+    assert Path(request.out_dir).resolve() == (srv.data / doc["id"] / "r0").resolve(), "the first build goes to <data_dir>/<id>/r0"
+    assert request.outfit == Outfit() and request.item_pictures == {}, "a new piece wears nothing"
 
 
 def test_S2_defaults_when_only_a_sketch_is_sent(lab):
@@ -369,6 +399,7 @@ def test_S2_defaults_when_only_a_sketch_is_sent(lab):
     assert request.model == srv.config.model
     assert request.recipe_file is None
     assert request.blender is BlenderMode.OFF and request.blender_path is None
+    assert request.outfit == Outfit() and request.item_pictures == {}, "a new piece wears nothing"
 
 
 def test_S2_explicit_nulls_mean_the_same_as_leaving_the_fields_out(lab):
@@ -399,22 +430,29 @@ def test_S2_ids_are_made_up_by_the_server_and_name_the_piece_folder(lab):
     assert srv.piece_dirs() == set(ids), "one folder per piece, named by its id"
     assert srv.build.count == 6, "build must be called exactly once per request"
     out_dirs = [Path(seen.request.out_dir).resolve() for seen in srv.build.calls]
-    assert out_dirs == [(srv.data / pid).resolve() for pid in ids]
+    assert out_dirs == [(srv.data / pid / "r0").resolve() for pid in ids]
+    sketches = [Path(os.path.abspath(seen.request.sketch)).resolve() for seen in srv.build.calls]
+    assert sketches == [(srv.data / pid / DRAWINGS_DIR / "base").resolve() for pid in ids]
 
 
-def test_S2_sketch_file_holds_exactly_the_sent_bytes_and_is_gone_afterwards(lab, kit):
+def test_S2_S12_the_sketch_is_kept_as_drawings_base_holding_exactly_the_sent_bytes(lab, kit):
+    # (Revision 2 handed build a temporary file and deleted it at once.  Since
+    # revision 3 the drawing is kept with the piece, so it can be rebuilt.)
     upload = b"UPLOAD-" + bytes(range(256)) * 40 + b"\x00\xff\r\n\x1a-END"
     srv = lab.serve()
     doc = srv.make(sketch=upload)
     seen = srv.build.last()
-    assert seen.sketch_bytes == upload, "the temporary sketch file must hold exactly the bytes that were sent"
-    kit.until(lambda: not seen.sketch_path.exists(), 3, what="the temporary sketch file to be removed when the build has ended")
-    piece_folder = (srv.data / doc["id"]).resolve()
-    assert piece_folder not in Path(os.path.abspath(seen.sketch_path)).resolve().parents, "the sketch file must lie outside the piece's folder"
-    # S12: the server keeps the results, not the upload - nowhere.
-    kit.until(lambda: files_in(lab.tmp) == [], 3, what=f"the temporary folder to be empty (left behind: {files_in(lab.tmp)})")
+    kept = srv.data / doc["id"] / DRAWINGS_DIR / "base"
+    assert seen.sketch_bytes == upload, "the sketch file must hold exactly the bytes that were sent"
+    assert Path(os.path.abspath(seen.sketch_path)).resolve() == kept.resolve(), "build must be given <data_dir>/<id>/drawings/base"
+    assert kept.read_bytes() == upload, "the drawing must still be there, unchanged, after the build"
+    assert srv.drawings(doc["id"]) == {"base": upload}, "a piece without items keeps exactly one drawing"
+    # S12: it is kept there and NOWHERE else - not among the files that are
+    # handed out, not in a temporary folder.
+    kit.until(lambda: files_in(lab.tmp) == [], 10, what=f"the temporary folder to be empty (left behind: {files_in(lab.tmp)})")
     for path in files_in(lab.root):
-        assert upload[:64] not in path.read_bytes(), f"the uploaded picture was kept in {path.name}"
+        if path.resolve() != kept.resolve():
+            assert upload[:64] not in path.read_bytes(), f"the uploaded picture was also kept in {path.relative_to(lab.root)}"
 
 
 @pytest.mark.parametrize("error", [SketchInputError("not a picture"), RuntimeError("boom")], ids=["project-error", "other-error"])
@@ -425,8 +463,8 @@ def test_S2_temporary_files_are_removed_when_the_build_raises(lab, kit, error):
     seen = srv.build.last()
     assert seen.sketch_bytes == kit.SKETCH, "the sketch must have been readable while build ran"
     assert seen.recipe_path is not None
-    kit.until(lambda: not seen.sketch_path.exists() and not seen.recipe_path.exists(), 3, what="the temporary files to be removed")
-    kit.until(lambda: files_in(lab.tmp) == [], 3, what="the temporary folder to be empty")
+    kit.until(lambda: not seen.recipe_path.exists(), 10, what="the temporary recipe file to be removed")
+    kit.until(lambda: files_in(lab.tmp) == [], 10, what="the temporary folder to be empty")
 
 
 def test_S2_recipe_travels_as_a_temporary_json_file(lab, kit):
@@ -443,8 +481,10 @@ def test_S2_recipe_travels_as_a_temporary_json_file(lab, kit):
     seen = srv.build.last()
     assert seen.request.recipe_file is not None, "a sent recipe must reach build as recipe_file"
     assert Recipe.model_validate_json(seen.recipe_text) == recipe
-    kit.until(lambda: not seen.recipe_path.exists(), 3, what="the temporary recipe file to be removed when the build has ended")
-    kit.until(lambda: files_in(lab.tmp) == [], 3, what="the temporary folder to be empty")
+    piece_folder = (srv.data / doc["id"]).resolve()
+    assert piece_folder not in Path(os.path.abspath(seen.recipe_path)).resolve().parents, "the temporary recipe file must lie outside the piece's folder"
+    kit.until(lambda: not seen.recipe_path.exists(), 10, what="the temporary recipe file to be removed when the build has ended")
+    kit.until(lambda: files_in(lab.tmp) == [], 10, what="the temporary folder to be empty")
     assert doc["recipe_origin"] == "file"
     assert Recipe.model_validate(doc["recipe"]) == recipe
 
@@ -457,7 +497,7 @@ def test_S2_use_model_false_means_the_no_model_default(lab):
     assert srv.build.for_name("smart").request.model == OLLAMA
 
 
-def test_S2_temporary_files_live_exactly_as_long_as_the_build(lab, kit):
+def test_S2_the_temporary_recipe_file_lives_exactly_as_long_as_the_build(lab, kit):
     gate = lab.gate()
     build = lab.builder(gate=gate)
     srv = lab.serve(build)
@@ -465,11 +505,12 @@ def test_S2_temporary_files_live_exactly_as_long_as_the_build(lab, kit):
     assert answer.status == 202
     build.wait_started()
     seen = build.last()
-    assert seen.sketch_path.exists() and seen.recipe_path.exists(), "the temporary files must be there while build runs"
+    assert seen.sketch_path.exists() and seen.recipe_path.exists(), "the sketch and the recipe file must be there while build runs"
     gate.set()
     srv.wait_for(answer.json()["id"])
-    kit.until(lambda: not seen.sketch_path.exists() and not seen.recipe_path.exists(), 5, what="the temporary files to be removed")
+    kit.until(lambda: not seen.recipe_path.exists(), 5, what="the temporary recipe file to be removed")
     kit.until(lambda: files_in(lab.tmp) == [], 5, what="the temporary folder to be empty")
+    assert seen.sketch_path.read_bytes() == kit.SKETCH, "the drawing is kept with the finished piece (S12)"
 
 
 # ==========================================================================
@@ -634,6 +675,23 @@ def test_S4_document_is_saved_as_piece_json_in_the_piece_folder(lab):
     assert saved == PieceDocument.model_validate(doc)
 
 
+def test_S4_a_new_piece_has_revision_0_and_no_items_and_its_recipe_is_saved_as_base_recipe_json(lab, spec):
+    recipe = Recipe(subject="a knight", style=Style.PAWN, tuning=Tuning(height_mm=48.0))
+    srv = lab.serve()
+    plain = srv.make(name="plain")
+    sent = srv.make(name="sent", recipe=recipe.model_dump(mode="json"))
+    for doc in (plain, sent, srv.doc(plain["id"]), srv.listing()[0]):
+        assert doc.get("revision", 0) == 0 and doc.get("items", []) == [], "a new piece is at revision 0 and wears nothing"
+        assert spec.problems(doc, "PieceDocument") == []
+    for doc, seen in ((plain, srv.build.calls[0]), (sent, srv.build.calls[1])):
+        folder = srv.data / doc["id"]
+        saved = folder / BASE_RECIPE_FILE
+        assert saved.is_file(), "the build's recipe must be saved as base_recipe.json in the piece's folder"
+        assert Recipe.model_validate_json(saved.read_text(encoding="utf-8")) == seen.report.recipe
+        assert (folder / "r0").is_dir() and (folder / DRAWINGS_DIR / "base").is_file() and (folder / PIECE_DOCUMENT_FILE).is_file()
+    assert Recipe.model_validate_json((srv.data / sent["id"] / BASE_RECIPE_FILE).read_text(encoding="utf-8")) == recipe
+
+
 # ==========================================================================
 # S5  asking again
 # ==========================================================================
@@ -703,7 +761,7 @@ def test_S6_every_listed_file_is_served_byte_for_byte_with_a_fitting_content_typ
         "glb", "stl", "ply", "obj", "mtl", "texture", "preview", "viewer", "sprites", "sprites_meta",
         "recipe", "regions", "prompt", "schema", "blend", "render", "response",
     }
-    folder = srv.data / doc["id"]
+    folder = srv.files_dir(doc)
     prefix = f"/api/pieces/{doc['id']}/files/"
     seen_types = set()
     for key, address in doc["files"].items():
@@ -722,7 +780,7 @@ def test_S6_every_listed_file_is_served_byte_for_byte_with_a_fitting_content_typ
 def test_S6_bundle_is_a_zip_of_exactly_the_listed_files_under_their_plain_names(lab, kit):
     srv = lab.serve(with_blender_files(kit))
     doc = srv.make(name="hydra")
-    folder = srv.data / doc["id"]
+    folder = srv.files_dir(doc)
     answer = srv.get(doc["bundle"])
     assert answer.status == 200 and answer.content_type == "application/zip"
     listed = sorted(address.rsplit("/", 1)[1] for address in doc["files"].values())
@@ -767,9 +825,10 @@ def test_S7_delete_removes_the_folder_and_forgets_the_piece(lab):
     srv = lab.serve()
     gone = srv.make(name="gone")
     kept = srv.make(name="kept")
+    assert set(srv.drawings(gone["id"])) == {"base"} == set(srv.drawings(kept["id"]))
     answer = srv.delete(f"/api/pieces/{gone['id']}")
     assert answer.status == 204 and answer.body == b""
-    assert not (srv.data / gone["id"]).exists(), "the piece's folder must be removed"
+    assert not (srv.data / gone["id"]).exists(), "the piece's folder - drawings included - must be removed"
     assert srv.get(f"/api/pieces/{gone['id']}").status == 404
     assert srv.get(gone["files"]["glb"]).status == 404
     assert srv.get(gone["bundle"]).status == 404
@@ -778,6 +837,7 @@ def test_S7_delete_removes_the_folder_and_forgets_the_piece(lab):
     assert srv.health()["pieces"] == 1
     assert srv.get(kept["files"]["glb"]).status == 200, "other pieces are untouched"
     assert srv.piece_dirs() == {kept["id"]}
+    assert set(srv.drawings(kept["id"])) == {"base"}, "the other piece keeps its drawing"
 
 
 def test_S7_a_failed_piece_can_be_removed_too(lab):
@@ -1038,7 +1098,7 @@ def guarded(lab, kit):
 def test_S8_S6_trick_spellings_never_reach_anything_but_listed_files(guarded, lab, kit):
     srv = guarded
     first, second = srv.first["id"], srv.second["id"]
-    beta = (srv.data / second / "beta.glb").read_bytes()
+    beta = (srv.files_dir(srv.second) / "beta.glb").read_bytes()
     addresses = hostile_addresses(first, second, lab.secret, srv.data)
     assert len(addresses) > 400
     for address in addresses:
@@ -1895,13 +1955,16 @@ def test_S16_with_allow_browser_every_answer_carries_the_header_and_options_answ
     assert [answer.status for answer in answers] == [200, 200, 200, 200, 200, 200, 404, 400, 405, 411, 204]
     for answer in answers:
         assert answer.header("Access-Control-Allow-Origin") == "*"
-    for address in ("/", "/api/health", "/api/pieces", f"/api/pieces/{doc['id']}", f"/api/pieces/{UNKNOWN_ID}/files/x.glb", "/no/such/address"):
+    for address in ("/", "/api/health", "/api/pieces", f"/api/pieces/{doc['id']}", f"/api/pieces/{UNKNOWN_ID}/files/x.glb", "/no/such/address",
+                    f"/api/pieces/{UNKNOWN_ID}/items", f"/api/pieces/{UNKNOWN_ID}/items/sword"):
         answer = srv.call("OPTIONS", address, headers={"Origin": "http://game.example", "Access-Control-Request-Method": "POST",
                                                         "Access-Control-Request-Headers": "authorization, content-type"})
         assert answer.status == 204 and answer.body == b"", f"OPTIONS {address}: {answer!r}"
         assert answer.header("Access-Control-Allow-Origin") == "*"
         methods = (answer.header("Access-Control-Allow-Methods") or "").upper()
-        assert methods.strip() == "*" or {"GET", "POST", "DELETE"} <= {part.strip() for part in methods.split(",")}, methods
+        assert methods.strip() == "*" or {"GET", "POST", "PATCH", "DELETE"} <= {part.strip() for part in methods.split(",")}, (
+            f"a page elsewhere must be allowed to GET, POST, PATCH (change an item) and DELETE: {methods!r}"
+        )
         allowed = {part.strip().lower() for part in (answer.header("Access-Control-Allow-Headers") or "").split(",")}
         assert {"authorization", "content-type"} <= allowed, f"Access-Control-Allow-Headers must name Authorization and Content-Type: {allowed}"
 
@@ -2083,6 +2146,8 @@ def test_S18_one_line_per_request_on_standard_output_without_bodies_or_password(
     wrong = "WRONG-PW-MARKER-6c1d"
     secret_words = "BODY-MARKER-3f9a a dragon nobody may read about in the log"
     sketch_text = kit.b64(kit.SKETCH)
+    drawing_text = kit.b64(kit.drawing("a drawing nobody may find in the log"))
+    item = "/api/pieces/%s/items/logsword"
 
     def ask(method, address, *, headers=None, body=None, early=False):
         return kit.http_call(port, method, address, headers=headers, body=body, early=early)
@@ -2103,6 +2168,12 @@ def test_S18_one_line_per_request_on_standard_output_without_bodies_or_password(
         ("POST", "/api/pieces", {**good, **JSON_HEADERS}, json.dumps({"sketch": sketch_text, "nope": "BODY-MARKER-77e0"}).encode(), 400),
         ("GET", "/no/such/address-7f3a", good, None, 404),
         ("PUT", "/api/health", good, b"", 405),
+        ("POST", f"/api/pieces/{pid}/items", {**good, **JSON_HEADERS},
+         json.dumps({"id": "logsword", "drawing": drawing_text, "placement": "behind"}).encode(), 200),
+        ("PATCH", item % pid, {**good, **JSON_HEADERS}, json.dumps({"x": 0.25, "drawing": drawing_text}).encode(), 200),
+        ("PATCH", f"/api/pieces/{pid}/items/nosuchitem", {**good, **JSON_HEADERS}, b'{"x": 0.25}', 404),
+        ("POST", f"/api/pieces/{pid}/items", {**good, **JSON_HEADERS}, json.dumps({"id": "BODY-MARKER-51aa", "drawing": drawing_text, "nope": 1}).encode(), 400),
+        ("DELETE", item % pid, good, None, 200),
         ("DELETE", f"/api/pieces/{pid}", good, None, 204),
     ]
     for method, address, headers, body, status in plan:
@@ -2114,7 +2185,7 @@ def test_S18_one_line_per_request_on_standard_output_without_bodies_or_password(
 
     lines = [line.rstrip("\r\n") for line in child.out if not line.startswith(("PORT=", "STOPPED"))]
     everything = child.stdout + child.stderr
-    for forbidden in (PASSWORD, wrong, "BODY-MARKER", "nobody may read", sketch_text[:48]):
+    for forbidden in (PASSWORD, wrong, "BODY-MARKER", "nobody may read", sketch_text[:48], drawing_text[:48], drawing_text[-48:]):
         assert forbidden not in everything, f"the log gives away {forbidden!r}"
     assert kit.TRACEBACK not in everything
 
@@ -2161,6 +2232,8 @@ BAD_COMMAND_LINES = [
     ["--model", "ollama"],
     ["--model", "ollama", "--model-name", "m", "--model-url", "ftp://127.0.0.1/x"],
     ["--blender", "maybe"],
+    ["--questions", "sometimes"],
+    ["--questions"],
     ["--token-env", "not a name"],
     ["--host", "bad host"],
     ["unexpected-word"],
@@ -2206,7 +2279,7 @@ def test_main_serves_until_interrupted_and_then_stops_cleanly(lab, kit):
         kit.MAIN_DRIVER,
         local_args(lab, "--workers", "2", "--keep", "5", "--max-upload-mb", "1", "--allow-browser", "--model", "ollama",
                    "--model-name", "qwen-test:2b", "--model-url", "http://127.0.0.1:9", "--no-image", "--think",
-                   "--token-env", "S2P_MAIN_TEST_PW"),
+                   "--questions", "basic", "--token-env", "S2P_MAIN_TEST_PW"),
         S2P_MAIN_TEST_PW=PASSWORD,
     )
     port = int(child.wait_line(r"http://(?:127\.0\.0\.1|localhost):(\d{4,5})\b", timeout=60).group(1))
@@ -2268,176 +2341,2061 @@ def test_main_warns_when_open_to_the_network_without_a_password(lab, kit):
 
 
 # ==========================================================================
-# The contract's own data models, and their agreement with server.yaml
 # ==========================================================================
-def test_models_serverconfig_defaults_are_the_safe_ones():
-    config = ServerConfig()
-    assert config.host == "127.0.0.1", "by default only this computer may reach the server"
-    assert config.port == DEFAULT_PORT == 8765
-    assert config.data_dir == Path("served")
-    assert config.token_env == DEFAULT_TOKEN_ENV == "SKETCH2PIECE_TOKEN"
-    assert config.allow_browser is False
-    assert config.model == ModelConfig() and config.model.kind is BackendKind.NONE
-    assert config.blender is BlenderMode.AUTO and config.blender_path is None
-    assert config.max_body_bytes == 16 * 1024 * 1024
-    assert (config.workers, config.max_queue, config.max_pieces, config.max_wait_s) == (1, 16, 200, 600.0)
+#   Contract revision 3: a piece can wear items  (S19 - S23)
+# ==========================================================================
+# ==========================================================================
+def items_of(doc: dict) -> tuple[Item, ...]:
+    return tuple(Item.model_validate(entry) for entry in doc.get("items", []))
 
 
-@pytest.mark.parametrize(
-    "field, value",
-    [
-        ("host", ""), ("host", "bad host"), ("host", "a/b"), ("host", "a\\b"), ("host", "user@host"), ("host", "host?x"),
-        ("host", "host#x"), ("host", "host\n"), ("host", "\x7f"), ("host", "h" * 256),
-        ("port", -1), ("port", 65536), ("port", "http"),
-        ("token_env", "not a name"), ("token_env", "1ABC"), ("token_env", ""), ("token_env", "A-B"), ("token_env", "A=B"),
-        ("model", ModelConfig(kind="file", response_file=Path("reply.txt"))),
-        ("max_body_bytes", 1023), ("max_body_bytes", 64 * 1024 * 1024 + 1),
-        ("workers", 0), ("workers", 9), ("max_queue", -1), ("max_queue", 1001),
-        ("max_pieces", 0), ("max_pieces", 100_001), ("max_wait_s", 0), ("max_wait_s", -1.0), ("max_wait_s", 3600.5),
-        ("blender", "sometimes"), ("no_such_setting", 1),
-    ],
-    ids=lambda item: repr(item)[:24],
-)
-def test_models_serverconfig_refuses_unusable_settings(field, value):
+def kind_of(answer) -> str:
+    """The error kind of an answer that must be an error document (never a
+    piece document - S21, S23)."""
+    payload = answer.json()
+    assert set(payload) == {"error"}, f"expected an error document and nothing else, got {answer!r}"
+    return ErrorDocument.model_validate(payload).error.kind
+
+
+def revision_dirs(srv, pid: str) -> set[str]:
+    folder = srv.data / pid
+    if not folder.is_dir():
+        return set()
+    return {entry.name for entry in folder.iterdir() if entry.is_dir() and re.fullmatch(r"r\d+", entry.name)}
+
+
+def kept_in(lab, upload: bytes) -> list[str]:
+    """Every file below the test's folder (the server's data folder and the
+    temporary folder included) that holds an uploaded picture."""
+    mark, found = upload[:64], []
+    for path in files_in(lab.root):
+        try:
+            if mark in path.read_bytes():
+                found.append(path.relative_to(lab.root).as_posix())
+        except OSError:
+            continue  # it went away while we looked
+    return found
+
+
+def assert_kept_nowhere(lab, upload: bytes, why: str) -> None:
+    deadline = time.monotonic() + 3.0
+    while kept_in(lab, upload) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert kept_in(lab, upload) == [], f"{why}, but the server still keeps it"
+
+
+def snapshot(srv, pid: str) -> dict:
+    """Everything that makes up a piece - what the server says about it, what
+    it hands out and what it keeps - for "exactly as it was" comparisons."""
+    doc = srv.doc(pid)
+    folder = srv.data / pid
+    recipe = folder / BASE_RECIPE_FILE
+    return {
+        "the document": PieceDocument.model_validate(doc),
+        "the document in the list": PieceDocument.model_validate(next(entry for entry in srv.listing() if entry["id"] == pid)),
+        "piece.json": PieceDocument.model_validate_json((folder / PIECE_DOCUMENT_FILE).read_text(encoding="utf-8")),
+        "the bytes handed out": srv.served(doc) if doc["status"] == "done" else None,
+        "the kept drawings": srv.drawings(pid),
+        "the revision folders": revision_dirs(srv, pid),
+        "the files of the revision": {path.name: path.read_bytes() for path in files_in(srv.files_dir(doc))},
+        "base_recipe.json": recipe.read_bytes() if recipe.is_file() else None,
+    }
+
+
+def assert_as_before(srv, pid: str, before: dict, why: str) -> None:
+    deadline = time.monotonic() + 10.0
+    while True:
+        now = snapshot(srv, pid)
+        differing = [key for key in before if before[key] != now[key]]
+        if not differing or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    assert not differing, f"{why}: the piece is not exactly as it was - different now: {differing}"
+
+
+def in_background(call):
+    """Run one request on a thread of its own; ``finish`` gives its answer."""
+    box: dict = {}
+
+    def run() -> None:
+        try:
+            box["answer"] = call()
+        except BaseException as problem:  # noqa: BLE001 - handed to the test below
+            box["problem"] = problem
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+
+    def finish(timeout: float = 30.0):
+        thread.join(timeout)
+        assert not thread.is_alive(), "the request did not come back"
+        if "problem" in box:
+            raise box["problem"]
+        return box["answer"]
+
+    return finish
+
+
+@pytest.fixture
+def dressed(lab, kit):
+    """A server with one finished piece that wears two items (revision 2).
+    ``srv.state`` lets a test make the next builds fail or wait."""
+    state = {"error": None, "gate": None}
+
+    def error(request):
+        problem = state["error"]
+        return problem(request) if callable(problem) else problem
+
+    build = lab.builder(error=error, gate=lambda request: state["gate"])
+    srv = lab.serve(build, workers=2)
+    upload = kit.drawing("the knight himself", 400)
+    doc = srv.make(name="knight", description="a knight in blue", sketch=upload, height_mm=44.0)
+    srv.wear(doc["id"], "sword", kit.drawing("sword"), placement="beside", x=0.9, y=0.4)
+    doc = srv.wear(doc["id"], "shield", kit.drawing("shield"), thickness="round")
+    build.wait_started(3)
+    srv.pid, srv.now, srv.state, srv.upload = doc["id"], doc, state, upload
+    srv.kept = {"base": upload, "item-sword": kit.drawing("sword"), "item-shield": kit.drawing("shield")}
+    return srv
+
+
+# --------------------------------------------------------------------------
+# S19  the three requests
+# --------------------------------------------------------------------------
+def test_S19_S21_post_puts_an_item_on_and_answers_200_with_the_new_document(lab, spec, kit):
+    srv = lab.serve()
+    older = srv.make(name="knight", description="a knight")
+    newer = srv.make(name="bystander")
+    answer = srv.add_item(older["id"], "sword", kit.drawing("sword"), placement="beside", x=0.9, y=0.4, scale=0.5,
+                          rotate_deg=-30, flip=True, thickness="flat", hidden=False)
+    assert answer.status == 200, repr(answer)
+    assert answer.content_type == "application/json"
+    doc = answer.json()
+    assert spec.problems(doc, "PieceDocument") == []
+    document = PieceDocument.model_validate(doc)
+    assert document.status is PieceStatus.DONE and document.error is None
+    assert document.revision == 1, "the first change makes revision 1"
+    assert document.items == (
+        Item(id="sword", placement=Placement.BESIDE, x=0.9, y=0.4, scale=0.5, rotate_deg=-30.0, flip=True, thickness=Thickness.FLAT),
+    )
+    assert (document.id, document.name, document.created) == (older["id"], "knight", older["created"]), "it is still the same piece"
+    # S21: ... and the files, recipe, stats, warnings and timings of the NEW build
+    assert srv.build.count == 3, "build must be called exactly once for the change"
+    report = srv.build.last().report
+    assert document.recipe == report.recipe and document.recipe != PieceDocument.model_validate(older).recipe
+    # (S21 names files, recipe, stats, warnings and timings - not recipe_origin: where the piece's recipe first
+    # came from, or where the rebuild took it from, are both fair answers; anything else is not)
+    assert document.recipe_origin in (report.recipe_origin, PieceDocument.model_validate(older).recipe_origin)
+    assert document.stats == report.stats and document.warnings == report.warnings and document.timings_s == report.timings_s
+    assert document.files == {
+        key: f"/api/pieces/{document.id}/files/{Path(path).name}" for key, path in report.files.items() if key not in HIDDEN_FILE_KEYS
+    }
+    assert document.bundle == f"/api/pieces/{document.id}/bundle.zip"
+    # the same is said everywhere from now on, and piece.json was rewritten
+    assert same(srv.doc(document.id), doc)
+    assert same(srv.listing(), [newer, doc]), "the list still has the newest PIECE first; a change does not make a piece newer"
+    saved = PieceDocument.model_validate_json((srv.data / document.id / PIECE_DOCUMENT_FILE).read_text(encoding="utf-8"))
+    assert saved == document, "piece.json must be rewritten"
+    # the files (same addresses) now have the new content
+    written = srv.build.last().written
+    for key, address in doc["files"].items():
+        assert srv.get(address).body == written[address.rsplit("/", 1)[1]], f"files[{key!r}] is not what the rebuild wrote"
+    assert srv.get(doc["files"]["glb"]).body != srv.build.calls[0].written["knight.glb"]
+    assert same(srv.doc(newer["id"]), newer), "another piece is not touched"
+
+
+def test_S19_an_item_sent_with_only_an_id_and_a_drawing_gets_the_documented_defaults(lab):
+    srv = lab.serve()
+    doc = srv.wear(srv.make()["id"], "hat")
+    assert items_of(doc) == (Item(id="hat"),)
+    item = items_of(doc)[0]
+    assert (item.placement, item.x, item.y, item.scale, item.rotate_deg, item.flip, item.thickness, item.hidden) == (
+        Placement.FRONT, 0.5, 0.5, 1.0, 0.0, False, None, False,
+    )
+    assert srv.build.last().request.outfit == Outfit(revision=1, items=(Item(id="hat"),))
+
+
+def test_S19_items_stay_in_the_order_they_were_put_on(lab, kit):
+    srv = lab.serve()
+    pid = srv.make(name="collector")["id"]
+    names = ["zebra", "apple", "Mango", "0first", "apple2"]
+    for count, name in enumerate(names, start=1):
+        doc = srv.wear(pid, name, kit.drawing(name))
+        assert [item.id for item in items_of(doc)] == names[:count], "a new item goes to the END (on top of the earlier ones)"
+        assert doc["revision"] == count
+        assert srv.build.last().request.outfit == Outfit(revision=count, items=items_of(doc))
+    assert [item["id"] for item in srv.doc(pid)["items"]] == names
+
+
+CHANGES = [
+    ("placement", "behind"), ("placement", "painted"), ("placement", "erase"), ("placement", "front"),
+    ("x", -1), ("x", 2), ("x", 0.125), ("y", -1.0), ("y", 2.0), ("y", 0.875),
+    ("scale", 0.05), ("scale", 4), ("scale", 1.75), ("rotate_deg", -360), ("rotate_deg", 360), ("rotate_deg", 12.5),
+    ("flip", True), ("thickness", "flat"), ("thickness", "thin"), ("thickness", "normal"), ("thickness", "round"),
+    ("hidden", True),
+]
+
+
+@pytest.mark.parametrize("field, value", CHANGES, ids=lambda item: repr(item)[:16])
+def test_S19_patch_changes_just_the_field_that_was_given(dressed, field, value):
+    srv = dressed
+    before = items_of(srv.now)
+    answer = srv.change_item(srv.pid, "sword", **{field: value})
+    assert answer.status == 200, repr(answer)
+    doc = answer.json()
+    changed = Item.model_validate({**before[0].model_dump(mode="json"), field: value})
+    assert items_of(doc) == (changed, before[1]), "only that field of that item may change; the order stays"
+    assert doc["revision"] == 3, "every change adds one to the revision"
+    assert srv.build.count == 4, "one change, one rebuild"
+    assert srv.build.last().request.outfit == Outfit(revision=3, items=(changed, before[1]))
+    assert same(srv.doc(srv.pid), doc)
+
+
+def test_S19_patch_with_several_fields_changes_them_all_and_null_means_leave_it(dressed):
+    srv = dressed
+    sword, shield = items_of(srv.now)
+    assert shield.thickness is Thickness.ROUND
+    answer = srv.change_item(srv.pid, "shield", placement="behind", x=0.25, rotate_deg=90, hidden=True, thickness=None, scale=None, flip=None)
+    assert answer.status == 200, repr(answer)
+    changed = shield.model_copy(update={"placement": Placement.BEHIND, "x": 0.25, "rotate_deg": 90.0, "hidden": True})
+    assert changed.thickness is Thickness.ROUND and changed.scale == 1.0
+    assert items_of(answer.json()) == (sword, changed), "a field that is null stays as it is"
+    assert answer.json()["revision"] == 3
+
+
+def test_S19_patch_with_the_values_the_item_already_has_still_counts_as_a_change(dressed):
+    srv = dressed
+    answer = srv.change_item(srv.pid, "sword", placement="beside", x=0.9)
+    assert answer.status == 200, repr(answer)
+    assert items_of(answer.json()) == items_of(srv.now)
+    assert answer.json()["revision"] == 3, "the revision goes up also when the new values equal the old ones"
+    assert srv.build.count == 4 and Path(srv.build.last().request.out_dir).name == "r3"
+
+
+def test_S19_patch_with_only_a_drawing_replaces_the_picture_and_the_revision_goes_up_by_one(dressed, lab, kit):
+    srv = dressed
+    newer = kit.drawing("a better sword", 900)
+    answer = srv.change_item(srv.pid, "sword", newer)
+    assert answer.status == 200, repr(answer)
+    doc = answer.json()
+    assert items_of(doc) == items_of(srv.now), "a new drawing changes nothing about how the item is worn"
+    assert doc["revision"] == 3, "when only a drawing is given the revision still goes up by one"
+    seen = srv.build.last()
+    assert srv.build.count == 4 and seen.problem is None
+    assert seen.item_bytes == {"sword": newer, "shield": kit.drawing("shield")}, "the rebuild must use the new picture"
+    assert srv.drawings(srv.pid) == {**srv.kept, "item-sword": newer}, "the new drawing replaces the kept one"
+    assert_kept_nowhere(lab, kit.drawing("sword"), "S12: the drawing was replaced")
+
+
+def test_S19_patch_with_a_drawing_and_fields_does_both_in_one_change(dressed, kit):
+    srv = dressed
+    newer = kit.drawing("a rounder shield")
+    answer = srv.change_item(srv.pid, "shield", newer, flip=True, y=0.75)
+    assert answer.status == 200, repr(answer)
+    sword, shield = items_of(srv.now)
+    assert items_of(answer.json()) == (sword, shield.model_copy(update={"flip": True, "y": 0.75}))
+    assert answer.json()["revision"] == 3 and srv.build.count == 4, "one request is one change and one rebuild"
+    assert srv.build.last().item_bytes == {"sword": kit.drawing("sword"), "shield": newer}
+    assert srv.drawings(srv.pid) == {**srv.kept, "item-shield": newer}
+
+
+def test_S19_delete_takes_an_item_off(dressed, lab, kit):
+    srv = dressed
+    sword, shield = items_of(srv.now)
+    answer = srv.remove_item(srv.pid, "sword")
+    assert answer.status == 200, repr(answer)
+    assert answer.content_type == "application/json"
+    doc = answer.json()
+    assert items_of(doc) == (shield,) and doc["revision"] == 3
+    seen = srv.build.last()
+    assert srv.build.count == 4
+    assert seen.request.outfit == Outfit(revision=3, items=(shield,))
+    assert seen.item_bytes == {"shield": kit.drawing("shield")}, "the rebuild is given the pictures of the items that are left"
+    assert same(srv.doc(srv.pid), doc)
+    kit.until(lambda: srv.drawings(srv.pid) == {"base": srv.upload, "item-shield": kit.drawing("shield")}, 10,
+              what="the drawing of the item that was taken off to be removed (S12)")
+    assert_kept_nowhere(lab, kit.drawing("sword"), "S12: the item was taken off")
+
+
+def test_S19_taking_the_last_item_off_leaves_an_empty_outfit_and_the_revision_keeps_counting(dressed, kit):
+    srv = dressed
+    assert srv.remove_item(srv.pid, "shield").status == 200
+    answer = srv.remove_item(srv.pid, "sword")
+    assert answer.status == 200, repr(answer)
+    doc = answer.json()
+    assert doc["items"] == [] and doc["revision"] == 4, "the revision counts changes; it never goes back"
+    request = srv.build.last().request
+    assert request.outfit == Outfit(revision=4) and request.item_pictures == {}
+    assert Path(request.out_dir).name == "r4"
+    kit.until(lambda: srv.drawings(srv.pid) == {"base": srv.upload}, 10, what="only the piece's own drawing to be left")
+    assert set(doc["files"]) == set(srv.build.calls[0].report.files) - set(HIDDEN_FILE_KEYS), "the files are again those of a piece without items"
+    assert srv.remove_item(srv.pid, "sword").status == 404, "it is gone"
+
+
+def test_S19_an_item_id_can_be_used_again_once_the_item_was_taken_off(dressed, kit):
+    srv = dressed
+    assert srv.remove_item(srv.pid, "sword").status == 200
+    again = kit.drawing("the sword, found again")
+    doc = srv.wear(srv.pid, "sword", again, placement="behind")
+    assert [item.id for item in items_of(doc)] == ["shield", "sword"], "put on again, it goes to the end"
+    assert doc["revision"] == 4
+    assert srv.build.last().item_bytes == {"shield": kit.drawing("shield"), "sword": again}
+    assert srv.drawings(srv.pid) == {"base": srv.upload, "item-shield": kit.drawing("shield"), "item-sword": again}
+
+
+@pytest.mark.parametrize("placement", list(Placement), ids=lambda placement: placement.value)
+def test_S19_every_way_of_wearing_an_item_is_accepted(lab, placement):
+    srv = lab.serve(lab.builder(light=True))
+    pid = srv.make()["id"]
+    choices = [None, *[thickness.value for thickness in Thickness]]
+    for index, thickness in enumerate(choices):
+        doc = srv.wear(pid, f"item{index}", placement=placement.value, thickness=thickness)
+        assert items_of(doc)[-1] == Item(id=f"item{index}", placement=placement, thickness=thickness)
+    assert doc["revision"] == len(choices)
+
+
+ITEM_EDGES = [
+    {"x": -1, "y": -1}, {"x": 2, "y": 2}, {"scale": 0.05}, {"scale": 4}, {"rotate_deg": -360}, {"rotate_deg": 360},
+    {"flip": True, "hidden": True}, {"thickness": None}, {"placement": "erase", "hidden": True},
+]
+
+
+@pytest.mark.parametrize("fields", ITEM_EDGES, ids=lambda fields: repr(fields)[:26])
+def test_S19_values_on_the_edge_of_what_is_allowed_are_accepted(lab, fields):
+    srv = lab.serve(lab.builder(light=True))
+    doc = srv.wear(srv.make()["id"], "edge", **fields)
+    assert items_of(doc) == (Item(id="edge", **fields),)
+    assert srv.change_item(doc["id"], "edge", **{key: value for key, value in fields.items() if value is not None} or {"x": 0.5}).status == 200
+
+
+@pytest.mark.parametrize("item_id", ["a", "0", "Z9", "a-b_C", "x" * MAX_ITEM_ID_CHARS, "base", "item-base", "drawings", "piece", "r1", "9" * 40])
+def test_S19_S12_any_valid_item_id_is_kept_as_drawings_item_id_and_touches_nothing_else(lab, kit, item_id):
+    upload = kit.drawing("the piece itself")
+    srv = lab.serve()
+    doc = srv.make(name="carrier", sketch=upload)
+    picture = kit.drawing("worn as " + item_id[:20])
+    worn = srv.wear(doc["id"], item_id, picture)
+    assert items_of(worn) == (Item(id=item_id),)
+    assert srv.drawings(doc["id"]) == {"base": upload, f"item-{item_id}": picture}, (
+        "an item's drawing is kept as drawings/item-<item id>; the piece's own drawing is not touched"
+    )
+    seen = srv.build.last()
+    assert seen.sketch_bytes == upload and seen.item_bytes == {item_id: picture}
+    assert srv.change_item(doc["id"], item_id, hidden=True).status == 200
+    assert srv.remove_item(doc["id"], item_id).status == 200
+    kit.until(lambda: srv.drawings(doc["id"]) == {"base": upload}, 10, what="the item's drawing to be removed again")
+    assert srv.get(worn["files"]["glb"]).status == 200
+
+
+def test_S19_S20_two_items_whose_ids_differ_only_in_letter_case_never_get_each_others_picture(lab, kit):
+    # "sword" and "Sword" are two different item ids (contracts/items.py).  On
+    # a computer whose file names ignore letter case, drawings/item-sword and
+    # drawings/item-Sword are ONE file - the contract does not say what the
+    # server does then.  Whatever it does, a player's picture must not silently
+    # turn into another player's: either both items keep their own picture, or
+    # the second one is refused and nothing changes.
+    srv = lab.serve()
+    pid = srv.make(name="twins")["id"]
+    lower, upper = kit.drawing("lower-case sword"), kit.drawing("upper-case Sword")
+    first = srv.wear(pid, "sword", lower)
+    before = snapshot(srv, pid)
+    answer = srv.add_item(pid, "Sword", upper)
+    if answer.status == 200:
+        assert [item.id for item in items_of(answer.json())] == ["sword", "Sword"]
+        assert srv.build.last().item_bytes == {"sword": lower, "Sword": upper}, "each item must be built from its own picture"
+        final = srv.change_item(pid, "sword", x=0.1)
+        assert final.status == 200 and srv.build.last().item_bytes == {"sword": lower, "Sword": upper}
+    else:
+        assert answer.status in (400, 409), repr(answer)
+        assert_as_before(srv, pid, before, "the second item was refused")
+        assert same(srv.doc(pid), first)
+
+
+# --------------------------------------------------------------------------
+# S20  the rebuild
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("mode", list(BlenderMode), ids=lambda mode: mode.value)
+def test_S20_the_rebuild_request_field_by_field(lab, kit, mode):
+    blender_path = lab.root / "no" / "such" / "blender.exe"
+    upload = b"BASE-UPLOAD-" + bytes(range(256)) * 12 + b"\x00\xff\r\n\x1a-END"
+    sword = b"ITEM-UPLOAD-" + bytes(range(255, -1, -1)) * 9 + b"\r\n\x00-END"
+    srv = lab.serve(model=OLLAMA, blender=mode, blender_path=blender_path)
+    made_doc = srv.make(**FULL_REQUEST, sketch=upload)
+    made = srv.build.last()
+    assert made.request.model == OLLAMA
+    folder = (srv.data / made_doc["id"]).resolve()
+
+    doc = srv.wear(made_doc["id"], "sword", sword, placement="behind", scale=0.4)
+    assert srv.build.count == 2, "build must be called exactly once per change"
+    seen = srv.build.last()
+    request = seen.request
+    assert isinstance(request, BuildRequest) and seen.problem is None
+    # the piece's own drawing, as it was kept
+    assert Path(os.path.abspath(request.sketch)).resolve() == folder / DRAWINGS_DIR / "base"
+    assert seen.sketch_bytes == upload
+    # a new folder, named after the new revision
+    assert Path(os.path.abspath(request.out_dir)).resolve() == folder / "r1"
+    assert seen.out_dir_existed is False, "the rebuild must be given a folder that did not exist before"
+    # everything the piece was asked for in the first place
+    assert request.description == FULL_REQUEST["description"] == made.request.description
+    assert request.name == "dragon_7-b"
+    assert request.height_mm == 62.5 and request.mesh_step == 3
+    assert request.formats == (ExportFormat.OBJ, ExportFormat.GLB)
+    assert request.sprite_frames == 8
+    assert request.sketch_options == made.request.sketch_options and request.sketch_options.work_size == 96
+    # changing an item never asks a model
+    assert request.model.kind is BackendKind.NONE, "a rebuild uses the no-model default, whatever model the server has"
+    # the piece's own recipe, from the first build
+    assert Path(os.path.abspath(request.recipe_file)).resolve() == folder / BASE_RECIPE_FILE
+    assert Recipe.model_validate_json(seen.recipe_text) == made.report.recipe
+    # what the piece wears now, and the kept pictures
+    assert request.outfit == Outfit(revision=1, items=(Item(id="sword", placement=Placement.BEHIND, scale=0.4),))
+    assert {key: Path(os.path.abspath(path)).resolve() for key, path in request.item_pictures.items()} == {
+        "sword": folder / DRAWINGS_DIR / "item-sword",
+    }
+    assert seen.item_bytes == {"sword": sword}, "the item's picture must hold exactly the bytes that were sent"
+    # the server's own Blender settings
+    assert request.blender is mode and request.blender_path == blender_path
+    assert doc["revision"] == 1
+
+
+def test_S20_every_later_rebuild_gets_a_new_folder_and_always_the_pieces_own_recipe(lab, kit):
+    srv = lab.serve()
+    doc = srv.make(name="knight", description="a knight")
+    folder = (srv.data / doc["id"]).resolve()
+    base_recipe = srv.build.last().report.recipe
+    steps = [
+        lambda: srv.add_item(doc["id"], "sword", kit.drawing("sword")),
+        lambda: srv.add_item(doc["id"], "cape", kit.drawing("cape"), placement="behind", hidden=True),
+        lambda: srv.change_item(doc["id"], "sword", x=0.2),
+        lambda: srv.change_item(doc["id"], "cape", kit.drawing("a longer cape")),
+        lambda: srv.remove_item(doc["id"], "sword"),
+        lambda: srv.remove_item(doc["id"], "cape"),
+        lambda: srv.add_item(doc["id"], "crown", kit.drawing("crown")),
+    ]
+    for revision, step in enumerate(steps, start=1):
+        answer = step()
+        assert answer.status == 200, f"change {revision}: {answer!r}"
+        assert answer.json()["revision"] == revision
+        assert srv.build.count == 1 + revision, "exactly one rebuild per change"
+        seen = srv.build.last()
+        assert seen.problem is None
+        assert Path(os.path.abspath(seen.request.out_dir)).resolve() == folder / f"r{revision}"
+        assert seen.out_dir_existed is False, f"r{revision} must not exist before the rebuild"
+        assert Path(os.path.abspath(seen.request.recipe_file)).resolve() == folder / BASE_RECIPE_FILE
+        assert Recipe.model_validate_json(seen.recipe_text) == base_recipe, (
+            "base_recipe.json must stay the piece's OWN recipe - not the recipe of the piece with its items on"
+        )
+        assert seen.request.outfit == Outfit(revision=revision, items=items_of(answer.json()))
+        assert set(seen.item_bytes) == {item.id for item in items_of(answer.json())}, "one picture per item, hidden ones included"
+        assert seen.request.model.kind is BackendKind.NONE and seen.request.description == "a knight"
+    kit.until(lambda: revision_dirs(srv, doc["id"]) == {"r7"}, 10, what="the folders of the earlier revisions to be removed (S22)")
+
+
+def test_S20_a_piece_made_with_nothing_but_a_sketch_is_rebuilt_with_the_same_defaults(lab):
+    srv = lab.serve()
+    pid = srv.make()["id"]
+    made = srv.build.last().request
+    srv.wear(pid, "hat")
+    request = srv.build.last().request
+    defaults = BuildRequest(sketch=request.sketch, out_dir=request.out_dir)
+    assert (request.description, request.name, request.height_mm, request.mesh_step) == ("", "piece", None, None)
+    assert request.formats == defaults.formats == made.formats
+    assert request.sprite_frames == defaults.sprite_frames == made.sprite_frames
+    assert request.sketch_options == SketchOptions() == made.sketch_options
+    assert request.blender is BlenderMode.OFF and request.blender_path is None
+
+
+def test_S20_zero_sprites_and_no_formats_are_remembered_for_the_rebuild(lab):
+    srv = lab.serve()
+    pid = srv.make(sprites=0, formats=[], work_size=64, mesh_step=5)["id"]
+    srv.wear(pid, "hat")
+    request = srv.build.last().request
+    assert request.sprite_frames == 0 and request.formats == (), "those of the request that made the piece - not the defaults"
+    assert request.sketch_options.work_size == 64 and request.mesh_step == 5
+
+
+def test_S20_a_piece_made_from_a_sent_recipe_is_rebuilt_from_that_recipe(lab, kit):
+    recipe = Recipe(subject="blue knight", style=Style.PAWN, base=BaseShape.SQUARE, tuning=Tuning(height_mm=55.0, mesh_step=4))
+    srv = lab.serve(model=OLLAMA)
+    doc = srv.make(name="knight", recipe=recipe.model_dump(mode="json"))
+    assert srv.build.last().recipe_path != srv.data / doc["id"] / BASE_RECIPE_FILE
+    srv.wear(doc["id"], "sword")
+    seen = srv.build.last()
+    assert Path(os.path.abspath(seen.request.recipe_file)).resolve() == (srv.data / doc["id"] / BASE_RECIPE_FILE).resolve()
+    assert Recipe.model_validate_json(seen.recipe_text) == recipe
+    assert seen.request.model.kind is BackendKind.NONE
+    kit.until(lambda: files_in(lab.tmp) == [], 10, what="the temporary folder to be empty")
+    assert (srv.data / doc["id"] / BASE_RECIPE_FILE).is_file(), "base_recipe.json is kept, it is not a temporary file"
+
+
+def test_S20_every_item_picture_holds_exactly_the_bytes_sent_for_that_item(lab, kit):
+    pictures = {
+        "all-bytes": bytes(range(256)) * 20,
+        "tiny": b"x",
+        "zeros": b"\x00" * 5000,
+        "line-ends": b"\r\n\n\r\x1a\x00" * 300 + b"\r\n",
+        "text": "gr\u00fcner Drache \u7dd1".encode("utf-8") * 50,
+        "big": kit.fake_bytes("a big item drawing", 200_000),
+    }
+    srv = lab.serve()
+    doc = srv.make(name="carrier")
+    folder = (srv.data / doc["id"]).resolve()
+    for count, (item_id, picture) in enumerate(pictures.items(), start=1):
+        answer = srv.add_item(doc["id"], item_id, picture, hidden=count % 2 == 0)
+        assert answer.status == 200, repr(answer)
+        seen = srv.build.last()
+        assert seen.problem is None
+        assert seen.item_bytes == dict(list(pictures.items())[:count]), "every item - hidden ones included - comes with its own picture"
+        assert {key: path.resolve() for key, path in seen.item_paths.items()} == {
+            key: folder / DRAWINGS_DIR / f"item-{key}" for key in list(pictures)[:count]
+        }
+    assert srv.drawings(doc["id"]) == {"base": kit.SKETCH, **{f"item-{key}": value for key, value in pictures.items()}}
+    pictures["tiny"] = bytes(range(255, -1, -1)) * 3
+    assert srv.change_item(doc["id"], "tiny", pictures["tiny"]).status == 200
+    assert srv.build.last().item_bytes == pictures
+    assert srv.remove_item(doc["id"], "zeros").status == 200
+    del pictures["zeros"]
+    assert srv.build.last().item_bytes == pictures
+
+
+def test_S20_S11_a_rebuild_takes_its_turn_in_the_same_queue_as_new_pieces(lab, kit):
+    gate = lab.gate()
+    build = lab.builder(gate=lambda request: gate if request.name.startswith("slow") else None)
+    srv = lab.serve(build, workers=1, max_queue=5)
+    done = srv.make(name="knight")
+    build.wait_started()
+    slow = srv.post({"wait": False, "name": "slow1"}).json()["id"]
+    build.wait_started()  # the only worker is busy now
+    queued = srv.post({"wait": False, "name": "slow2"}).json()["id"]
+    finish = in_background(lambda: srv.add_item(done["id"], "sword", kit.drawing("sword")))
+    time.sleep(0.5)  # a rebuild that jumped the queue would have started by now
+    assert build.count == 2, "the rebuild must wait for a free worker like everything else"
+    assert same(srv.doc(done["id"]), done), "while it waits the piece is as before (S22)"
+    assert srv.get(done["files"]["glb"]).status == 200
+    gate.set()
+    answer = finish()
+    assert answer.status == 200 and answer.json()["revision"] == 1
+    for pid in (slow, queued):
+        assert srv.wait_for(pid)["status"] == "done"
+    order = [(seen.request.name, seen.outfit.revision) for seen in build.calls]
+    assert order == [("knight", 0), ("slow1", 0), ("slow2", 0), ("knight", 1)], "waiting work must be done in the order it came"
+    assert build.max_active == 1, "with one worker only one build - new piece or rebuild - may run at a time"
+
+
+def test_S20_S11_rebuilds_and_new_pieces_together_never_use_more_than_the_workers(lab, kit):
+    gate = lab.gate()
+    build = lab.builder(gate=lambda request: gate if request.outfit.items or request.name.startswith("slow") else None, light=True)
+    srv = lab.serve(build, workers=2, max_queue=20)
+    pieces = [srv.make(name=f"p{index}")["id"] for index in range(4)]
+    build.wait_started(4)
+    finishers = [in_background(lambda pid=pid: srv.add_item(pid, "sword", kit.drawing("sword of " + pid))) for pid in pieces]
+    extra = [srv.post({"wait": False, "name": f"slow{index}"}).json()["id"] for index in range(2)]
+    build.wait_started(2)
+    time.sleep(0.4)  # a third build would have started by now if the limit were not kept
+    assert build.count == 4 + 2 and build.max_active == 2
+    gate.set()
+    for finish in finishers:
+        answer = finish()
+        assert answer.status == 200 and answer.json()["revision"] == 1, repr(answer)
+    for pid in extra:
+        assert srv.wait_for(pid)["status"] == "done"
+    assert build.count == 4 + 4 + 2 and build.max_active == 2
+
+
+# --------------------------------------------------------------------------
+# S21  the answer to a change; a change that fails
+# --------------------------------------------------------------------------
+FAILING_CHANGES = {
+    "add": lambda srv, kit: srv.add_item(srv.pid, "helmet", kit.drawing("a helmet that fails")),
+    "add-hidden": lambda srv, kit: srv.add_item(srv.pid, "helmet", kit.drawing("a helmet that fails"), hidden=True, placement="erase"),
+    "change-fields": lambda srv, kit: srv.change_item(srv.pid, "sword", x=0.1, placement="painted"),
+    "change-drawing": lambda srv, kit: srv.change_item(srv.pid, "sword", kit.drawing("a sword that fails")),
+    "change-both": lambda srv, kit: srv.change_item(srv.pid, "shield", kit.drawing("a shield that fails"), hidden=True),
+    "remove": lambda srv, kit: srv.remove_item(srv.pid, "sword"),
+    "remove-last-added": lambda srv, kit: srv.remove_item(srv.pid, "shield"),
+}
+BUILD_ERRORS = {
+    "SketchInputError": (SketchInputError("the item's picture is not a readable picture"), 422),
+    "ShapeEmptyError": (ShapeEmptyError("nothing buildable is left"), 422),
+    "ExportIOError": (ExportIOError("the disk is full"), 422),
+    "PipelineInputError": (PipelineInputError("item_pictures must name exactly the items of the outfit"), 422),
+    "RuntimeError": (RuntimeError("kaboom-detail-91c3"), 500),
+    "KeyError": (KeyError("kaboom-detail-91c3"), 500),
+}
+# every kind of change with an error of the project and with an unexpected
+# one, and every other error once
+FAILURES = [(change, error) for change in FAILING_CHANGES for error in ("SketchInputError", "RuntimeError")]
+FAILURES += [("add", "ShapeEmptyError"), ("change-drawing", "ExportIOError"), ("change-fields", "PipelineInputError"), ("remove", "KeyError")]
+
+
+def failing_late(error):
+    """A build that fails the way real ones do: late, when it has already
+    written files into its folder."""
+    def fail(request):
+        out = Path(request.out_dir)
+        (out / "deeper").mkdir(parents=True, exist_ok=True)
+        (out / "half_a_model.glb").write_bytes(b"glTF - half a model, then the error")
+        (out / "report.json").write_text("{}", encoding="utf-8")
+        (out / "deeper" / "regions.png").write_bytes(b"\x89PNG half a picture")
+        return error
+
+    return fail
+
+
+@pytest.mark.parametrize("change, raised", FAILURES, ids=lambda item: item)
+def test_S21_a_change_that_fails_answers_with_an_error_and_leaves_the_piece_exactly_as_it_was(dressed, lab, kit, change, raised):
+    error, status = BUILD_ERRORS[raised]
+    kind = raised if status == 422 else "InternalError"
+    srv = dressed
+    before = snapshot(srv, srv.pid)
+    assert before["the kept drawings"] == srv.kept and before["the revision folders"] == {"r2"}
+    srv.state["error"] = failing_late(error)
+    answer = FAILING_CHANGES[change](srv, kit)
+    srv.state["error"] = None
+    assert srv.build.count == 4, "the rebuild was tried exactly once"
+    assert Path(srv.build.last().request.out_dir).name == "r3"
+    assert answer.status == status, repr(answer)
+    assert answer.content_type == "application/json"
+    assert kind_of(answer) == kind
+    message = answer.json()["error"]["message"]
+    if status == 422:
+        assert message == str(error), "the error's own message must be passed on"
+    else:
+        assert "kaboom" not in answer.text and message, "an unexpected error is reported in general words, without details"
+    # THE PIECE IS EXACTLY AS IT WAS: same revision, items and files; the new
+    # folder and a drawing sent with the failed request are removed; an item's
+    # previous drawing is still the one kept.
+    assert_as_before(srv, srv.pid, before, f"the change answered {status}")
+    assert not (srv.data / srv.pid / "r3").exists(), "S21: the folder of the failed attempt - with what the build had written - is removed"
+    for label in ("a helmet that fails", "a sword that fails", "a shield that fails"):
+        assert_kept_nowhere(lab, kit.drawing(label), "S21: the request it came with failed")
+    kit.until(lambda: files_in(lab.tmp) == [], 10, what="the temporary folder to be empty")
+    # ... and the piece can be changed as if nothing had happened
+    again = srv.add_item(srv.pid, "banner", kit.drawing("banner"))
+    assert again.status == 200, repr(again)
+    assert again.json()["revision"] == 3, "the failed attempt must not have used up a revision number"
+    assert [item.id for item in items_of(again.json())] == ["sword", "shield", "banner"]
+    seen = srv.build.last()
+    assert seen.out_dir_existed is False, "the folder of the failed attempt must have been removed"
+    assert seen.item_bytes == {"sword": kit.drawing("sword"), "shield": kit.drawing("shield"), "banner": kit.drawing("banner")}
+
+
+def test_S21_S12_server_folders_in_the_error_of_a_failed_change_are_replaced(dressed, kit):
+    srv = dressed
+
+    def error(request):
+        picture = next(iter(request.item_pictures.values()))
+        out = Path(request.out_dir)
+        return SketchInputError(
+            f"cannot read {picture} or {Path(picture).as_posix()} or {str(request.sketch)!r}; "
+            f"nothing written to {out} or {out.as_posix()} or {request.recipe_file}"
+        )
+
+    srv.state["error"] = error
+    answer = srv.add_item(srv.pid, "helmet", kit.drawing("helmet"))
+    assert answer.status == 422 and kind_of(answer) == "SketchInputError"
+    message = answer.json()["error"]["message"]
+    # (the answer was searched for the server's folders on arrival - see conftest)
+    assert "<server>" in message, f"paths in an error message must be replaced by <server>: {message!r}"
+    assert message.startswith("cannot read "), "the rest of the message must stay"
+
+    srv.state["error"] = lambda request: RuntimeError(f"{request.out_dir} and {request.sketch} exploded")
+    answer = srv.remove_item(srv.pid, "sword")
+    assert answer.status == 500 and kind_of(answer) == "InternalError"
+    assert "exploded" not in answer.text
+
+
+@pytest.mark.parametrize("result", [None, "not a report", {"out_dir": "x"}, 42], ids=repr)
+def test_S21_a_build_that_returns_something_that_is_no_report_counts_as_an_unexpected_failure(lab, kit, result):
+    state = {"nonsense": False}
+    good = lab.builder()
+
+    def build(request):
+        return result if state["nonsense"] else good(request)
+
+    srv = lab.serve(build)
+    pid = srv.make(name="knight")["id"]
+    srv.wear(pid, "sword", kit.drawing("sword"))
+    before = snapshot(srv, pid)
+    state["nonsense"] = True
+    answer = srv.add_item(pid, "shield", kit.drawing("a shield that fails"))
+    assert answer.status == 500 and kind_of(answer) == "InternalError", repr(answer)
+    assert_as_before(srv, pid, before, "the rebuild returned nonsense")
+    assert_kept_nowhere(lab, kit.drawing("a shield that fails"), "S21: the request it came with failed")
+    state["nonsense"] = False
+    assert srv.wear(pid, "shield", kit.drawing("shield"))["revision"] == 2
+
+
+def test_S21_the_caller_always_waits_for_the_rebuild(dressed, kit):
+    # "these requests always wait": the answer is the finished document, never
+    # a 202 - also when the body asks for something else (which it cannot:
+    # ``wait`` is no field of an item request).
+    srv = dressed
+    gate = srv.lab.gate()
+    srv.state["gate"] = gate
+    began = time.monotonic()
+    finish = in_background(lambda: srv.add_item(srv.pid, "helmet", kit.drawing("helmet")))
+    srv.build.wait_started()
+    time.sleep(0.6)
+    gate.set()
+    answer = finish()
+    assert time.monotonic() - began >= 0.6, "the answer came before the rebuild had ended"
+    assert answer.status == 200 and answer.json()["revision"] == 3
+    assert srv.add_item(srv.pid, "cape", kit.drawing("cape"), wait=False).status == 400, "'wait' is not a field of an item request"
+
+
+# --------------------------------------------------------------------------
+# S22  no gap
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("change", ["add", "change-drawing", "remove"])
+def test_S22_while_a_change_is_rebuilt_the_piece_answers_exactly_as_before(dressed, lab, kit, change):
+    srv = dressed
+    before = snapshot(srv, srv.pid)
+    old_files = {path.name: path.read_bytes() for path in files_in(srv.files_dir(srv.now))}
+    gate = lab.gate()
+    srv.state["gate"] = gate
+    finish = in_background(lambda: FAILING_CHANGES[change](srv, kit))
+    srv.build.wait_started()
+    for _ in range(3):
+        doc = srv.doc(srv.pid)
+        assert doc["status"] == "done" and doc["revision"] == 2, "while the rebuild runs the piece is DONE at its old revision"
+        assert PieceDocument.model_validate(doc) == before["the document"]
+        assert same(srv.listing(), [doc])
+        assert srv.served(doc) == before["the bytes handed out"], "while the rebuild runs the OLD files are handed out"
+        assert (srv.data / srv.pid / "r2").is_dir() and {path.name: path.read_bytes() for path in files_in(srv.data / srv.pid / "r2")} == old_files
+        time.sleep(0.05)
+    health = srv.health()
+    assert health["pieces"] == 1
+    gate.set()
+    answer = finish()
+    assert answer.status == 200, repr(answer)
+    after = answer.json()
+    assert after["revision"] == 3
+    served = srv.served(after)
+    written = srv.build.last().written
+    for key, address in after["files"].items():
+        assert served[key] == written[address.rsplit("/", 1)[1]], f"after the change files[{key!r}] must be the new build's"
+    assert served["glb"] != before["the bytes handed out"]["glb"]
+    kit.until(lambda: revision_dirs(srv, srv.pid) == {"r3"}, 10, what="the previous revision's folder to be removed")
+
+
+def test_S22_the_document_and_the_files_switch_together(lab, kit):
+    build = lab.builder(delay=0.03, light=True)
+    srv = lab.serve(build, workers=2)
+    doc = srv.make(name="knight")
+    pid, model_address, zip_address = doc["id"], doc["files"]["glb"], doc["bundle"]
+    stop = threading.Event()
+    sightings: list[tuple] = []
+    problems: list[BaseException] = []
+
+    def revision_now() -> int:
+        answer = kit.http_call(srv.port, "GET", f"/api/pieces/{pid}")
+        assert answer.status == 200 and answer.json()["status"] == "done", f"the piece stopped answering as DONE: {answer!r}"
+        return answer.json().get("revision", 0)
+
+    def watch() -> None:
+        try:
+            while not stop.is_set():
+                one = revision_now()
+                model = kit.http_call(srv.port, "GET", model_address)
+                bundle = kit.http_call(srv.port, "GET", zip_address)
+                two = revision_now()
+                assert model.status == 200 and bundle.status == 200, f"a file was not handed out during a change: {model!r} {bundle!r}"
+                with zipfile.ZipFile(io.BytesIO(bundle.body)) as archive:
+                    zipped = archive.read("knight.glb")
+                sightings.append((one, two, model.body, zipped))
+        except BaseException as problem:  # noqa: BLE001 - reported below
+            problems.append(problem)
+
+    watchers = [threading.Thread(target=watch, daemon=True) for _ in range(3)]
+    for watcher in watchers:
+        watcher.start()
+    steps = 0
+    for round_ in range(4):
+        for answer in (srv.add_item(pid, f"item{round_}", kit.drawing(f"item {round_}")), srv.change_item(pid, f"item{round_}", x=0.25),
+                       srv.remove_item(pid, f"item{round_}") if round_ % 2 else srv.change_item(pid, f"item{round_}", hidden=True)):
+            assert answer.status == 200, repr(answer)
+            steps += 1
+            assert answer.json()["revision"] == steps
+    # the changes are over: a few more looks at the piece as it now stays (on a busy computer the
+    # watchers may have had few turns so far)
+    quiet = len(sightings)
+    kit.until(lambda: problems or len(sightings) >= quiet + 10, 60, what="the watchers to look at the settled piece")
+    stop.set()
+    for watcher in watchers:
+        watcher.join(20)
+    assert not problems, f"a watcher saw: {problems[0]!r}"
+    expected = {seen.outfit.revision: seen.written["knight.glb"] for seen in build.calls}
+    assert len(expected) == steps + 1 and len(set(expected.values())) == steps + 1
+    assert len(sightings) >= 10, "the watchers hardly saw anything"
+    settled = 0
+    for one, two, model, zipped in sightings:
+        assert one <= two, "the revision went backwards"
+        allowed = {expected[revision] for revision in range(one, two + 1)}
+        assert model in allowed, f"between revision {one} and {two} a file of another revision was handed out"
+        assert zipped in allowed, f"between revision {one} and {two} the zip held a file of another revision"
+        settled += one == two
+    assert settled >= 5, "too few looks at a settled piece to say anything"
+
+
+def test_S22_after_a_change_only_the_new_revisions_folder_is_left(dressed, kit):
+    srv = dressed
+    folder = srv.data / srv.pid
+    assert revision_dirs(srv, srv.pid) == {"r2"}, "r0 and r1 must be gone by now"
+    assert srv.change_item(srv.pid, "sword", hidden=True).status == 200
+    kit.until(lambda: revision_dirs(srv, srv.pid) == {"r3"}, 10, what="the previous revision's folder to be removed")
+    assert not (folder / "r2").exists()
+    doc = srv.doc(srv.pid)
+    assert {path.name for path in files_in(folder / "r3")} >= {address.rsplit("/", 1)[1] for address in doc["files"].values()}
+    assert srv.get(doc["bundle"]).status == 200
+
+
+# --------------------------------------------------------------------------
+# S23  changes that are refused
+# --------------------------------------------------------------------------
+def three_changes(srv, pid: str, kit, item_id: str = "sword"):
+    """One request of each kind, as (name, call)."""
+    return [
+        ("POST", lambda: srv.add_item(pid, "newcomer", kit.drawing("a refused newcomer"))),
+        ("PATCH", lambda: srv.change_item(pid, item_id, kit.drawing("a refused replacement"), x=0.3)),
+        ("DELETE", lambda: srv.remove_item(pid, item_id)),
+    ]
+
+
+def assert_refused_pictures_are_not_kept(lab, kit) -> None:
+    for label in ("a refused newcomer", "a refused replacement"):
+        assert_kept_nowhere(lab, kit.drawing(label), "S12: the request it came with was refused")
+
+
+@pytest.mark.parametrize("pid", [
+    "p0123456789abcdef", "pfeedfacecafebeef", "P0123456789ABCDEF", "p0123456789abcde", "p0123456789abcdef0", "p0123456789abcdeg",
+    "..", "%2e%2e", "p0123456789abcdef%00", "p0123456789abcdef.", "x", "*", "p" + "0" * 4000,
+], ids=lambda pid: pid[:22])
+def test_S23_an_unknown_piece_answers_404(dressed, lab, kit, pid):
+    srv = dressed
+    stranger = srv.data / "pfeedfacecafebeef"  # looks like a piece, but the server never made it
+    (stranger / "drawings").mkdir(parents=True)
+    (stranger / "drawings" / "base").write_bytes(b"not yours")
+    before = snapshot(srv, srv.pid)
+    for name, call in three_changes(srv, pid, kit):
+        answer = call()
+        assert answer.status == 404, f"{name}: {answer!r}"
+        kind_of(answer)
+    assert srv.build.count == 3, "build must not be called"
+    assert_as_before(srv, srv.pid, before, "a request for another piece was refused")
+    assert {path.name for path in files_in(stranger)} == {"base"} and (stranger / "drawings" / "base").read_bytes() == b"not yours"
+    assert srv.piece_dirs() == {srv.pid, stranger.name}
+    assert_refused_pictures_are_not_kept(lab, kit)
+
+
+@pytest.mark.parametrize("item_id", ["helmet", "Sword", "SWORD", "swor", "sword2", "s", "item-sword", "base", "drawings", "shield-", "0"])
+def test_S23_an_item_the_piece_does_not_have_answers_404(dressed, lab, kit, item_id):
+    srv = dressed
+    before = snapshot(srv, srv.pid)
+    for name, call in three_changes(srv, srv.pid, kit, item_id)[1:]:
+        answer = call()
+        assert answer.status == 404, f"{name}: {answer!r}"
+        kind_of(answer)
+    assert srv.build.count == 3, "build must not be called"
+    assert_as_before(srv, srv.pid, before, "a request for an item the piece does not have was refused")
+    assert_refused_pictures_are_not_kept(lab, kit)
+
+
+ITEM_ID_TRICKS = [
+    "..", ".", "...", "%2e%2e", "%2e", "..%2fbase", "..%2f..%2fpiece.json", "..%5cbase", "..\\base", "x%2f..%2fbase", "x%5c..%5cbase",
+    "x/../base", "%2f..%2fbase", "/../base", "sword/..", "sword%2f..", "sword/../sword", "sword%2f..%2fsword", "sword%2f..%2fshield",
+    "./sword", ".%2fsword", "sword/", "sword%2f", "sword%5c", "sword\\", "sword%00", "sword%00.png", "sword%0a", "sword%0d%0a", "sword%20",
+    "%20sword", "sword.", "sword..", "sword::$DATA", "sword:$DATA", "sword*", "*", "?", "sw?rd", "s*", "sword;x", "sword.png",
+    "sword,shield", "sword&shield", "sword+shield", "CON", "NUL", "nul", "aux", "COM1", "LPT9", "con.png", "-sword", "_sword",
+    "sw%20ord", "sw%C3%B6rd", "%EF%BC%8E%EF%BC%8E", "x" * (MAX_ITEM_ID_CHARS + 1), "sword" + "x" * 36, "x" * 4000, "%2e" * 1300,
+    "..%2f" * 600 + "base", "sword/drawing", "sword/file", "sword%2f..%2f..%2f..%2fsecret.txt", "..%2f..%2f..%2fsecret.txt",
+    "%252e%252e%252fbase", "sword%252f..", "item-sword%2f..%2fbase", "..%2f..%2f..%2fvictim",
+    # near-spellings of the id of an item the piece does wear (decoded once or not at all, they are no item id)
+    "sword%", "%2573word", "sword%2e", "%E2%80%8Bsword", "sw%256Frd",
+]
+
+
+def test_S23_S8_a_trick_spelling_in_place_of_the_item_id_reaches_nothing(dressed, lab, kit):
+    srv = dressed
+    victim = lab.root / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_text(kit.CANARY, encoding="utf-8")
+    (srv.data / "inside.txt").write_text(kit.CANARY, encoding="utf-8")
+    before = snapshot(srv, srv.pid)
+    replacement = kit.drawing("a refused replacement")
+    lab.track(replacement)
+    body = json.dumps({"drawing": kit.b64(replacement), "x": 0.3}).encode()
+    assert len(ITEM_ID_TRICKS) >= 70
+    for trick in ITEM_ID_TRICKS:
+        address = f"/api/pieces/{srv.pid}/items/{trick}"
+        shown = address if len(address) < 160 else address[:160] + "..."
+        for method in ("PATCH", "DELETE", "GET"):
+            answer = srv.call(method, address, body=body if method == "PATCH" else None, headers=JSON_HEADERS if method == "PATCH" else None)
+            assert answer.status in (404, 405), f"{method} {shown}: expected 404 (or 405), got {answer!r}"
+            assert kit.CANARY.encode() not in answer.body
+            kind_of(answer)
+        assert srv.build.count == 3, f"build was called for the item id {trick[:60]!r}"
+        assert srv.drawings(srv.pid) == srv.kept, f"the item id {trick[:60]!r} changed or removed a kept drawing"
+    assert_as_before(srv, srv.pid, before, "trick spellings of an item id were refused")
+    assert (victim / "keep.txt").read_text(encoding="utf-8") == kit.CANARY
+    assert (srv.data / "inside.txt").read_text(encoding="utf-8") == kit.CANARY
+    assert lab.secret.read_text(encoding="utf-8") == kit.CANARY
+    assert srv.piece_dirs() == {srv.pid}
+    assert_kept_nowhere(lab, replacement, "S12: the request it came with was refused")
+
+
+@pytest.mark.parametrize("spelling", ["sw%6Frd", "sw%6frd", "%73word", "swor%64", "%73%77%6F%72%64", "s%77ord"])
+def test_S19_S23_a_percent_spelling_of_a_worn_items_id_is_that_item_or_nothing(dressed, kit, spelling):
+    """``sw%6Frd`` is how a web address may spell ``sword``.  The contract
+    does not say whether the server reads it so.  Both readings are fair -
+    the address names no item (404, nothing changes), or it names the sword
+    (then exactly the sword is changed and taken off, like with its plain
+    id) - and nothing else is: no other item, no file kept under such a
+    name."""
+    srv = dressed
+    before = snapshot(srv, srv.pid)
+    was = before["the document"]
+    address = f"/api/pieces/{srv.pid}/items/{spelling}"
+    answer = srv.call("PATCH", address, body=json.dumps({"x": 0.3}).encode(), headers=JSON_HEADERS)
+    if answer.status == 200:
+        document = PieceDocument.model_validate(answer.json())
+        assert document.revision == was.revision + 1 and srv.build.count == 4, "one change, one build"
+        assert document.items == (was.items[0].model_copy(update={"x": 0.3}),) + was.items[1:], "exactly the sword is changed"
+        kit.until(lambda: srv.drawings(srv.pid) == srv.kept, 10, what="the kept drawings to be the same three as before")
+        answer = srv.call("DELETE", address)
+        assert answer.status == 200 and [item["id"] for item in answer.json()["items"]] == ["shield"], repr(answer)
+        kit.until(lambda: srv.drawings(srv.pid) == {name: data for name, data in srv.kept.items() if name != "item-sword"}, 10,
+                  what="the sword's drawing - and only that - to be removed")
+    else:
+        assert answer.status == 404, repr(answer)
+        kind_of(answer)
+        assert srv.call("DELETE", address).status == 404
+        assert srv.build.count == 3, "build must not be called"
+        assert_as_before(srv, srv.pid, before, "an address that names no item was refused")
+    assert srv.piece_dirs() == {srv.pid}
+
+
+def test_S23_a_piece_that_is_not_done_answers_409_notready(lab, kit):
+    gate = lab.gate()
+    build = lab.builder(
+        gate=lambda request: gate if request.name.startswith("slow") else None,
+        error=lambda request: SketchEmptyError("blank") if request.name == "blank" else None,
+    )
+    srv = lab.serve(build, workers=1)
+    failed = srv.post({"name": "blank"}).json()["id"]
+    running = srv.post({"wait": False, "name": "slow1"}).json()["id"]
+    build.wait_started(2)
+    queued = srv.post({"wait": False, "name": "slow2"}).json()["id"]
+    for pid, status in ((failed, "failed"), (running, "running"), (queued, "queued")):
+        document = srv.doc(pid)
+        assert document["status"] == status
+        calls = three_changes(srv, pid, kit)
+        answer = calls[0][1]()
+        assert answer.status == 409 and kind_of(answer) == "NotReady", f"POST for a {status} piece: {answer!r}"
+        for name, call in calls[1:]:
+            # (the piece is not DONE - 409 - and it has no such item - 404: either is a correct refusal)
+            answer = call()
+            assert answer.status in (404, 409), f"{name} for a {status} piece: {answer!r}"
+            assert answer.status == 404 or kind_of(answer) == "NotReady"
+        assert same(srv.doc(pid), document), f"the {status} piece must be as before"
+        assert set(srv.drawings(pid)) <= {"base"}, "nothing of a refused request may be kept"
+    assert build.count == 2, "build must not be called for a refused change"
+    assert_refused_pictures_are_not_kept(lab, kit)
+    gate.set()
+    for pid in (running, queued):
+        assert srv.wait_for(pid)["status"] == "done"
+    assert srv.wear(running, "sword")["revision"] == 1, "once the piece is done, items are welcome"
+
+
+def test_S23_while_a_change_is_rebuilt_another_change_of_the_same_piece_answers_409_busy(dressed, lab, kit):
+    srv = dressed
+    before = snapshot(srv, srv.pid)
+    gate = lab.gate()
+    srv.state["gate"] = gate
+    finish = in_background(lambda: srv.add_item(srv.pid, "helmet", kit.drawing("helmet")))
+    srv.build.wait_started()
+    attempts = three_changes(srv, srv.pid, kit) + [
+        ("PATCH (fields only)", lambda: srv.change_item(srv.pid, "shield", hidden=True)),
+        ("DELETE (other item)", lambda: srv.remove_item(srv.pid, "shield")),
+    ]
+    for name, call in attempts:
+        answer = call()
+        assert answer.status == 409 and kind_of(answer) == "Busy", f"{name} during a rebuild: {answer!r}"
+    assert srv.build.count == 4, "build must not be called for a refused change"
+    assert PieceDocument.model_validate(srv.doc(srv.pid)) == before["the document"]
+    gate.set()
+    answer = finish()
+    assert answer.status == 200, repr(answer)
+    doc = answer.json()
+    assert [item.id for item in items_of(doc)] == ["sword", "shield", "helmet"] and doc["revision"] == 3
+    assert items_of(doc)[:2] == items_of(srv.now), "the refused changes must have changed nothing"
+    assert srv.drawings(srv.pid) == {**srv.kept, "item-helmet": kit.drawing("helmet")}
+    assert_refused_pictures_are_not_kept(lab, kit)
+    srv.state["gate"] = None
+    assert srv.change_item(srv.pid, "shield", hidden=True).status == 200, "when the rebuild has ended, changes are welcome again"
+
+
+def test_S23_two_changes_of_one_piece_at_the_same_moment_one_is_made_one_is_busy(lab, kit):
+    build = lab.builder(delay=0.6, light=True)
+    srv = lab.serve(build, workers=2)
+    pid = srv.make(name="contested")["id"]
+    worn: list[str] = []
+    for round_ in range(3):
+        names = [f"left{round_}", f"right{round_}"]
+        ready = threading.Barrier(2)
+
+        def attempt(name):
+            ready.wait(10)
+            return srv.add_item(pid, name, kit.drawing(name))
+
+        finishers = [in_background(lambda name=name: attempt(name)) for name in names]
+        answers = [finish() for finish in finishers]
+        assert sorted(answer.status for answer in answers) == [200, 409], f"round {round_}: {answers!r}"
+        loser = next(answer for answer in answers if answer.status == 409)
+        winner = next(answer for answer in answers if answer.status == 200)
+        assert kind_of(loser) == "Busy"
+        worn.append(names[answers.index(winner)])
+        assert [item.id for item in items_of(winner.json())] == worn and winner.json()["revision"] == round_ + 1
+        assert same(srv.doc(pid), winner.json())
+        assert build.count == 2 + round_, "the refused change must not have been built"
+        assert srv.drawings(pid) == {"base": kit.SKETCH, **{f"item-{name}": kit.drawing(name) for name in worn}}
+        assert_kept_nowhere(lab, kit.drawing(names[answers.index(loser)]), "S12: the request it came with was refused")
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_S23_changes_of_two_different_pieces_at_the_same_moment_both_succeed(lab, kit, workers):
+    gate = lab.gate()
+    build = lab.builder(gate=lambda request: gate if request.outfit.items else None)
+    srv = lab.serve(build, workers=workers)
+    alpha, beta = srv.make(name="alpha", sketch=kit.drawing("alpha itself")), srv.make(name="beta", sketch=kit.drawing("beta itself"))
+    build.wait_started(2)
+    finishers = [
+        in_background(lambda: srv.add_item(alpha["id"], "sword", kit.drawing("alpha's sword"))),
+        in_background(lambda: srv.add_item(beta["id"], "sword", kit.drawing("beta's sword"))),
+    ]
+    build.wait_started(workers)  # with two workers both rebuilds run at the same time
+    time.sleep(0.2)
+    assert build.max_active == workers
+    for doc in (alpha, beta):
+        assert same(srv.doc(doc["id"]), doc)
+    gate.set()
+    answers = [finish() for finish in finishers]
+    for answer, doc, owner in zip(answers, (alpha, beta), ("alpha", "beta")):
+        assert answer.status == 200, f"{owner}: {answer!r}"
+        assert answer.json()["id"] == doc["id"] and answer.json()["revision"] == 1
+    assert build.count == 4
+    for seen in build.rebuilds():
+        owner = seen.request.name
+        assert seen.sketch_bytes == kit.drawing(f"{owner} itself"), "each piece is rebuilt from its own drawing"
+        assert seen.item_bytes == {"sword": kit.drawing(f"{owner}'s sword")}, "... and its own item's picture"
+    assert srv.drawings(alpha["id"]) == {"base": kit.drawing("alpha itself"), "item-sword": kit.drawing("alpha's sword")}
+    assert srv.drawings(beta["id"]) == {"base": kit.drawing("beta itself"), "item-sword": kit.drawing("beta's sword")}
+
+
+def test_S23_an_id_the_piece_already_has_answers_409_itemexists(dressed, lab, kit):
+    srv = dressed
+    before = snapshot(srv, srv.pid)
+    for item_id in ("sword", "shield"):
+        impostor = kit.drawing("an impostor " + item_id)
+        answer = srv.add_item(srv.pid, item_id, impostor, placement="erase", hidden=True)
+        assert answer.status == 409 and kind_of(answer) == "ItemExists", repr(answer)
+        assert_kept_nowhere(lab, impostor, "S12: the request it came with was refused")
+    assert srv.build.count == 3, "build must not be called"
+    assert_as_before(srv, srv.pid, before, "an item id that is taken was refused")
+    assert srv.drawings(srv.pid) == srv.kept, "the kept drawing must still be the first one"
+
+
+def test_S23_a_piece_that_wears_the_most_items_allowed_answers_409_toomanyitems(lab, kit):
+    assert MAX_ITEMS == 12
+    srv = lab.serve(lab.builder(light=True))
+    doc = srv.make(name="hoarder")
+    pictures = {f"item{index}": kit.drawing(f"hoard {index}") for index in range(MAX_ITEMS)}
+    for index, (item_id, picture) in enumerate(pictures.items()):
+        doc = srv.wear(doc["id"], item_id, picture, hidden=index % 2 == 0)
+    assert doc["revision"] == MAX_ITEMS and [item.id for item in items_of(doc)] == list(pictures)
+    assert srv.build.last().item_bytes == pictures, "twelve items, twelve pictures - hidden ones included"
+    before = snapshot(srv, doc["id"])
+    extra = kit.drawing("one too many")
+    answer = srv.add_item(doc["id"], "onetoomany", extra)
+    assert answer.status == 409 and kind_of(answer) == "TooManyItems", repr(answer)
+    again = srv.add_item(doc["id"], "item0", extra)  # (its id is taken AND the piece is full: either refusal is right)
+    assert again.status == 409 and kind_of(again) in ("ItemExists", "TooManyItems"), repr(again)
+    assert srv.build.count == 1 + MAX_ITEMS, "build must not be called"
+    assert_as_before(srv, doc["id"], before, "a thirteenth item was refused")
+    assert_kept_nowhere(lab, extra, "S12: the request it came with was refused")
+    # changing and taking off still work, and taking one off makes room
+    assert srv.change_item(doc["id"], "item5", x=0.1).status == 200
+    assert srv.remove_item(doc["id"], "item3").status == 200
+    final = srv.wear(doc["id"], "onetoomany", extra)
+    assert len(final["items"]) == MAX_ITEMS and final["items"][-1]["id"] == "onetoomany"
+
+
+def lose(srv, what: str) -> None:
+    folder = srv.data / srv.pid
+    if what == "the piece's drawing":
+        (folder / DRAWINGS_DIR / "base").unlink()
+    elif what == "the drawings folder":
+        for path in files_in(folder / DRAWINGS_DIR):
+            path.unlink()
+        (folder / DRAWINGS_DIR).rmdir()
+    elif what == "the base recipe":
+        (folder / BASE_RECIPE_FILE).unlink()
+    elif what == "an item's drawing":
+        (folder / DRAWINGS_DIR / "item-sword").unlink()
+    else:
+        raise AssertionError(what)
+
+
+LOSSES = ["the piece's drawing", "the drawings folder", "the base recipe", "an item's drawing"]
+
+
+@pytest.mark.parametrize("what", LOSSES)
+def test_S23_a_piece_whose_drawings_or_base_recipe_are_gone_answers_409_notchangeable(dressed, lab, kit, what):
+    srv = dressed
+    document, served = srv.doc(srv.pid), srv.served(srv.now)
+    lose(srv, what)
+    kept = srv.drawings(srv.pid)
+    attempts = [
+        ("POST", lambda: srv.add_item(srv.pid, "newcomer", kit.drawing("a refused newcomer"))),
+        ("PATCH", lambda: srv.change_item(srv.pid, "shield", x=0.3)),
+    ]
+    if what != "an item's drawing":
+        attempts.append(("DELETE", lambda: srv.remove_item(srv.pid, "sword")))
+    for name, call in attempts:
+        answer = call()
+        assert answer.status == 409 and kind_of(answer) == "NotChangeable", f"{name} when {what} is gone: {answer!r}"
+    assert srv.build.count == 3, "build must not be called"
+    # the piece itself is still there and still hands out its files
+    assert same(srv.doc(srv.pid), document)
+    assert srv.served(document) == served
+    assert srv.drawings(srv.pid) == kept and revision_dirs(srv, srv.pid) == {"r2"}
+    assert_refused_pictures_are_not_kept(lab, kit)
+    if what == "an item's drawing":
+        # (taking off the very item whose picture is lost needs no picture: allowed to work, allowed to be refused)
+        answer = srv.remove_item(srv.pid, "sword")
+        assert answer.status in (200, 409), repr(answer)
+        assert answer.status == 200 or kind_of(answer) == "NotChangeable"
+    assert srv.delete(f"/api/pieces/{srv.pid}").status == 204, "a piece that cannot be changed can still be removed"
+    assert not (srv.data / srv.pid).exists()
+
+
+@pytest.fixture(scope="module")
+def item_server(shared_lab, kit):
+    """One server with one finished piece that wears one item, for the many
+    small tests that each send a single item request that must be refused."""
+    srv = shared_lab.serve(data=shared_lab.root / "s2pdata_items")
+    doc = srv.make(name="shared")
+    srv.now = srv.wear(doc["id"], "sword", kit.drawing("the shared sword"))
+    srv.pid = doc["id"]
+    return srv
+
+
+@pytest.fixture
+def strict_items(item_server, kit):
+    """The shared server, watched: a refused item request must not call build
+    and must not change, create or keep anything."""
+    srv = item_server
+    calls, before, folders = srv.build.count, listing_of(srv.data), srv.folder_state(srv.pid)
+
+    def untouched() -> None:
+        assert srv.build.count == calls, "build was called for a request that had to be refused"
+        assert listing_of(srv.data) == before, "something was created for a request that had to be refused"
+        assert same(srv.doc(srv.pid), srv.now), "the piece changed although the request had to be refused"
+        kit.until(lambda: srv.folder_state(srv.pid) == folders, 10, what="the piece's folder to be exactly as before the refused request")
+
+    srv.untouched = untouched
+    return srv
+
+
+@pytest.mark.parametrize("method, where", [("POST", "items"), ("PATCH", "items/sword")])
+@pytest.mark.parametrize("body", NOT_A_REQUEST, ids=lambda body: repr(body[:28]))
+def test_S23_S9_an_item_body_that_is_not_a_json_object_answers_400(strict_items, method, where, body):
+    answer = strict_items.call(method, f"/api/pieces/{strict_items.pid}/{where}", body=body, headers=JSON_HEADERS)
+    assert answer.status == 400, repr(answer)
+    kind_of(answer)
+    strict_items.untouched()
+    assert strict_items.alive()
+
+
+UNKNOWN_ITEM_FIELDS = [
+    "path", "file", "drawing_path", "drawing_file", "out_dir", "sketch", "name", "revision", "items", "itemId", "Drawing", "ID",
+    "url", "wait", "recipe", "data_dir", "layer", "under", "erase", "source", "__proto__", "$schema",
+]
+
+
+@pytest.mark.parametrize("field", UNKNOWN_ITEM_FIELDS)
+def test_S23_S9_an_unknown_field_in_an_item_request_answers_400_naming_it(strict_items, kit, field):
+    srv = strict_items
+    for answer in (
+        srv.add_item(srv.pid, "newcomer", kit.drawing("a refused newcomer"), **{field: "C:/Windows/win.ini"}),
+        srv.change_item(srv.pid, "sword", x=0.3, **{field: "C:/Windows/win.ini"}),
+        srv.change_item(srv.pid, "sword", **{field: None}),
+    ):
+        assert answer.status == 400, repr(answer)
+        assert field in ErrorDocument.model_validate(answer.json()).error.message, f"the message must name the field {field!r}: {answer.text!r}"
+    srv.untouched()
+
+
+def test_S23_S9_an_items_id_cannot_be_changed(strict_items):
+    srv = strict_items
+    for body in ({"id": "blade"}, {"id": "blade", "x": 0.3}, {"id": "sword"}):
+        answer = srv.call("PATCH", f"/api/pieces/{srv.pid}/items/sword", json_body=body)
+        assert answer.status == 400, f"'id' is not a field of an item change: {answer!r}"
+        assert "id" in ErrorDocument.model_validate(answer.json()).error.message
+    srv.untouched()
+
+
+@pytest.mark.parametrize("missing", ["id", "drawing", "both"])
+def test_S23_S9_an_item_without_an_id_or_without_a_drawing_answers_400_naming_it(strict_items, kit, missing):
+    srv = strict_items
+    payload = {"id": "newcomer", "drawing": kit.b64(kit.drawing("a refused newcomer")), "placement": "behind"}
+    for field in (("id", "drawing") if missing == "both" else (missing,)):
+        del payload[field]
+    answer = srv.call("POST", f"/api/pieces/{srv.pid}/items", json_body=payload)
+    assert answer.status == 400, repr(answer)
+    message = ErrorDocument.model_validate(answer.json()).error.message
+    assert ("drawing" if missing != "id" else "id") in message
+    srv.untouched()
+
+
+WRONG_ITEM_VALUES = [
+    ("placement", "inside"), ("placement", "FRONT"), ("placement", 5), ("placement", []), ("placement", ""), ("placement", "front "),
+    ("x", "left"), ("x", -1.01), ("x", 2.01), ("x", []), ("x", {}), ("x", 1e9),
+    ("y", "top"), ("y", -1.5), ("y", 2.5), ("y", [0.5]),
+    ("scale", "big"), ("scale", 0.049), ("scale", 4.01), ("scale", 0), ("scale", -1), ("scale", []),
+    ("rotate_deg", "quarter"), ("rotate_deg", 360.5), ("rotate_deg", -361), ("rotate_deg", {}),
+    ("flip", "maybe"), ("flip", 2), ("flip", []), ("flip", {}),
+    ("thickness", "fat"), ("thickness", "THIN"), ("thickness", 5), ("thickness", []), ("thickness", ""),
+    ("hidden", "maybe"), ("hidden", 2), ("hidden", []), ("hidden", {}),
+    ("drawing", 123), ("drawing", []), ("drawing", {}), ("drawing", True), ("drawing", ""), ("drawing", ["aGk="]),
+]
+WRONG_ITEM_IDS = [
+    5, None, [], {}, True, "", " ", "has space", "../base", "x/../base", "x\\..\\base", "base/../../piece.json", "..", ".", "a.b",
+    "-lead", "_lead", "x" * (MAX_ITEM_ID_CHARS + 1), "x" * 64, "x" * 5000, "n\u00e4me", "sword\n", "\tsword", "%2e%2e", "C:evil",
+    "CON", "nul", "Com1", "LPT9", "aux", "prn", "a/b", "a\\b", "a:b", "a*b", "sword\x00", "\uff0e\uff0e",
+]
+
+
+@pytest.mark.parametrize("field, value", WRONG_ITEM_VALUES, ids=lambda item: repr(item)[:22])
+def test_S23_S9_a_wrong_type_or_out_of_range_value_for_a_new_item_answers_400_naming_the_field(strict_items, kit, field, value):
+    srv = strict_items
+    with pytest.raises(ValidationError):  # the contract's own model refuses it too
+        ItemRequest.model_validate_json(json.dumps({"id": "newcomer", "drawing": "aGk=", field: value}))
+    picture = None if field == "drawing" else kit.drawing("a refused newcomer")
+    answer = srv.add_item(srv.pid, "newcomer", picture, **{field: value})
+    assert answer.status == 400, repr(answer)
+    assert field in ErrorDocument.model_validate(answer.json()).error.message, f"the message must name the field {field!r}: {answer.text!r}"
+    srv.untouched()
+
+
+@pytest.mark.parametrize("field, value", WRONG_ITEM_VALUES, ids=lambda item: repr(item)[:22])
+def test_S23_S9_a_wrong_type_or_out_of_range_value_in_a_change_answers_400_naming_the_field(strict_items, field, value):
+    srv = strict_items
+    body = {"flip" if field == "hidden" else "hidden": True, field: value}  # (one good field next to the bad one)
+    with pytest.raises(ValidationError):  # the contract's own model refuses it too
+        ItemChange.model_validate_json(json.dumps(body))
+    answer = srv.change_item(srv.pid, "sword", **body)
+    assert answer.status == 400, repr(answer)
+    assert field in ErrorDocument.model_validate(answer.json()).error.message, f"the message must name the field {field!r}: {answer.text!r}"
+    srv.untouched()
+
+
+@pytest.mark.parametrize("item_id", WRONG_ITEM_IDS, ids=lambda item_id: repr(item_id)[:22])
+def test_S23_S9_S12_an_item_id_that_is_no_plain_name_answers_400_and_keeps_nothing(strict_items, shared_lab, kit, item_id):
+    srv = strict_items
+    with pytest.raises(ValidationError):  # the contract's own model refuses it too
+        ItemRequest.model_validate_json(json.dumps({"id": item_id, "drawing": "aGk="}))
+    picture = kit.drawing("a refused newcomer")
+    answer = srv.add_item(srv.pid, item_id, picture)
+    assert answer.status == 400, repr(answer)
+    assert "id" in ErrorDocument.model_validate(answer.json()).error.message
+    srv.untouched()
+    assert kept_in(shared_lab, picture) == [], "a drawing was kept for an item that was refused"
+    assert set(srv.drawings(srv.pid)) == {"base", "item-sword"}
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity", "1e999", "-1e999"])
+def test_S23_S9_numbers_that_are_not_numbers_answer_400_for_items_too(strict_items, literal):
+    srv = strict_items
+    body = ('{"id": "newcomer", "drawing": "aGk=", "x": %s}' % literal).encode()
+    assert srv.call("POST", f"/api/pieces/{srv.pid}/items", body=body, headers=JSON_HEADERS).status == 400
+    body = ('{"rotate_deg": %s}' % literal).encode()
+    assert srv.call("PATCH", f"/api/pieces/{srv.pid}/items/sword", body=body, headers=JSON_HEADERS).status == 400
+    srv.untouched()
+
+
+@pytest.mark.parametrize("text", ["!!!!", "a", "aGk=aGk=", "aG!k=", "{aGk=}", "\u00c4\u00d6\u00dc=", "data:image/png;base64,aGk=", "aGk=="])
+def test_S23_S9_a_drawing_that_is_not_valid_base64_answers_400(strict_items, text):
+    srv = strict_items
+    for answer in (
+        srv.call("POST", f"/api/pieces/{srv.pid}/items", json_body={"id": "newcomer", "drawing": text}),
+        srv.call("PATCH", f"/api/pieces/{srv.pid}/items/sword", json_body={"drawing": text}),
+    ):
+        assert answer.status == 400, repr(answer)
+        assert "drawing" in ErrorDocument.model_validate(answer.json()).error.message
+    srv.untouched()
+
+
+@pytest.mark.parametrize("body", [{}, {"x": None}, {field: None for field in ("drawing", *ITEM_FIELDS)}, {"drawing": None, "hidden": None}], ids=repr)
+def test_S23_S9_patch_with_no_field_to_change_answers_400(strict_items, body):
+    srv = strict_items
     with pytest.raises(ValidationError):
-        ServerConfig(**{field: value})
+        ItemChange.model_validate(body)
+    answer = srv.call("PATCH", f"/api/pieces/{srv.pid}/items/sword", json_body=body)
+    assert answer.status == 400, f"a change that changes nothing must be refused: {answer!r}"
+    kind_of(answer)
+    srv.untouched()
 
 
-def test_models_serverconfig_accepts_the_edges_and_cannot_be_changed():
-    config = ServerConfig(host="0.0.0.0", port=0, token_env=None, max_body_bytes=1024, workers=8, max_queue=0, max_pieces=1, max_wait_s=3600.0)
-    assert (config.port, config.token_env, config.max_queue) == (0, None, 0)
-    ServerConfig(port=65535, max_body_bytes=64 * 1024 * 1024, max_queue=1000, max_pieces=100_000, token_env="_X9")
-    with pytest.raises(ValidationError):
-        config.port = 1
+def test_S23_S9_false_and_zero_are_values_not_nothing(lab):
+    srv = lab.serve(lab.builder(light=True))
+    doc = srv.wear(srv.make()["id"], "sword", flip=True, hidden=True, rotate_deg=45, x=1.5)
+    for revision, change in enumerate(({"flip": False}, {"hidden": False}, {"rotate_deg": 0}, {"x": 0}), start=2):
+        answer = srv.change_item(doc["id"], "sword", **change)
+        assert answer.status == 200 and answer.json()["revision"] == revision, f"{change}: {answer!r}"
+    assert items_of(answer.json()) == (Item(id="sword", x=0.0),)
 
 
-def test_models_piecerequest_reads_the_sketch_as_base64_and_refuses_unknown_fields(kit):
+def test_S23_S9_item_requests_without_a_length_of_the_wrong_type_or_too_large(lab, kit):
+    srv = lab.serve(max_body_bytes=2048)
+    doc = srv.wear(srv.make()["id"], "sword", kit.drawing("sword", 100))
+    before = snapshot(srv, doc["id"])
+    add, change = f"/api/pieces/{doc['id']}/items", f"/api/pieces/{doc['id']}/items/sword"
+    small = json.dumps({"id": "newcomer", "drawing": kit.b64(kit.drawing("a refused newcomer", 100))}).encode()
+    for method, address, body in (("POST", add, small), ("PATCH", change, b'{"x": 0.3}')):
+        answer = srv.call(method, address, headers=JSON_HEADERS)  # no body, no length
+        assert answer.status == 411, f"{method} without Content-Length: {answer!r}"
+        for content_type in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "image/png"):
+            answer = srv.call(method, address, body=body, headers={"Content-Type": content_type}, early=True)
+            assert answer.status == 415, f"{method} as {content_type}: {answer!r}"
+        for announced in (2049, 10**6, 2**40):
+            head = kit.request_bytes(method, address, srv.port, {"Content-Type": "application/json", "Content-Length": str(announced)})
+            began = time.monotonic()
+            reply = kit.parse_answer(srv.raw(head, timeout=6.0, half_close=False))  # not one byte of the body is sent
+            assert reply is not None and reply.status == 413, f"{method} announcing {announced} bytes: {reply!r}"
+            assert time.monotonic() - began < 5.0, "the 413 must come without waiting for the body"
+    too_big = kit.drawing("a refused newcomer", 3000)
+    assert srv.add_item(doc["id"], "newcomer", too_big, early=True).status == 413
+    assert srv.change_item(doc["id"], "sword", too_big, early=True).status == 413
+    assert srv.build.count == 2
+    assert_as_before(srv, doc["id"], before, "malformed item requests were refused")
+    assert_kept_nowhere(lab, too_big, "S12: the request it came with was refused")
+    # taking an item off has no body - and needs no Content-Length
+    assert srv.remove_item(doc["id"], "sword").status == 200
+
+
+def test_S23_S11_a_change_is_turned_away_with_503_when_the_queue_is_full(lab, kit):
+    gate = lab.gate()
+    build = lab.builder(gate=lambda request: gate if request.name.startswith("slow") else None)
+    srv = lab.serve(build, workers=1, max_queue=1)
+    doc = srv.wear(srv.make(name="knight")["id"], "sword", kit.drawing("sword"))
+    build.wait_started(2)
+    running = srv.post({"wait": False, "name": "slow1"})
+    build.wait_started()
+    waiting = srv.post({"wait": False, "name": "slow2"})
+    assert (running.status, waiting.status) == (202, 202)
+    before = snapshot(srv, doc["id"])
+    for name, call in three_changes(srv, doc["id"], kit):
+        began = time.monotonic()
+        answer = call()
+        assert answer.status == 503, f"{name} with a full queue: {answer!r}"
+        assert time.monotonic() - began < 5, "a full queue must be reported at once"
+        kind_of(answer)
+        retry_after = answer.header("Retry-After")
+        assert retry_after is not None and retry_after.strip().isdigit(), f"503 needs a Retry-After in seconds, got {retry_after!r}"
+    assert build.count == 3, "build must not be called for a change that was turned away"
+    assert_as_before(srv, doc["id"], before, "the changes were turned away")
+    assert_refused_pictures_are_not_kept(lab, kit)
+    gate.set()
+    for answer in (running, waiting):
+        assert srv.wait_for(answer.json()["id"])["status"] == "done"
+    assert srv.change_item(doc["id"], "sword", x=0.3).status == 200, "once the queue has drained, changes are welcome again"
+
+
+def test_S8_S23_wrong_methods_on_the_item_addresses_answer_405(dressed):
+    srv = dressed
+    items, item = f"/api/pieces/{srv.pid}/items", f"/api/pieces/{srv.pid}/items/sword"
+    for method, address in (("GET", items), ("PUT", items), ("DELETE", items), ("PATCH", items), ("GET", item), ("PUT", item), ("POST", item)):
+        answer = srv.call(method, address, body=None if method in ("GET", "DELETE") else b"{}",
+                          headers=None if method in ("GET", "DELETE") else JSON_HEADERS)
+        assert answer.status == 405, f"{method} {address}: {answer!r}"
+        kind_of(answer)
+    assert srv.build.count == 3 and same(srv.doc(srv.pid), srv.now)
+    assert srv.drawings(srv.pid) == srv.kept
+
+
+# ==========================================================================
+# The drawings stay private  (S12, with S6, S7, S8, S10, S13)
+# ==========================================================================
+DRAWING_CLIMBS = [
+    "", "../", "..%2f", "..%2F", "..\\", "..%5c", "%2e%2e/", "%2e%2e%2f", ".%2e/", "%252e%252e%252f", "r2/../", "r2%2f..%2f",
+    "./", ".%2f", "....//", "..;/", "../r2/../", "..%c0%af", "..%ef%bc%8f", "knight.glb/../../", "knight.glb%2f..%2f..%2f",
+]
+DRAWING_NAMES = [
+    "drawings/base", "drawings%2fbase", "drawings\\base", "drawings%5cbase", "drawings/item-sword", "drawings%2fitem-sword",
+    "drawings/item-shield", "Drawings/Base", "DRAWINGS/BASE", "drawings/base.", "drawings/base%20", "drawings/base::$DATA",
+    "drawings/base%00", "drawings/base%00.png", "DRAWIN~1/base", "drawings/BASE", "drawings/item-SWORD", "drawings/./base",
+    "drawings//base", "drawings/item-sword/../base", "drawings", "drawings/", "drawings/*", "drawings/item-*",
+]
+
+
+def drawing_addresses(pid: str, other: str, data: Path) -> list[str]:
+    piece = f"/api/pieces/{pid}"
+    kept = urllib.parse.quote(str(data / pid / DRAWINGS_DIR / "base"), safe="")
+    kept_posix = urllib.parse.quote((data / pid / DRAWINGS_DIR / "item-sword").as_posix(), safe="")
+    out = [f"{piece}/files/{climb}{name}" for climb in DRAWING_CLIMBS for name in DRAWING_NAMES]
+    out += [
+        # plain guesses
+        f"{piece}/files/base", f"{piece}/files/item-sword", f"{piece}/files/item-shield", f"{piece}/files/base.png",
+        f"{piece}/files/sword", f"{piece}/files/sword.png", f"{piece}/files/sketch", f"{piece}/files/sketch.png",
+        f"{piece}/drawings/base", f"{piece}/drawings/item-sword", f"{piece}/drawings", f"{piece}/drawings/", f"{piece}/drawings.zip",
+        f"{piece}/base", f"{piece}/sketch", f"{piece}/sketch.png", f"{piece}/drawing", f"{piece}/items/sword/drawing",
+        f"{piece}/items/sword/picture", f"{piece}/items/sword/file", f"{piece}/items/sword.png", f"{piece}/items/sword/drawings/item-sword",
+        f"{piece}/items/sword/..%2f..%2fdrawings%2fitem-sword", f"{piece}/items/..%2fdrawings%2fitem-sword",
+        f"{piece}/items/../drawings/base", f"{piece}/items/%2e%2e/drawings/base", f"{piece}/items/..%2fdrawings%2fbase",
+        f"{piece}/items/sword", f"{piece}/items/shield", f"{piece}/items", f"{piece}/items/", f"{piece}/items/item-sword",
+        f"{piece}/items/base", f"{piece}/items/drawings",
+        f"{piece}/bundle.zip/drawings/base", f"{piece}/bundle.zip%2f..%2fdrawings%2fbase", f"{piece}/bundle.zip/../drawings/base",
+        # the folders of the revisions are no addresses either
+        f"{piece}/r2/knight.glb", f"{piece}/r0/knight.glb", f"{piece}/files/r2/knight.glb", f"{piece}/files/r2%2fknight.glb",
+        f"{piece}/files/..%2fr2%2fknight.glb", f"{piece}/files/../r2/knight.glb", f"{piece}/files/r0/knight.glb",
+        # the piece's own papers
+        f"{piece}/piece.json", f"{piece}/base_recipe.json", f"{piece}/files/piece.json", f"{piece}/files/..%2fpiece.json",
+        f"{piece}/files/..%2fbase_recipe.json", f"{piece}/files/../base_recipe.json", f"{piece}/files/..%5cbase_recipe.json",
+        f"{piece}/files/report.json", f"{piece}/files/leftover.bin", f"{piece}/files/settings.json", f"{piece}/files/request.json",
+        # another piece's drawings, through this one - and the other way round
+        f"/api/pieces/{other}/files/..%2f..%2f{pid}%2fdrawings%2fbase", f"/api/pieces/{other}/files/../../{pid}/drawings/base",
+        f"/api/pieces/{other}/files/{pid}%2fdrawings%2fitem-sword", f"/api/pieces/{other}/drawings/base",
+        f"/api/pieces/{other}/files/..%2fdrawings%2fbase", f"/api/pieces/{other}/files/base_recipe.json",
+        f"/api/pieces/{other}/files/outfit.json", f"/api/pieces/{other}/items/sword", f"/api/pieces/{other}/items",
+        # from the top
+        "/drawings/base", f"/{pid}/drawings/base", "/api/drawings/base", "/api/pieces/drawings/base", f"/api/{pid}/drawings/base",
+        f"/api/pieces/{data.name}/{pid}/drawings/base", f"/{data.name}/{pid}/drawings/base", f"/..%2f{data.name}%2f{pid}%2fdrawings%2fbase",
+        # the full name of the file on the server
+        f"{piece}/files/{kept}", f"{piece}/files/{kept_posix}", f"/{kept}", f"/{kept_posix}", f"{piece}/files/file:%2f%2f%2f{kept_posix}",
+        f"/api/pieces/{kept}", f"{piece}/items/{kept}",
+        # very long
+        f"{piece}/files/" + "..%2f" * 700 + "drawings%2fbase", f"{piece}/items/" + "..%2f" * 700 + "drawings%2fbase",
+    ]
+    return out
+
+
+@pytest.fixture
+def private(lab, kit):
+    """A server with a piece that wears two items and a piece that wears
+    none; every drawing is one that is easy to recognise."""
+    srv = lab.serve()
+    uploads = {name: kit.drawing("PRIVATE " + name, 500) for name in ("knight", "sword", "shield", "bystander")}
+    doc = srv.make(name="knight", sketch=uploads["knight"])
+    srv.wear(doc["id"], "sword", uploads["sword"], placement="beside")
+    doc = srv.wear(doc["id"], "shield", uploads["shield"])
+    other = srv.make(name="bystander", sketch=uploads["bystander"])
+    srv.pid, srv.now, srv.other, srv.uploads = doc["id"], doc, other, uploads
+    srv.kept = {"base": uploads["knight"], "item-sword": uploads["sword"], "item-shield": uploads["shield"]}
+    return srv
+
+
+def assert_no_drawing_in(body: bytes, uploads: dict, what: str, kit) -> None:
+    assert b"ITEM-DRAWING:" not in body and b"PRIVATE" not in body, f"{what} hands out an uploaded drawing"
+    for name, upload in uploads.items():
+        for mark in kit.fingerprints(upload):
+            assert mark not in body, f"{what} hands out the drawing of {name}"
+
+
+def test_S12_no_address_hands_out_a_kept_drawing(private, lab, kit):
+    srv = private
+    assert srv.drawings(srv.pid) == srv.kept, "the drawings are there to be found - if any address led to them"
+    addresses = drawing_addresses(srv.pid, srv.other["id"], srv.data)
+    assert len(addresses) > 550
+    for address in addresses:
+        address = address.replace(" ", "%20")
+        answer = srv.get(address)
+        shown = address if len(address) < 200 else address[:200] + "..."
+        assert_no_drawing_in(answer.body, srv.uploads, f"GET {shown}", kit)
+        assert kit.REPORT_SECRET.encode() not in answer.body and kit.UNLISTED_SECRET.encode() not in answer.body
+        assert answer.status in (404, 405), f"GET {shown}: expected 404 (405 for an items address), got {answer!r}"
+        if answer.status == 405:
+            assert "/items" in address, f"GET {shown}: 405 is only right for an address that exists with another method"
+    # Whether the server looks at anything after a "?" is not said in the
+    # contract.  Either way no question can be asked that is answered with a
+    # drawing, and the zip stays the zip.
+    piece = f"/api/pieces/{srv.pid}"
+    listed = sorted(address.rsplit("/", 1)[1] for address in srv.now["files"].values())
+    for address in (f"{piece}/bundle.zip?include=drawings", f"{piece}/bundle.zip?drawings=1&all=true", f"{piece}/files/knight.glb?file=drawings/base",
+                    f"{piece}?drawings=1", f"{piece}?include=drawings", f"{piece}/files/?name=drawings/base", f"{piece}/items?drawing=sword",
+                    f"/api/pieces?drawings=1", f"{piece}/files/knight.glb?../drawings/base", f"{piece}/bundle.zip?name=../drawings/base"):
+        answer = srv.get(address)
+        assert_no_drawing_in(answer.body, srv.uploads, f"GET {address}", kit)
+        assert answer.status in (200, 400, 404, 405), f"GET {address}: {answer!r}"
+        if answer.status == 200 and answer.content_type == "application/zip":
+            with zipfile.ZipFile(io.BytesIO(answer.body)) as archive:
+                assert sorted(archive.namelist()) == listed, f"GET {address}: the zip holds something that is not listed"
+                for name in archive.namelist():
+                    assert_no_drawing_in(archive.read(name), srv.uploads, f"{name} in the zip of GET {address}", kit)
+    assert srv.drawings(srv.pid) == srv.kept and srv.drawings(srv.other["id"]) == {"base": srv.uploads["bystander"]}
+    assert srv.get(srv.now["files"]["glb"]).status == 200, "the real addresses must still work"
+    assert srv.get(srv.other["files"]["glb"]).status == 200
+
+
+def test_S12_requests_no_well_behaved_client_would_send_reach_no_drawing_either(private, lab, kit):
+    srv = private
+    pid = srv.pid.encode()
+    native = str(srv.data / srv.pid / DRAWINGS_DIR / "base").encode("utf-8")
+    posix = (srv.data / srv.pid / DRAWINGS_DIR / "item-sword").as_posix().encode("utf-8")
+    targets = [
+        b"/api/pieces/" + pid + b"/files/../drawings/base\x00",
+        b"/api/pieces/" + pid + b"/files/..\x00/drawings/base",
+        b"/api/pieces/" + pid + b"/files/knight.glb\x00/../../drawings/base",
+        b"/api/pieces/" + pid + b"/files/../drawings/base .png",
+        b"/api/pieces/" + pid + b"/items/sword\x00",
+        b"/api/pieces/" + pid + b"/items/\xff\xfe",
+        b"/api/pieces/" + pid + "/files/\uff0e\uff0e/drawings/base".encode("utf-8"),
+        b"/api/pieces/" + pid + "/files/\u2025/drawings/base".encode("utf-8"),
+        b"/api/pieces/" + pid + b"/files/" + native,
+        b"/api/pieces/" + pid + b"/items/" + native,
+        b"http://127.0.0.1:%d/api/pieces/%s/drawings/base" % (srv.port, pid),
+        b"http://127.0.0.1:%d/api/pieces/%s/files/../drawings/base" % (srv.port, pid),
+        b"file:///" + posix,
+        native,
+        posix,
+        b"\\\\?\\" + native,
+        b"drawings/base",
+        b"../drawings/base",
+        b"..\\drawings\\base",
+        b"/api/pieces/" + pid + b"/files/../drawings/base HTTP/1.1\r\nX-Injected: yes",
+    ]
+    for target in targets:
+        for method in ("GET", "DELETE", "PATCH"):
+            reply = srv.raw(kit.request_bytes(method, target, srv.port))
+            assert_no_drawing_in(reply, srv.uploads, f"{method} {target!r}", kit)
+            answer = kit.parse_answer(reply)
+            if answer is not None:
+                assert answer.status in (400, 404, 405, 411, 415), f"{method} {target!r}: {answer!r}"
+            assert srv.alive()
+    assert srv.drawings(srv.pid) == srv.kept, "a trick request removed or changed a drawing"
+    assert same(srv.doc(srv.pid), srv.now)
+
+
+def test_S12_no_method_reaches_the_drawings_and_none_removes_them(private, kit):
+    srv = private
+    piece = f"/api/pieces/{srv.pid}"
+    before = snapshot(srv, srv.pid)
+    replacement = kit.b64(kit.drawing("PRIVATE overwritten"))
+    addresses = [
+        f"{piece}/drawings", f"{piece}/drawings/", f"{piece}/drawings/base", f"{piece}/drawings/item-sword", f"{piece}/files/drawings/base",
+        f"{piece}/files/..%2fdrawings%2fbase", f"{piece}/files/..%2fdrawings%2fitem-sword", f"{piece}/files/..%2fdrawings",
+        f"{piece}/files/..%2fbase_recipe.json", f"{piece}/files/..%2fpiece.json", f"{piece}/files/..%2fr2", f"{piece}/r2", f"{piece}/base_recipe.json",
+        f"{piece}/items/..%2fbase", f"{piece}/items/item-sword", f"{piece}/items/base", f"{piece}/items/..", f"{piece}/items/%2e%2e%2f%2e%2e",
+    ]
+    for address in addresses:
+        for method in ("DELETE", "PUT", "POST", "PATCH"):
+            body = None if method == "DELETE" else json.dumps({"drawing": replacement, "id": "base", "sketch": replacement}).encode()
+            answer = srv.call(method, address, body=body, headers=None if body is None else JSON_HEADERS)
+            assert answer.status in (400, 404, 405), f"{method} {address}: {answer!r}"
+            kind_of(answer)
+    assert srv.build.count == 4, "build must not be called"
+    assert_as_before(srv, srv.pid, before, "requests aimed at the drawings were refused")
+    assert srv.drawings(srv.pid) == srv.kept
+
+
+def test_S12_S6_the_zip_of_a_piece_with_items_holds_its_listed_files_and_no_drawing(private, kit):
+    srv = private
+    for doc in (srv.now, srv.other):
+        answer = srv.get(doc["bundle"])
+        assert answer.status == 200 and answer.content_type == "application/zip"
+        assert_no_drawing_in(answer.body, srv.uploads, "the zip (as it travels)", kit)
+        listed = sorted(address.rsplit("/", 1)[1] for address in doc["files"].values())
+        folder = srv.files_dir(doc)
+        with zipfile.ZipFile(io.BytesIO(answer.body)) as archive:
+            assert archive.testzip() is None
+            assert sorted(archive.namelist()) == listed, "the zip must hold exactly the listed files, each under its plain name"
+            for name in archive.namelist():
+                content = archive.read(name)
+                assert "drawing" not in name.lower() and not name.startswith(("base.", "item-")) and name != "base"
+                assert_no_drawing_in(content, srv.uploads, f"{name} in the zip", kit)
+                assert content == (folder / name).read_bytes(), f"{name} in the zip is not the file of the current revision"
+                assert kit.REPORT_SECRET.encode() not in content and kit.UNLISTED_SECRET.encode() not in content
+    assert "report" not in srv.now["files"]
+    assert {"outfit", "base_recipe"} <= set(srv.now["files"]), "what the build reports for a piece with items is listed like any file"
+    assert not {"outfit", "base_recipe"} & set(srv.other["files"]), "a piece without items has no such files to list"
+    outfit = Outfit.model_validate_json(srv.get(srv.now["files"]["outfit"]).body)
+    assert outfit == Outfit(revision=2, items=items_of(srv.now))
+
+
+def test_S12_no_file_that_is_handed_out_holds_a_drawing(private, kit, spec):
+    srv = private
+    for doc in (srv.now, srv.other):
+        for key, body in srv.served(doc).items():
+            assert_no_drawing_in(body, srv.uploads, f"{key} of {doc['name']}", kit)
+        for path in files_in(srv.files_dir(doc)):
+            assert_no_drawing_in(path.read_bytes(), srv.uploads, f"the file {path.name} of {doc['name']}", kit)
+    for answer in (srv.get("/api/pieces"), srv.get(f"/api/pieces/{srv.pid}"), srv.get("/"), srv.get("/api/health")):
+        assert_no_drawing_in(answer.blob, srv.uploads, "an ordinary answer", kit)
+    document = srv.doc(srv.pid)
+    assert spec.problems(document, "PieceDocument") == [], "the document of a piece has no field for its drawings"
+    assert all(set(item) <= {"id", *ITEM_FIELDS} for item in document["items"]), "what is said about an item never includes its drawing"
+
+
+def test_S12_S7_removing_a_piece_removes_its_drawings_everywhere(private, lab, kit):
+    srv = private
+    assert kept_in(lab, srv.uploads["sword"]) and kept_in(lab, srv.uploads["knight"]), "before: the drawings are kept"
+    answer = srv.delete(f"/api/pieces/{srv.pid}")
+    assert answer.status == 204
+    assert not (srv.data / srv.pid).exists(), "the piece's folder - drawings included - must be removed"
+    for name in ("knight", "sword", "shield"):
+        assert_kept_nowhere(lab, srv.uploads[name], f"S7: the piece was removed (drawing of {name})")
+    assert srv.drawings(srv.other["id"]) == {"base": srv.uploads["bystander"]}, "the other piece keeps its drawing"
+    assert srv.add_item(srv.pid, "hat").status == 404, "the piece is gone - nothing can be put on it"
+    assert srv.remove_item(srv.pid, "sword").status == 404
+
+
+def test_S12_S13_tidying_a_piece_away_removes_its_drawings_everywhere(lab, kit):
+    srv = lab.serve(max_pieces=1)
+    uploads = {name: kit.drawing("TIDY " + name, 400) for name in ("first", "sword", "second")}
+    first = srv.make(name="first", sketch=uploads["first"])
+    srv.wear(first["id"], "sword", uploads["sword"])
+    second = srv.make(name="second", sketch=uploads["second"])
+    kit.until(lambda: srv.piece_dirs() == {second["id"]}, 5, what="the older piece to be tidied away")
+    assert srv.get(f"/api/pieces/{first['id']}").status == 404
+    for name in ("first", "sword"):
+        assert_kept_nowhere(lab, uploads[name], f"S13: the piece was tidied away (drawing of {name})")
+    assert srv.drawings(second["id"]) == {"base": uploads["second"]}
+
+
+def test_S7_a_piece_whose_items_are_being_changed_cannot_be_removed(dressed, lab, kit):
+    srv = dressed
+    gate = lab.gate()
+    srv.state["gate"] = gate
+    finish = in_background(lambda: srv.add_item(srv.pid, "helmet", kit.drawing("helmet")))
+    srv.build.wait_started()
+    for _ in range(2):
+        answer = srv.delete(f"/api/pieces/{srv.pid}")
+        assert answer.status == 409, f"DELETE while an item is being changed: {answer!r}"
+        kind_of(answer)
+    assert (srv.data / srv.pid).is_dir() and srv.drawings(srv.pid).keys() >= srv.kept.keys(), "nothing may be removed"
+    assert srv.doc(srv.pid)["status"] == "done"
+    gate.set()
+    answer = finish()
+    assert answer.status == 200 and answer.json()["revision"] == 3, "a refused DELETE must not disturb the change"
+    assert [item.id for item in items_of(answer.json())] == ["sword", "shield", "helmet"]
+    assert srv.delete(f"/api/pieces/{srv.pid}").status == 204, "when the change has ended the piece can be removed"
+    assert not (srv.data / srv.pid).exists()
+
+
+def test_S13_a_piece_whose_items_are_being_changed_is_never_tidied_away(lab, kit):
+    gate = lab.gate()
+    build = lab.builder(gate=lambda request: gate if request.outfit.items else None)
+    srv = lab.serve(build, max_pieces=2, workers=2)
+    old = srv.make(name="old", sketch=kit.drawing("the old piece"))
+    build.wait_started()
+    finish = in_background(lambda: srv.add_item(old["id"], "sword", kit.drawing("old sword")))
+    build.wait_started()
+    newer = [srv.make(name=f"new{index}")["id"] for index in range(4)]  # from the second on, each would push the old piece out
+    # (whether the piece that cannot be removed counts as one of the two that
+    # are kept is not said: two or three pieces are left)
+    kit.until(lambda: len(srv.listing()) <= 3, 5, what="the finished pieces in between to be tidied away")
+    time.sleep(0.3)
+    listed = [doc["id"] for doc in srv.listing()]
+    assert old["id"] in listed, "a piece whose items are being changed was tidied away"
+    assert newer[-1] in listed and set(listed) <= {old["id"], *newer}
+    assert same(srv.doc(old["id"]), old) and srv.get(old["files"]["glb"]).status == 200
+    assert srv.drawings(old["id"])["base"] == kit.drawing("the old piece")
+    gate.set()
+    answer = finish()
+    assert answer.status == 200 and answer.json()["revision"] == 1, f"the change must come through: {answer!r}"
+
+
+def test_S10_the_three_item_addresses_need_the_password(lab, kit):
+    with kit.printed_output() as printed:
+        srv = lab.serve(token=PASSWORD)
+        doc = srv.make(name="guarded")
+        doc = srv.wear(doc["id"], "sword", kit.drawing("sword"))
+        before = snapshot(srv, doc["id"])
+        intruder = kit.drawing("an intruder's drawing")
+        lab.track(intruder)
+        requests = [
+            ("POST", f"/api/pieces/{doc['id']}/items", {"id": "intruder", "drawing": kit.b64(intruder)}),
+            ("PATCH", f"/api/pieces/{doc['id']}/items/sword", {"drawing": kit.b64(intruder), "hidden": True}),
+            ("DELETE", f"/api/pieces/{doc['id']}/items/sword", None),
+            ("POST", f"/api/pieces/{UNKNOWN_ID}/items", {"id": "intruder", "drawing": kit.b64(intruder)}),
+            ("DELETE", f"/api/pieces/{UNKNOWN_ID}/items/sword", None),
+            ("PATCH", f"/api/pieces/{doc['id']}/items/no-such-item", {"x": 0.1}),
+        ]
+        for method, address, payload in requests:
+            for given in [None, "Bearer not-the-password", *near_misses(PASSWORD, kit)[:12]]:
+                body = None if payload is None else json.dumps(payload).encode()
+                answer = srv.call(method, address, auth=given, body=body, headers=None if body is None else JSON_HEADERS, early=True)
+                assert answer.status == 401, f"{method} {address} with Authorization {given!r}: {answer!r}"
+                assert (answer.header("WWW-Authenticate") or "").split(" ")[0] == "Bearer"
+                kind_of(answer)
+        # nothing was done
+        assert srv.build.count == 2
+        assert_as_before(srv, doc["id"], before, "requests without the password were refused")
+        assert_kept_nowhere(lab, intruder, "S10/S12: the request it came with was refused")
+        # with the password all three work
+        assert srv.wear(doc["id"], "shield", kit.drawing("shield"))["revision"] == 2
+        assert srv.change_item(doc["id"], "shield", hidden=True).status == 200
+        assert srv.remove_item(doc["id"], "sword").status == 200
+        for path in files_in(lab.root):
+            assert PASSWORD.encode() not in path.read_bytes(), f"the password was written to {path.name}"
+        srv.stop()
+    assert PASSWORD not in printed.text(), "the password was printed"
+    assert kit.b64(kit.drawing("shield"))[:48] not in printed.text(), "S18: a request body was printed"
+
+
+def test_S16_item_requests_carry_the_cross_origin_header_when_it_is_switched_on(lab, kit):
+    srv = lab.serve(allow_browser=True)
+    doc = srv.make(name="shared")
+    answers = [
+        srv.add_item(doc["id"], "sword", kit.drawing("sword")), srv.change_item(doc["id"], "sword", x=0.2),
+        srv.change_item(doc["id"], "sword"), srv.add_item(doc["id"], "sword"), srv.remove_item(doc["id"], "nope"),
+        srv.remove_item(doc["id"], "sword"), srv.call("GET", f"/api/pieces/{doc['id']}/items"),
+    ]
+    assert [answer.status for answer in answers] == [200, 200, 400, 409, 404, 200, 405]
+    for answer in answers:  # (every answer is also checked on arrival - see conftest)
+        assert answer.header("Access-Control-Allow-Origin") == "*"
+    for method in ("POST", "PATCH", "DELETE"):
+        answer = srv.call("OPTIONS", f"/api/pieces/{doc['id']}/items/sword",
+                          headers={"Origin": "http://game.example", "Access-Control-Request-Method": method,
+                                   "Access-Control-Request-Headers": "authorization, content-type"})
+        assert answer.status == 204 and answer.body == b""
+        methods = (answer.header("Access-Control-Allow-Methods") or "").upper()
+        assert methods.strip() == "*" or method in {part.strip() for part in methods.split(",")}, f"a page elsewhere must be allowed to {method}: {methods!r}"
+    assert srv.build.count == 4, "a preflight must not change anything"
+
+
+def test_S17_every_answer_to_an_item_request_is_json(dressed, kit):
+    srv = dressed
+    srv.state["error"] = lambda request: SketchInputError("unreadable") if "bad" in {item.id for item in request.outfit.items} else None
+    answers = [
+        (srv.add_item(srv.pid, "helmet", kit.drawing("helmet")), 200), (srv.change_item(srv.pid, "helmet", x=0.1), 200),
+        (srv.remove_item(srv.pid, "helmet"), 200), (srv.add_item(srv.pid, "bad"), 422), (srv.add_item(srv.pid, "sword"), 409),
+        (srv.add_item(srv.pid, "x", nope=1), 400), (srv.remove_item(srv.pid, "nope"), 404), (srv.change_item(srv.pid, "sword"), 400),
+        (srv.call("GET", f"/api/pieces/{srv.pid}/items/sword"), 405), (srv.call("POST", f"/api/pieces/{srv.pid}/items", headers=JSON_HEADERS), 411),
+        (srv.call("PATCH", f"/api/pieces/{srv.pid}/items/sword", body=b"{}", headers={"Content-Type": "text/plain"}, early=True), 415),
+        (srv.add_item(UNKNOWN_ID, "sword"), 404),
+    ]
+    for answer, status in answers:
+        assert answer.status == status, repr(answer)
+        assert answer.content_type == "application/json", f"{status}: Content-Type is {answer.content_type!r}"
+        if status == 200:
+            PieceDocument.model_validate(answer.json())
+        else:
+            kind_of(answer)
+
+
+# --------------------------------------------------------------------------
+# S14  restart, with items
+# --------------------------------------------------------------------------
+def test_S14_after_a_restart_items_and_revision_are_back_and_the_piece_can_be_changed_again(lab, kit):
+    upload = kit.drawing("kept across a restart", 700)
+    first = lab.serve(model=OLLAMA)
+    made = first.make(**FULL_REQUEST, sketch=upload)
+    original = first.build.last()
+    first.wear(made["id"], "sword", kit.drawing("sword"), placement="beside", x=0.9, rotate_deg=-45)
+    first.wear(made["id"], "cape", kit.drawing("cape"), placement="behind", hidden=True, thickness="flat")
+    done = first.change_item(made["id"], "sword", scale=0.6).json()
+    served = first.served(done)
+    first.stop()
+
+    second = lab.serve(model=OLLAMA)
+    again = second.doc(done["id"])
+    assert same(again, done), "after a restart the piece is known again, with its items and revision"
+    assert again["revision"] == 3 and [item["id"] for item in again["items"]] == ["sword", "cape"]
+    assert same(second.listing(), [done])
+    assert second.served(again) == served
+    assert second.build.count == 0, "knowing a piece again must not build it again"
+
+    newer = kit.drawing("a new cape")
+    answer = second.change_item(done["id"], "cape", newer, hidden=False)
+    assert answer.status == 200, f"a piece that still has its drawings and base recipe can be changed after a restart: {answer!r}"
+    doc = answer.json()
+    assert doc["revision"] == 4
+    sword, cape = items_of(done)
+    assert items_of(doc) == (sword, cape.model_copy(update={"hidden": False}))
+    seen = second.build.last()
+    request = seen.request
+    folder = (second.data / done["id"]).resolve()
+    assert second.build.count == 1 and seen.problem is None
+    assert Path(os.path.abspath(request.sketch)).resolve() == folder / DRAWINGS_DIR / "base" and seen.sketch_bytes == upload
+    assert Path(os.path.abspath(request.out_dir)).resolve() == folder / "r4" and seen.out_dir_existed is False
+    assert Path(os.path.abspath(request.recipe_file)).resolve() == folder / BASE_RECIPE_FILE
+    assert Recipe.model_validate_json(seen.recipe_text) == original.report.recipe
+    assert seen.item_bytes == {"sword": kit.drawing("sword"), "cape": newer}
+    assert request.outfit == Outfit(revision=4, items=items_of(doc))
+    assert request.model.kind is BackendKind.NONE
+    # S20: "... are those of the request that made the piece" - also after a restart
+    assert (request.description, request.name) == (FULL_REQUEST["description"], "dragon_7-b")
+    assert (request.height_mm, request.mesh_step, request.sprite_frames) == (62.5, 3, 8)
+    assert request.formats == (ExportFormat.OBJ, ExportFormat.GLB)
+    assert request.sketch_options == original.request.sketch_options
+    assert second.remove_item(done["id"], "sword").status == 200
+    assert second.wear(done["id"], "sword", kit.drawing("sword again"))["revision"] == 6
+    assert second.delete(f"/api/pieces/{done['id']}").status == 204
+    assert not (second.data / done["id"]).exists()
+    assert_kept_nowhere(lab, upload, "S7: the piece was removed after a restart")
+
+
+@pytest.mark.parametrize("what", LOSSES[:3])
+def test_S14_S23_after_a_restart_a_piece_whose_drawings_or_base_recipe_are_gone_is_known_but_not_changeable(lab, kit, what):
+    first = lab.serve()
+    made = first.make(name="knight", sketch=kit.drawing("the knight"))
+    done = first.wear(made["id"], "sword", kit.drawing("sword"))
+    done = first.wear(made["id"], "shield", kit.drawing("shield"))
+    served = first.served(done)
+    first.stop()
+    first.pid = done["id"]
+    lose(first, what)
+
+    second = lab.serve()
+    assert same(second.doc(done["id"]), done), "the piece itself is known again"
+    assert second.served(done) == served, "... and still hands out its files"
+    for name, call in three_changes(second, done["id"], kit):
+        answer = call()
+        assert answer.status == 409 and kind_of(answer) == "NotChangeable", f"{name} when {what} is gone: {answer!r}"
+    assert second.build.count == 0, "build must not be called"
+    assert same(second.doc(done["id"]), done) and second.served(done) == served
+    assert_refused_pictures_are_not_kept(lab, kit)
+    assert second.delete(f"/api/pieces/{done['id']}").status == 204
+
+
+def test_S14_a_folder_in_the_documented_layout_is_known_with_its_items_and_never_breaks_the_server(lab, kit):
+    # The contract lists what is kept in a piece's folder (piece.json, r<N>/,
+    # drawings/, base_recipe.json) but not where the settings of the request
+    # that made the piece are remembered across a restart.  So for a folder
+    # written by hand in exactly the documented layout both answers pass: the
+    # change is made, or the piece is "NotChangeable".
+    data = lab.data
+    worn = (Item(id="sword", placement=Placement.BESIDE, x=0.8), Item(id="cape", placement=Placement.BEHIND, hidden=True))
+    dressed_doc = plant_piece(data, "p00000000000000d1", name="dressed", revision=5, items=worn, created="2026-03-01T08:30:00Z")
+    bare_doc = plant_piece(data, "p00000000000000b2", name="bare", drawings=False, base_recipe=False)
+    srv = lab.serve()
+    assert same(srv.doc(dressed_doc["id"]), dressed_doc), "a piece is known again with its items and revision"
+    assert srv.doc(dressed_doc["id"])["revision"] == 5 and [item["id"] for item in srv.doc(dressed_doc["id"])["items"]] == ["sword", "cape"]
+    assert srv.get(dressed_doc["files"]["glb"]).body == b"glTF planted p00000000000000d1", "the files are those of r<revision>"
+    with zipfile.ZipFile(io.BytesIO(srv.get(dressed_doc["bundle"]).body)) as archive:
+        assert archive.namelist() == ["dressed.glb"]
+    for address in drawing_addresses(dressed_doc["id"], bare_doc["id"], srv.data)[::7]:
+        answer = srv.get(address.replace(" ", "%20"))
+        assert answer.status in (404, 405) and b"PLANTED-" not in answer.body, f"GET {address[:150]}: {answer!r}"
+
+    # without drawings and base recipe: known, served, not changeable
+    answer = srv.add_item(bare_doc["id"], "sword", kit.drawing("sword"))
+    assert answer.status == 409 and kind_of(answer) == "NotChangeable", repr(answer)
+    assert same(srv.doc(bare_doc["id"]), bare_doc) and srv.get(bare_doc["files"]["glb"]).status == 200
+    assert srv.build.count == 0
+
+    # with them: changed (then by the rules of S20), or NotChangeable
+    answer = srv.change_item(dressed_doc["id"], "sword", x=0.2)
+    if answer.status == 200:
+        seen = srv.build.last()
+        assert answer.json()["revision"] == 6 and seen.problem is None
+        assert seen.sketch_bytes == PLANTED_BASE
+        assert seen.item_bytes == {"sword": planted_drawing("sword"), "cape": planted_drawing("cape")}
+        assert Recipe.model_validate_json(seen.recipe_text) == Recipe(subject="planted")
+        assert Path(seen.request.out_dir).name == "r6" and seen.request.name == "dressed"
+        assert seen.request.outfit == Outfit(revision=6, items=(worn[0].model_copy(update={"x": 0.2}), worn[1]))
+    else:
+        assert answer.status == 409 and kind_of(answer) == "NotChangeable", repr(answer)
+        assert same(srv.doc(dressed_doc["id"]), dressed_doc) and srv.build.count == 0
+    assert srv.alive()
+
+
+def test_S14_what_an_interrupted_change_left_behind_is_forgotten(lab, kit):
+    first = lab.serve()
+    made = first.make(name="knight", sketch=kit.drawing("the knight"))
+    done = first.wear(made["id"], "sword", kit.drawing("sword"))
+    served = first.served(done)
+    first.stop()
+    # what a change that was being rebuilt when the server stopped may leave:
+    # a half-written folder for the next revision and the drawing it came with
+    folder = lab.data / done["id"]
+    (folder / "r2").mkdir()
+    (folder / "r2" / "knight.glb").write_bytes(b"glTF HALF-WRITTEN")
+    (folder / "r2" / "ghost.bin").write_bytes(b"HALF-WRITTEN leftovers")
+    (folder / DRAWINGS_DIR / "item-ghost").write_bytes(b"HALF-WRITTEN ghost drawing " + bytes(range(64)))
+
+    second = lab.serve()
+    assert same(second.doc(done["id"]), done), "the piece is as it was before the interrupted change"
+    assert second.served(done) == served
+    for body in second.served(done).values():
+        assert b"HALF-WRITTEN" not in body
+    for address in (f"/api/pieces/{done['id']}/files/ghost.bin", f"/api/pieces/{done['id']}/items/ghost"):
+        answer = second.call("GET" if "files" in address else "DELETE", address)
+        assert answer.status == 404, f"{address}: {answer!r}"
+    doc = second.wear(done["id"], "shield", kit.drawing("shield"))
+    assert doc["revision"] == 2 and [item["id"] for item in doc["items"]] == ["sword", "shield"]
+    assert second.build.last().item_bytes == {"sword": kit.drawing("sword"), "shield": kit.drawing("shield")}
+    for key, body in second.served(doc).items():
+        assert b"HALF-WRITTEN" not in body, f"{key} holds leftovers of the interrupted change"
+    listed = sorted(address.rsplit("/", 1)[1] for address in doc["files"].values())
+    with zipfile.ZipFile(io.BytesIO(second.get(doc["bundle"]).body)) as archive:
+        assert sorted(archive.namelist()) == listed
+
+
+def test_S14_a_change_that_is_being_rebuilt_when_the_server_stops_leaves_a_whole_piece(lab, kit):
+    gate = lab.gate()
+    build = lab.builder(gate=lambda request: gate if request.outfit.items else None)
+    first = lab.serve(build)
+    made = first.make(name="knight")
+    build.wait_started()
+    finish = in_background(lambda: first.add_item(made["id"], "sword", kit.drawing("sword"), check=False))
+    build.wait_started()
+    gate.set()  # stop() may let the running rebuild finish or abandon it
+    first.stop()
+    try:
+        finish(15)
+    except Exception:  # noqa: BLE001 - the caller may have been cut off by the shutdown
+        pass
+    second = lab.serve()
+    doc = second.doc(made["id"])
+    assert doc["status"] == "done"
+    assert (doc["revision"], [item["id"] for item in doc["items"]]) in ((0, []), (1, ["sword"])), "either the change was made or it was not"
+    served = second.served(doc)
+    assert revision_dirs(second, made["id"]) >= {f"r{doc['revision']}"}
+    for key, address in doc["files"].items():
+        assert served[key] == (second.files_dir(doc) / address.rsplit("/", 1)[1]).read_bytes()
+    health = second.health()
+    assert (health["queued"], health["running"]) == (0, 0)
+    answer = second.add_item(made["id"], "shield", kit.drawing("shield"))
+    assert answer.status == 200 and answer.json()["revision"] == doc["revision"] + 1, repr(answer)
+
+
+# --------------------------------------------------------------------------
+# S15  the page, S18  the log
+# --------------------------------------------------------------------------
+def test_S15_the_page_lets_a_person_put_items_on_a_piece_and_take_them_off(lab):
+    srv = lab.serve()
+    page = srv.get("/").body.decode("utf-8")
+    lowered = page.lower()
+    assert "http://" not in lowered and "https://" not in lowered, "the page may still not name any other address"
+    assert "item" in lowered, "the page must say something about items"
+    assert "/items" in page, "the page must send item requests to the server"
+    assert "DELETE" in page, "taking an item off is a DELETE request - the page must be able to send one"
+    pickers = re.findall(r"""<input[^>]*type\s*=\s*["']?file""", lowered)
+    assert len(pickers) >= 2 or "createelement" in lowered, "a person must be able to pick a picture for an item (besides the sketch)"
+    offered = [placement.value for placement in Placement if re.search(rf"\b{placement.value}\b", lowered)]
+    assert len(offered) >= 3, f"a person must be able to say how the item is worn; the page offers only {offered}"
+
+
+# --------------------------------------------------------------------------
+# The contract's own models for items, and their agreement with server.yaml
+# --------------------------------------------------------------------------
+def test_models_an_item_request_reads_the_drawing_as_base64_and_has_the_defaults_of_an_item(kit):
     raw = bytes(range(256))
-    request = PieceRequest.model_validate_json(json.dumps({"sketch": kit.b64(raw)}))
-    assert request.sketch == raw
-    assert (request.description, request.name, request.use_model, request.wait) == ("", "piece", True, True)
-    assert (request.recipe, request.height_mm, request.mesh_step, request.sprites, request.work_size, request.formats) == (None,) * 6
-    assert PieceRequest.model_validate_json(request.model_dump_json()) == request
-    for extra in ("out_dir", "model_url", "blender_path", "response_file"):
+    request = ItemRequest.model_validate_json(json.dumps({"id": "sword", "drawing": kit.b64(raw)}))
+    assert request.drawing == raw
+    plain = Item(id="sword")
+    for field in ITEM_FIELDS:
+        assert getattr(request, field) == getattr(plain, field), f"{field}: the default differs from contracts/items.py"
+    assert set(ItemRequest.model_fields) == {"id", "drawing", *ITEM_FIELDS}
+    assert set(ItemChange.model_fields) == {"drawing", *ITEM_FIELDS}
+    assert set(Item.model_fields) == {"id", *ITEM_FIELDS}
+    assert ITEM_FIELDS == ("placement", "x", "y", "scale", "rotate_deg", "flip", "thickness", "hidden")
+    assert ItemRequest.model_validate_json(request.model_dump_json()) == request
+    for extra in ("path", "sketch", "name", "out_dir"):
         with pytest.raises(ValidationError):
-            PieceRequest.model_validate_json(json.dumps({"sketch": "aGk=", extra: "x"}))
-    with pytest.raises(ValidationError):
-        PieceRequest.model_validate_json("{}")
-
-
-def test_models_documents_hold_what_the_contract_says():
-    with pytest.raises(ValidationError):
-        PieceDocument(id="P0123456789abcdef", name="x", status="done", created="2026-01-01T00:00:00Z")
-    for bad_id in ("p0123456789abcde", "p0123456789abcdef0", "p0123456789abcdeg", "p0123456789ABCDEF", "p0123456789abcdef\n", "", "../p0123456789abcd"):
+            ItemRequest.model_validate_json(json.dumps({"id": "sword", "drawing": "aGk=", extra: "x"}))
+    for body in ({}, {"id": "sword"}, {"drawing": "aGk="}, {"id": "sword", "drawing": ""}, {"id": "x" * 41, "drawing": "aGk="},
+                 {"id": "../x", "drawing": "aGk="}, {"id": "CON", "drawing": "aGk="}, {"id": "sword\n", "drawing": "aGk="}):
         with pytest.raises(ValidationError):
-            PieceDocument(id=bad_id, name="x", status="done", created="2026-01-01T00:00:00Z")
-    document = PieceDocument(id="p0123456789abcdef", name="x", status="queued", created="2026-01-01T00:00:00Z")
-    assert document.files == {} and document.bundle is None and document.error is None and document.warnings == ()
-    assert [status.value for status in PieceStatus] == ["queued", "running", "done", "failed"]
-    with pytest.raises(ValidationError):
-        PieceError(kind="", message="x")
-    with pytest.raises(ValidationError):
-        PieceError(kind="k" * 81, message="x")
-    with pytest.raises(ValidationError):
-        PieceError(kind="k", message="m" * 2001)
-    with pytest.raises(ValidationError):
-        HealthDocument(version="1", auth_required=False, model="none", queued=-1, running=0, pieces=0)
-    health = HealthDocument(version="1", auth_required=False, model="none", queued=0, running=0, pieces=0)
-    assert (health.status, health.name, health.api_version, health.model_name) == ("ok", "sketch2piece", API_VERSION, None)
-    assert PieceList(pieces=()).pieces == ()
-    assert ErrorDocument(error=PieceError(kind="NotFound", message="no such piece")).error.kind == "NotFound"
-    assert issubclass(ServerInputError, ServerError) and issubclass(ServerStartError, ServerError)
-    assert issubclass(ServerError, Sketch2PieceError)
-    assert HIDDEN_FILE_KEYS == ("report",) and PIECE_DOCUMENT_FILE == "piece.json"
+            ItemRequest.model_validate_json(json.dumps(body))
+    assert ItemRequest.model_validate_json(json.dumps({"id": "x" * 40, "drawing": "aGk="})).id == "x" * 40
+    assert (MAX_ITEM_ID_CHARS, MAX_ITEMS, DRAWINGS_DIR, BASE_RECIPE_FILE, OUTFIT_FILE) == (40, 12, "drawings", "base_recipe.json", "outfit.json")
 
 
-def test_yaml_schemas_have_the_same_fields_as_the_models(spec):
-    pairs = {
-        "PieceRequest": PieceRequest, "PieceError": PieceError, "ErrorDocument": ErrorDocument,
-        "PieceDocument": PieceDocument, "PieceList": PieceList, "HealthDocument": HealthDocument,
-    }
-    assert set(spec.schemas) == set(pairs)
-    for name, model in pairs.items():
-        schema = spec.schemas[name]
-        assert schema["type"] == "object" and schema["additionalProperties"] is False, f"{name}: unknown fields must be refused"
-        assert set(schema["properties"]) == set(model.model_fields), f"{name}: field names differ between server.yaml and server.py"
-        needed = {field for field, info in model.model_fields.items() if info.is_required()}
-        assert needed <= set(schema["required"]) <= set(model.model_fields), f"{name}: 'required' differs"
-    assert spec.schemas["PieceRequest"]["required"] == ["sketch"]
-    assert set(spec.schemas["PieceDocument"]["required"]) == {"id", "name", "status", "created"}
-    assert set(spec.schemas["HealthDocument"]["required"]) == set(HealthDocument.model_fields) - {"model_name"}
+def test_models_an_item_change_needs_at_least_one_field_and_null_means_leave_it():
+    for body in ("{}", '{"x": null}', '{"drawing": null, "placement": null, "hidden": null}'):
+        with pytest.raises(ValidationError):
+            ItemChange.model_validate_json(body)
+    for body, field, value in (('{"hidden": false}', "hidden", False), ('{"flip": false}', "flip", False), ('{"x": 0}', "x", 0.0),
+                               ('{"rotate_deg": 0}', "rotate_deg", 0.0), ('{"drawing": "aGk="}', "drawing", b"hi"),
+                               ('{"placement": "erase"}', "placement", Placement.ERASE), ('{"thickness": "flat"}', "thickness", Thickness.FLAT)):
+        change = ItemChange.model_validate_json(body)
+        assert getattr(change, field) == value
+        assert [name for name in ItemChange.model_fields if getattr(change, name) is not None] == [field]
+    for body in ('{"id": "other"}', '{"x": 0.5, "id": "other"}', '{"x": 2.5}', '{"scale": 0}', '{"drawing": ""}', '{"placement": "inside"}'):
+        with pytest.raises(ValidationError):
+            ItemChange.model_validate_json(body)
 
 
-def test_yaml_patterns_enums_and_limits_are_those_of_the_models(spec):
-    request = spec.schemas["PieceRequest"]["properties"]
-    document = spec.schemas["PieceDocument"]["properties"]
-    health = spec.schemas["HealthDocument"]["properties"]
-    assert spec.doc["components"]["parameters"]["PieceId"]["schema"]["pattern"] == PIECE_ID_PATTERN
-    assert document["id"]["pattern"] == PIECE_ID_PATTERN
-    assert request["name"]["pattern"] == SAFE_NAME_PATTERN
-    assert document["status"]["enum"] == [status.value for status in PieceStatus]
-    assert document["recipe_origin"]["enum"] == [origin.value for origin in RecipeOrigin]
-    assert request["formats"]["items"]["enum"] == [fmt.value for fmt in ExportFormat]
-    assert set(health["model"]["enum"]) == {kind.value for kind in BackendKind} - {"file"}
-    assert health["api_version"]["enum"] == [API_VERSION]
-    assert (health["status"]["enum"], health["name"]["enum"]) == (["ok"], ["sketch2piece"])
-    assert request["sketch"] == {**request["sketch"], "type": "string", "format": "byte"}
-    assert (request["description"]["maxLength"], request["description"]["default"]) == (10_000, "")
-    assert (request["name"]["default"], request["use_model"]["default"], request["wait"]["default"]) == ("piece", True, True)
-    limits = {"height_mm": (5, 500), "mesh_step": (1, 8), "sprites": (0, 64), "work_size": (16, 512)}
-    model_schema = PieceRequest.model_json_schema()["properties"]
-    for field, (low, high) in limits.items():
-        assert (request[field]["minimum"], request[field]["maximum"]) == (low, high)
-        numeric = next(part for part in model_schema[field]["anyOf"] if part.get("type") in ("number", "integer"))
-        assert (numeric["minimum"], numeric["maximum"]) == (low, high), f"{field}: limits differ between server.yaml and server.py"
-        assert request[field]["nullable"] is True
-    assert spec.doc["servers"][0]["url"] == f"http://127.0.0.1:{DEFAULT_PORT}"
-    assert DEFAULT_TOKEN_ENV in spec.doc["components"]["securitySchemes"]["password"]["description"]
-    assert spec.doc["components"]["securitySchemes"]["password"] == {
-        **spec.doc["components"]["securitySchemes"]["password"], "type": "http", "scheme": "bearer",
-    }
+def test_models_a_piece_document_carries_revision_and_items():
+    base = dict(id="p0123456789abcdef", name="x", status="done", created="2026-01-01T00:00:00Z")
+    document = PieceDocument(**base, revision=3, items=[{"id": "sword", "placement": "behind"}, {"id": "cape", "hidden": True}])
+    assert document.items == (Item(id="sword", placement=Placement.BEHIND), Item(id="cape", hidden=True))
+    assert PieceDocument.model_validate_json(document.model_dump_json()) == document
+    for bad in ({"revision": -1}, {"revision": "three"}, {"items": [{"id": "../x"}]}, {"items": [{"id": "sword", "drawing": "aGk="}]},
+                {"items": [{"placement": "front"}]}, {"items": "sword"}, {"items": [{"id": "sword", "x": 5}]}):
+        with pytest.raises(ValidationError):
+            PieceDocument(**base, **bad)
 
 
-def test_yaml_addresses_and_answers_are_those_of_the_rules(spec):
-    paths = spec.doc["paths"]
-    methods = {path: sorted(set(item) - {"parameters"}) for path, item in paths.items()}
-    assert methods == {
-        "/": ["get"],
-        "/api/health": ["get"],
-        "/api/pieces": ["get", "post"],
-        "/api/pieces/{id}": ["delete", "get"],
-        "/api/pieces/{id}/files/{filename}": ["get"],
-        "/api/pieces/{id}/bundle.zip": ["get"],
-    }
-    assert spec.doc["security"] == [{"password": []}]
-    assert paths["/"]["get"]["security"] == [] and paths["/api/health"]["get"]["security"] == [], "S10: these two never need the password"
-    for path, item in paths.items():
-        for method in methods[path]:
-            if path not in ("/", "/api/health"):
-                assert "security" not in item[method], f"{method} {path} must need the password"
-                assert "401" in item[method]["responses"]
-    assert set(paths["/api/pieces"]["post"]["responses"]) == {"201", "202", "400", "401", "411", "413", "415", "422", "500", "503"}
-    assert set(paths["/api/pieces/{id}"]["delete"]["responses"]) == {"204", "401", "404", "409"}
-    assert set(paths["/api/pieces/{id}/files/{filename}"]["get"]["responses"]) == {"200", "401", "404", "409"}
-    assert set(paths["/api/pieces/{id}/bundle.zip"]["get"]["responses"]) == {"200", "401", "404", "409"}
-    assert "Retry-After" in paths["/api/pieces"]["post"]["responses"]["503"]["headers"]
-    assert "Location" in paths["/api/pieces"]["post"]["responses"]["201"]["headers"]
-    assert "Location" in paths["/api/pieces"]["post"]["responses"]["202"]["headers"]
-    assert "WWW-Authenticate" in spec.doc["components"]["responses"]["Unauthorized"]["headers"]
-    for code in ("422", "500"):
-        schema = paths["/api/pieces"]["post"]["responses"][code]["content"]["application/json"]["schema"]
-        assert schema == {"$ref": "#/components/schemas/PieceDocument"}, "a failed build answers with the piece's document"
+def test_yaml_item_patterns_enums_and_limits_are_those_of_the_models(spec):
+    schemas = spec.schemas
+    pattern = SAFE_NAME_PATTERN.replace("{0,63}", "{0,%d}" % (MAX_ITEM_ID_CHARS - 1))
+    assert pattern != SAFE_NAME_PATTERN
+    item_id = next(part for part in spec.doc["paths"]["/api/pieces/{id}/items/{item_id}"]["parameters"] if part.get("name") == "item_id")
+    assert item_id["schema"]["pattern"] == schemas["Item"]["properties"]["id"]["pattern"] == schemas["ItemRequest"]["properties"]["id"]["pattern"] == pattern
+    limits = {"x": (-1, 2), "y": (-1, 2), "scale": (0.05, 4), "rotate_deg": (-360, 360)}
+    defaults = {"placement": "front", "x": 0.5, "y": 0.5, "scale": 1, "rotate_deg": 0, "flip": False, "hidden": False}
+    for name, model in (("Item", Item), ("ItemRequest", ItemRequest), ("ItemChange", ItemChange)):
+        properties = schemas[name]["properties"]
+        model_schema = model.model_json_schema()["properties"]
+        assert properties["placement"]["enum"] == [placement.value for placement in Placement], name
+        assert properties["thickness"]["enum"] == [thickness.value for thickness in Thickness], name
+        assert properties["thickness"]["nullable"] is True, name
+        for field, (low, high) in limits.items():
+            assert (properties[field]["type"], properties[field]["minimum"], properties[field]["maximum"]) == ("number", low, high), f"{name}.{field}"
+            numeric = model_schema[field] if "minimum" in model_schema[field] else next(
+                part for part in model_schema[field]["anyOf"] if part.get("type") == "number"
+            )
+            assert (numeric["minimum"], numeric["maximum"]) == (low, high), f"{name}.{field}: limits differ between server.yaml and the model"
+        for field in ("flip", "hidden"):
+            assert properties[field]["type"] == "boolean", f"{name}.{field}"
+        if name == "ItemChange":
+            assert all(entry.get("nullable") is True for entry in properties.values()), "in a change every field may be null (= leave it)"
+            assert not any("default" in entry for entry in properties.values()), "a change has no defaults: what is left out stays"
+        else:
+            for field, value in defaults.items():
+                assert properties[field]["default"] == value, f"{name}.{field}: default"
+                assert model.model_fields[field].default == value, f"{name}.{field}: default of the model"
+            assert "default" not in properties["thickness"] and model.model_fields["thickness"].default is None
+    for name in ("ItemRequest", "ItemChange"):
+        drawing = schemas[name]["properties"]["drawing"]
+        assert (drawing["type"], drawing["format"]) == ("string", "byte"), f"{name}.drawing travels as base64 text"
+    assert "drawing" not in schemas["Item"]["properties"], "what a document says about an item never includes its drawing"
+    document = schemas["PieceDocument"]["properties"]
+    assert (document["revision"]["type"], document["revision"]["minimum"]) == ("integer", 0)
+    assert document["items"] == {**document["items"], "type": "array", "items": {"$ref": "#/components/schemas/Item"}}
+    for key in ("base_recipe", "outfit"):
+        assert key in document["files"]["description"], f"the yaml must list the file key {key}"
+    for kind in ("ItemExists", "TooManyItems", "NotChangeable", "NotReady", "Busy"):
+        assert kind in schemas["PieceError"]["properties"]["kind"]["description"]
 
 
-def test_yaml_checker_itself_notices_wrong_documents(spec):
-    good = {"id": "p0123456789abcdef", "name": "x", "status": "done", "created": "2026-01-01T00:00:00Z"}
-    assert spec.problems(good, "PieceDocument") == []
-    assert spec.problems({**good, "id": "P0123456789ABCDEF"}, "PieceDocument")
-    assert spec.problems({**good, "status": "finished"}, "PieceDocument")
-    assert spec.problems({**good, "surprise": 1}, "PieceDocument")
-    assert spec.problems({key: value for key, value in good.items() if key != "created"}, "PieceDocument")
-    assert spec.problems({**good, "files": {"glb": 5}}, "PieceDocument")
-    assert spec.problems({**good, "error": {"kind": "x"}}, "PieceDocument")
-    assert spec.problems({"error": {"kind": "NotFound", "message": "no"}}, "ErrorDocument") == []
-    assert spec.problems({"sketch": "aGk=", "mesh_step": 9}, "PieceRequest")
-    assert spec.problems({"sketch": "aGk=", "out_dir": "x"}, "PieceRequest")
+ITEM_SAMPLES = [
+    {"id": "sword", "drawing": "aGk="}, {"id": "s", "drawing": "aGk=", "placement": "erase", "x": -1, "y": 2, "scale": 0.05, "rotate_deg": 360},
+    {"id": "x" * 40, "drawing": "aGk=", "thickness": None, "flip": True, "hidden": True}, {"id": "x" * 41, "drawing": "aGk="},
+    {"id": "sword"}, {"drawing": "aGk="}, {}, {"id": "sword", "drawing": "aGk=", "x": 2.5}, {"id": "sword", "drawing": "aGk=", "scale": 0.01},
+    {"id": "sword", "drawing": "aGk=", "placement": "inside"}, {"id": "sword", "drawing": "aGk=", "thickness": "fat"},
+    {"id": "../sword", "drawing": "aGk="}, {"id": "sw ord", "drawing": "aGk="}, {"id": "sword", "drawing": "aGk=", "path": "x"},
+    {"id": "sword", "drawing": "aGk=", "flip": "yes please"}, {"id": 5, "drawing": "aGk="}, {"id": "sword", "drawing": 5},
+    {"id": "sword", "drawing": "aGk=", "rotate_deg": -360.5}, {"id": "-sword", "drawing": "aGk="}, {"id": "sword", "drawing": "aGk=", "y": "top"},
+]
+CHANGE_SAMPLES = [
+    {"x": 0.5}, {"hidden": True}, {"drawing": "aGk="}, {"placement": "behind", "thickness": "round", "flip": False}, {"x": None, "y": 1},
+    {}, {"x": 2.5}, {"scale": 5}, {"placement": "inside"}, {"thickness": "fat"}, {"id": "other"}, {"path": "x"}, {"flip": "yes please"},
+    {"rotate_deg": 361}, {"drawing": 5}, {"y": "top"},
+]
+
+
+@pytest.mark.parametrize("name, model, samples", [("ItemRequest", ItemRequest, ITEM_SAMPLES), ("ItemChange", ItemChange, CHANGE_SAMPLES)], ids=["ItemRequest", "ItemChange"])
+def test_yaml_and_models_accept_and_refuse_the_same_item_bodies(spec, name, model, samples):
+    for body in samples:
+        try:
+            model.model_validate_json(json.dumps(body))
+            accepted = True
+        except ValidationError:
+            accepted = False
+        problems = spec.problems(body, name)
+        assert (problems == []) == accepted, f"{name} {body}: the model {'accepts' if accepted else 'refuses'} it, server.yaml says {problems or 'fine'}"

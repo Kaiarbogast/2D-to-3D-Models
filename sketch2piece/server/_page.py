@@ -5,6 +5,10 @@ it loads nothing from any other address.  Everything that came from the
 server or from the person using the page is put on screen as plain text
 (``textContent``), never as HTML.  Files are fetched by the script - so that
 the password can travel in a header - and offered as downloads.
+
+For a finished piece the page also lets a person put an item on it (pick a
+picture, say how it is worn and where) and take items off again; each change
+is one request to the server, which rebuilds the piece.
 """
 
 from __future__ import annotations
@@ -29,8 +33,11 @@ PAGE_HTML = r"""<!DOCTYPE html>
   label { display: grid; gap: .25rem; font-weight: 600; }
   label span { font-weight: 400; opacity: .8; font-size: .9rem; }
   input, textarea, button { font: inherit; }
-  input[type=text], input[type=password], textarea {
+  input, textarea, button, select { font: inherit; }
+  input[type=text], input[type=password], input[type=number], textarea, select {
     width: 100%; padding: .5rem .6rem; border: 1px solid var(--edge); border-radius: .4rem; background: transparent; color: inherit; }
+  select option { color: #111; background: #fff; }
+  .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .9rem; }
   input[type=file] { padding: .4rem 0; }
   button { cursor: pointer; padding: .55rem 1rem; border: 1px solid var(--edge); border-radius: .4rem; background: transparent; color: inherit; }
   button.main { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; justify-self: start; }
@@ -42,8 +49,13 @@ PAGE_HTML = r"""<!DOCTYPE html>
   #status.bad { color: var(--bad); }
   ul { margin: .25rem 0; padding-left: 1.2rem; }
   #files { list-style: none; padding: 0; display: grid; gap: .4rem; }
-  #files li { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+  #files li, #items li { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
   #files small { opacity: .8; }
+  #items { list-style: none; padding: 0; display: grid; gap: .4rem; }
+  #itembox { margin-top: 2rem; padding-top: .5rem; border-top: 1px solid var(--edge); }
+  #itemstatus { font-weight: 600; white-space: pre-wrap; }
+  #itemstatus.good { color: var(--good); }
+  #itemstatus.bad { color: var(--bad); }
   #warnings li { white-space: pre-wrap; }
 </style>
 </head>
@@ -88,6 +100,52 @@ PAGE_HTML = r"""<!DOCTYPE html>
       <ul id="files"></ul>
       <p id="viewerline" class="note" hidden></p>
     </div>
+    <div id="itembox" hidden>
+      <h2>Items</h2>
+      <p class="note">Armour, a weapon, a hat: each item is one more drawing. Putting one on or taking one off
+        rebuilds the piece from its drawings, which takes a few seconds.</p>
+      <p id="wearing" class="note"></p>
+      <ul id="items"></ul>
+      <form id="itemform">
+        <label>Picture of the item
+          <span>Easiest: draw it on a canvas of the same shape as the piece's picture, where it should go.</span>
+          <input id="ifile" type="file" accept="image/png,image/jpeg,image/bmp,image/gif,image/webp">
+        </label>
+        <label>Name of the item
+          <span>Letters, digits, - and _ only, for example: sword. Leave empty to use the name of the picture.</span>
+          <input id="iname" type="text" maxlength="40" autocomplete="off">
+        </label>
+        <label>How it is worn
+          <select id="iplace">
+            <option value="front">In front - its own shape lying on the piece (shield, chest plate, mask)</option>
+            <option value="beside">Beside - joined on at the edge (sword held out, hat on top)</option>
+            <option value="behind">Behind - only what sticks out is seen (cape, wings, backpack)</option>
+            <option value="painted">Painted on - flat colour, no shape of its own (scar, war paint)</option>
+            <option value="erase">Eraser - removes whatever it covers (a bite, a lost arm)</option>
+          </select>
+        </label>
+        <div class="row">
+          <label>Left to right
+            <span>0 = left edge, 1 = right edge</span>
+            <input id="ix" type="number" min="-1" max="2" step="0.05" value="0.5">
+          </label>
+          <label>Top to bottom
+            <span>0 = top edge, 1 = bottom edge</span>
+            <input id="iy" type="number" min="-1" max="2" step="0.05" value="0.5">
+          </label>
+          <label>Size
+            <span>1 = as tall as the piece's picture</span>
+            <input id="iscale" type="number" min="0.05" max="4" step="0.05" value="1">
+          </label>
+          <label>Turned
+            <span>degrees, clockwise</span>
+            <input id="irot" type="number" min="-360" max="360" step="5" value="0">
+          </label>
+        </div>
+        <button id="isend" class="main" type="submit">Put the item on</button>
+      </form>
+      <p id="itemstatus" role="status"></p>
+    </div>
   </section>
 </main>
 <script>
@@ -111,14 +169,18 @@ PAGE_HTML = r"""<!DOCTYPE html>
     regions: "The sketch as numbered colour regions",
     prompt: "What a model was (or would be) asked",
     response: "What the model answered",
-    schema: "The answer format for a model"
+    schema: "The answer format for a model",
+    base_recipe: "The piece's own recipe, without its items",
+    outfit: "What the piece wears"
   };
+  var WORN = { front: "in front", beside: "beside", behind: "behind", painted: "painted on", erase: "as an eraser" };
   var ORDER = Object.keys(LABELS);
   var ORIGINS = { model: "the model", baseline: "the built-in rules", file: "the recipe that was sent" };
 
   var busy = false;
   var chosenUrl = null;
   var previewUrl = null;
+  var current = null;
 
   function el(id) { return document.getElementById(id); }
   function empty(node) { while (node.firstChild) { node.removeChild(node.firstChild); } }
@@ -141,10 +203,20 @@ PAGE_HTML = r"""<!DOCTYPE html>
     var parts = String(path).split("/");
     return parts[parts.length - 1];
   }
-  function tidyName(text) {
+  function tidyName(text, most, fallback) {
     var base = String(text || "").replace(/\.[^.]*$/, "").replace(/[^A-Za-z0-9_-]/g, "_");
-    base = base.replace(/^[^A-Za-z0-9]+/, "").slice(0, 64);
-    return base || "piece";
+    base = base.replace(/^[^A-Za-z0-9]+/, "").slice(0, most || 64);
+    return base || fallback || "piece";
+  }
+  function setItemStatus(text, kind) {
+    var node = el("itemstatus");
+    node.textContent = text;
+    node.className = kind || "";
+  }
+  function numberOf(id) {
+    var text = String(el(id).value).trim();
+    var value = Number(text);
+    return text === "" || !isFinite(value) ? null : value;
   }
   function readBase64(file) {
     return new Promise(function (done, fail) {
@@ -223,12 +295,38 @@ PAGE_HTML = r"""<!DOCTYPE html>
     el("warnbox").hidden = true;
     el("filebox").hidden = true;
     el("viewerline").hidden = true;
+    el("itembox").hidden = true;
     empty(el("warnings"));
     empty(el("files"));
+    empty(el("items"));
     if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
   }
+  function showItems(doc) {
+    var items = Array.isArray(doc.items) ? doc.items : [];
+    var list = el("items");
+    empty(list);
+    el("wearing").textContent = items.length ? "The piece wears:" : "The piece wears nothing yet.";
+    items.forEach(function (item) {
+      var id = String(item.id);
+      var line = document.createElement("li");
+      var words = document.createElement("span");
+      words.textContent = id + " - worn " + (WORN[item.placement] || String(item.placement)) +
+        (item.hidden ? " (put away: the piece is built without it)" : "");
+      var button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "Take off";
+      button.addEventListener("click", function () { takeOff(id); });
+      line.appendChild(words);
+      line.appendChild(button);
+      list.appendChild(line);
+    });
+    el("itembox").hidden = false;
+  }
   async function showDone(doc) {
-    setStatus("Finished.", "good");
+    current = doc;
+    var times = Number(doc.revision) || 0;
+    setStatus(times ? "Finished (changed " + (times === 1 ? "once" : times + " times") + ")." : "Finished.", "good");
+    showItems(doc);
     var facts = [];
     var stats = doc.stats || null;
     if (stats && Array.isArray(stats.size_mm) && stats.size_mm.length === 3) {
@@ -285,6 +383,59 @@ PAGE_HTML = r"""<!DOCTYPE html>
     var message = doc.error && doc.error.message ? String(doc.error.message) : "The piece could not be made.";
     setStatus("The piece could not be made: " + message, "bad");
   }
+  function lock(on) {
+    busy = on;
+    el("send").disabled = on;
+    el("isend").disabled = on;
+    var buttons = el("items").getElementsByTagName("button");
+    for (var i = 0; i < buttons.length; i++) { buttons[i].disabled = on; }
+  }
+  async function change(method, path, body, doing, done) {
+    if (busy || !current) { return; }
+    lock(true);
+    setItemStatus(doing);
+    try {
+      var options = { method: method, headers: headers(body ? { "Content-Type": "application/json" } : {}) };
+      if (body) { options.body = JSON.stringify(body); }
+      var response = await ask(path, options);
+      if (response.status !== 200) { throw new Error(await explain(response)); }
+      var doc = await response.json();
+      resetResult();
+      await showDone(doc);
+      setItemStatus(done, "good");
+    } catch (problem) {
+      setItemStatus((problem && problem.message ? problem.message : "Something went wrong.") +
+        " The piece is as it was.", "bad");
+    } finally {
+      lock(false);
+    }
+  }
+  async function putOn(event) {
+    event.preventDefault();
+    if (busy || !current) { return; }
+    var file = el("ifile").files[0];
+    if (!file) { setItemStatus("Pick a picture of the item first.", "bad"); return; }
+    var body;
+    try {
+      body = { id: tidyName(el("iname").value || file.name, 40, "item"), drawing: await readBase64(file),
+               placement: el("iplace").value };
+    } catch (problem) {
+      setItemStatus(problem.message, "bad");
+      return;
+    }
+    var fields = { x: "ix", y: "iy", scale: "iscale", rotate_deg: "irot" };
+    Object.keys(fields).forEach(function (key) {
+      var value = numberOf(fields[key]);
+      if (value !== null) { body[key] = value; }
+    });
+    await change("POST", "/api/pieces/" + encodeURIComponent(current.id) + "/items", body,
+      "Rebuilding the piece with the item on ...", "The item is on.");
+  }
+  async function takeOff(id) {
+    if (busy || !current) { return; }
+    await change("DELETE", "/api/pieces/" + encodeURIComponent(current.id) + "/items/" + encodeURIComponent(id), null,
+      "Rebuilding the piece without the item ...", "The item is off.");
+  }
   async function follow(doc) {
     var started = Date.now();
     while (doc.status === "queued" || doc.status === "running") {
@@ -302,9 +453,10 @@ PAGE_HTML = r"""<!DOCTYPE html>
     if (busy) { return; }
     var file = el("file").files[0];
     resetResult();
+    current = null;
+    setItemStatus("");
     if (!file) { setStatus("Pick a picture of your sketch first.", "bad"); return; }
-    busy = true;
-    el("send").disabled = true;
+    lock(true);
     try {
       setStatus("Sending the sketch ...");
       var body = {
@@ -324,8 +476,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
     } catch (problem) {
       setStatus(problem && problem.message ? problem.message : "Something went wrong.", "bad");
     } finally {
-      busy = false;
-      el("send").disabled = false;
+      lock(false);
     }
   }
   async function greet() {
@@ -355,7 +506,12 @@ PAGE_HTML = r"""<!DOCTYPE html>
     el("chosen").hidden = false;
     if (!el("name").value) { el("name").placeholder = tidyName(file.name); }
   });
+  el("ifile").addEventListener("change", function () {
+    var file = el("ifile").files[0];
+    if (file && !el("iname").value) { el("iname").placeholder = tidyName(file.name, 40, "item"); }
+  });
   el("form").addEventListener("submit", make);
+  el("itemform").addEventListener("submit", putOn);
   greet();
 })();
 </script>

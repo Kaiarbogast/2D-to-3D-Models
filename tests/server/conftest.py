@@ -16,10 +16,10 @@ blocked stand-in build is released, every child process is killed and the
 folder is deleted.
 
 Every answer that passes through :meth:`Srv.call` is also checked against the
-rules that hold for *every* answer: no server folder in it (S12), no password
-in it (S10), no Python traceback (S17), errors are JSON error documents
-(S17), and the cross-origin header is there exactly when it was switched on
-(S16).
+rules that hold for *every* answer: no server folder in it (S12), no uploaded
+drawing in it (S12), no password in it (S10), no Python traceback (S17),
+errors are JSON error documents (S17), and the cross-origin header is there
+exactly when it was switched on (S16).
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,9 +49,10 @@ import pytest
 import yaml
 
 import contracts
-from contracts.pipeline import BlenderMode, BuildReport, RecipeOrigin
+from contracts.items import OUTFIT_FILE, Outfit
+from contracts.pipeline import BASE_RECIPE_FILE, BlenderMode, BuildReport, RecipeOrigin
 from contracts.recipe import Recipe
-from contracts.server import DEFAULT_TOKEN_ENV, PIECE_ID_PATTERN, ErrorDocument, PieceDocument, ServerConfig
+from contracts.server import DEFAULT_TOKEN_ENV, DRAWINGS_DIR, PIECE_ID_PATTERN, ErrorDocument, PieceDocument, ServerConfig
 from contracts.shape import ShapeStats
 
 HOST = "127.0.0.1"
@@ -72,6 +74,27 @@ def fake_bytes(label: str, size: int = 600) -> bytes:
 
 
 SKETCH = PNG_SIGNATURE + fake_bytes("the default sketch", 300)
+
+
+def drawing(label: str, size: int = 220) -> bytes:
+    """A made-up picture file for an item - different for every label, and
+    easy to recognise should it ever turn up where it must not."""
+    return PNG_SIGNATURE + b"ITEM-DRAWING:" + label.encode("utf-8") + b":" + fake_bytes("an item drawing " + label, size)
+
+
+ITEM_DRAWING = drawing("default")
+
+
+def fingerprints(upload: bytes) -> list[bytes]:
+    """Stretches of an uploaded picture - as it was sent, and as base64 text -
+    that would give it away if they turned up in an answer.  Uploads too
+    short or too plain to be told from chance are left out."""
+    if len(upload) < 60:
+        return []
+    raw = upload[8:56]
+    if len(set(raw)) < 12:
+        return []
+    return [raw, base64.b64encode(upload)[12:60]]
 
 
 def b64(data: bytes) -> str:
@@ -277,6 +300,11 @@ def write_piece(request, note=None, light: bool = False) -> BuildReport:
     out = Path(request.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     name = request.name
+    outfit = getattr(request, "outfit", None) or Outfit()
+    # Every state of a piece gives different files, so the bytes alone tell
+    # which build an answer came from.  A piece that never had an item gets
+    # the same files as ever.
+    worn = "" if not outfit.items and outfit.revision == 0 else "|" + outfit.model_dump_json()
     files: dict[str, Path] = {}
     written: dict[str, bytes] = {} if note is None else note
 
@@ -288,15 +316,15 @@ def write_piece(request, note=None, light: bool = False) -> BuildReport:
 
     formats = [fmt.value for fmt in request.formats]
     for fmt in dict.fromkeys(formats):
-        put(fmt, f"{name}.{fmt}", (b"glTF" if fmt == "glb" else fmt.encode()) + fake_bytes(f"{name}.{fmt}"))
+        put(fmt, f"{name}.{fmt}", (b"glTF" if fmt == "glb" else fmt.encode()) + fake_bytes(f"{name}.{fmt}{worn}"))
     if "obj" in formats:
-        put("mtl", f"{name}.mtl", b"newmtl piece\n" + fake_bytes(f"{name}.mtl", 64).hex().encode())
-        put("texture", f"{name}_texture.png", PNG_SIGNATURE + fake_bytes(f"{name}_texture"))
+        put("mtl", f"{name}.mtl", b"newmtl piece\n" + fake_bytes(f"{name}.mtl{worn}", 64).hex().encode())
+        put("texture", f"{name}_texture.png", PNG_SIGNATURE + fake_bytes(f"{name}_texture{worn}"))
     if not light:
-        put("preview", "preview.png", PNG_SIGNATURE + fake_bytes(f"{name}/preview"))
+        put("preview", "preview.png", PNG_SIGNATURE + fake_bytes(f"{name}/preview{worn}"))
         put("viewer", "viewer.html", b"<!DOCTYPE html><html><body><p>stand-in viewer</p></body></html>")
     if request.sprite_frames > 0 and not light:
-        put("sprites", f"{name}_sprites.png", PNG_SIGNATURE + fake_bytes(f"{name}_sprites"))
+        put("sprites", f"{name}_sprites.png", PNG_SIGNATURE + fake_bytes(f"{name}_sprites{worn}"))
         put("sprites_meta", f"{name}_sprites.json", json.dumps({"frames": request.sprite_frames}).encode())
     if request.recipe_file is not None:
         recipe = Recipe.model_validate_json(Path(request.recipe_file).read_text(encoding="utf-8"))
@@ -304,32 +332,44 @@ def write_piece(request, note=None, light: bool = False) -> BuildReport:
     else:
         recipe = Recipe(subject=request.description[:80])
         origin = RecipeOrigin.BASELINE if request.model.kind.value == "none" else RecipeOrigin.MODEL
+    if outfit.items:
+        # As the pipeline does for a piece that wears something: the piece's
+        # own recipe goes to base_recipe.json, and the recipe that is reported
+        # is a different, "dressed" one.
+        put("base_recipe", BASE_RECIPE_FILE, recipe.model_dump_json(indent=2).encode("utf-8"))
+        put("outfit", OUTFIT_FILE, outfit.model_dump_json(indent=2).encode("utf-8"))
+        dressed = f"{recipe.subject[:40]} [wearing {'+'.join(item.id for item in outfit.items)}]"[:80]
+        recipe = Recipe.model_validate({**recipe.model_dump(mode="json"), "subject": dressed})
     put("recipe", "recipe.json", recipe.model_dump_json(indent=2).encode("utf-8"))
     put("prompt", "prompt.txt", ("Describe this piece: " + request.description).encode("utf-8"))
     put("report", "report.json", json.dumps({"out_dir": str(out.absolute()), "note": REPORT_SECRET}).encode())
     if not light:
-        put("regions", "regions.png", PNG_SIGNATURE + fake_bytes(f"{name}/regions"))
+        put("regions", "regions.png", PNG_SIGNATURE + fake_bytes(f"{name}/regions{worn}"))
         put("schema", "reply_schema.json", json.dumps({"type": "object"}).encode())
         put(None, "leftover.bin", UNLISTED_SECRET.encode() + fake_bytes(f"{name}/leftover", 40))
+    warnings = ("sketch: stand-in warning one", "export: stand-in warning two")
+    if worn:
+        warnings += (f"items: stand-in built revision {outfit.revision} wearing {len(outfit.items)} item(s)",)
     return BuildReport(
         out_dir=out.absolute(),
         files=files,
         recipe=recipe,
         recipe_origin=origin,
         stats=ShapeStats(
-            vertex_count=8,
-            face_count=12,
+            vertex_count=8 + 4 * len(outfit.shown),
+            face_count=12 + 2 * outfit.revision,
             size_mm=(20.0, float(request.height_mm or 40.0), 10.0),
             volume_mm3=1234.5,
             components=1,
             watertight=True,
             pixel_mm=0.25,
             voxel_mm=0.5,
-            parts_built=("wings",),
+            parts_built=("wings",) + tuple(item.id for item in outfit.shown),
         ),
-        warnings=("sketch: stand-in warning one", "export: stand-in warning two"),
-        timings_s={"sketch": 0.01, "interpret": 0.02, "shape": 0.03, "export": 0.04, "total": 0.1},
+        warnings=warnings,
+        timings_s={"sketch": 0.01, "interpret": 0.02, "shape": 0.03, "export": 0.04, "total": 0.1 + outfit.revision / 100},
         blender_used=False,
+        outfit=outfit,
     )
 
 
@@ -339,8 +379,9 @@ _UNSET = object()
 class StandInBuild:
     """Plays the pipeline's ``build_piece``.
 
-    It notes every request it is given (and what the temporary files held at
-    that moment), then writes a few files and returns a valid report - or, as
+    It notes every request it is given (and what the files it names - the
+    sketch, the recipe, the item pictures - held at that moment), then writes
+    a few files and returns a valid report - or, as
     a test asks: raises ``error``, sleeps ``delay`` seconds, waits for
     ``gate`` (an Event) or returns ``result`` instead of a report.  ``error``
     and ``gate`` may also be functions of the request.
@@ -369,6 +410,10 @@ class StandInBuild:
             recipe_text=None,
             out_dir=None,
             out_dir_existed=None,
+            outfit=None,
+            item_paths={},
+            item_bytes={},
+            problem=None,
             written={},
             report=None,
             finished=False,
@@ -386,6 +431,10 @@ class StandInBuild:
                 if request.recipe_file is not None:
                     seen.recipe_path = Path(request.recipe_file)
                     seen.recipe_text = seen.recipe_path.read_text(encoding="utf-8")
+                seen.outfit = getattr(request, "outfit", None)
+                for item_id, picture in dict(getattr(request, "item_pictures", None) or {}).items():
+                    seen.item_paths[item_id] = Path(picture)
+                    seen.item_bytes[item_id] = Path(picture).read_bytes()
             except Exception as problem:  # noqa: BLE001 - the test looks at what was (not) seen
                 seen.problem = problem
             if self.on_seen is not None:
@@ -444,6 +493,11 @@ class StandInBuild:
             matches = [seen for seen in self.calls if seen.request.name == name]
         assert len(matches) == 1, f"expected exactly one build named {name!r}, saw {len(matches)}"
         return matches[0]
+
+    def rebuilds(self) -> list[SimpleNamespace]:
+        """The calls that rebuilt a piece because its items changed."""
+        with self.lock:
+            return [seen for seen in self.calls if seen.outfit is not None and seen.outfit.revision > 0]
 
 
 # --------------------------------------------------------------------------
@@ -508,6 +562,8 @@ class Spec:
                 found += self.problems(item, schema["items"], f"{where}[{index}]")
         if isinstance(value, dict):
             properties = schema.get("properties", {})
+            if len(value) < schema.get("minProperties", 0):
+                found.append(f"{where}: fewer than {schema['minProperties']} field(s)")
             for name in schema.get("required", ()):
                 if name not in value:
                     found.append(f"{where}: '{name}' is missing")
@@ -594,7 +650,8 @@ def build(request):
     stats = ShapeStats(vertex_count=8, face_count=12, size_mm=(1.0, 2.0, 3.0), volume_mm3=6.0, components=1,
                        watertight=True, pixel_mm=0.5, voxel_mm=0.5, parts_built=())
     return BuildReport(out_dir=out.absolute(), files={"glb": model.absolute()}, recipe=Recipe(),
-                       recipe_origin=RecipeOrigin.BASELINE, stats=stats, timings_s={"total": 0.0}, blender_used=False)
+                       recipe_origin=RecipeOrigin.BASELINE, stats=stats, timings_s={"total": 0.0}, blender_used=False,
+                       outfit=request.outfit)
 
 server = make_server(ServerConfig(**json.loads(sys.argv[1])), build)
 server.start()
@@ -739,6 +796,8 @@ class Srv:
     def post(self, fields: dict | None = None, *, sketch: bytes | None = SKETCH, **more) -> Answer:
         """``POST /api/pieces`` with the sketch as base64 and ``fields`` on top."""
         payload = {} if sketch is None else {"sketch": b64(sketch)}
+        if sketch is not None:
+            self.lab.track(sketch)
         payload.update(fields or {})
         return self.call("POST", "/api/pieces", json_body=payload, **more)
 
@@ -748,6 +807,76 @@ class Srv:
         answer = self.post(fields, sketch=sketch)
         assert answer.status == 201, f"expected 201 for a finished piece, got {answer!r}"
         return answer.json()
+
+    # -- items (S19) ---------------------------------------------------------------
+    _CALL_OPTIONS = ("auth", "check", "headers", "timeout", "early")
+
+    def add_item(self, pid: str, item_id="sword", picture: bytes | None = ITEM_DRAWING, **fields) -> Answer:
+        """``POST /api/pieces/<pid>/items``: put an item on."""
+        more = {key: fields.pop(key) for key in self._CALL_OPTIONS if key in fields}
+        payload: dict = {"id": item_id}
+        if picture is not None:
+            payload["drawing"] = b64(picture)
+            self.lab.track(picture)
+        payload.update(fields)
+        return self.call("POST", f"/api/pieces/{pid}/items", json_body=payload, **more)
+
+    def change_item(self, pid: str, item_id: str, picture: bytes | None = None, **fields) -> Answer:
+        """``PATCH /api/pieces/<pid>/items/<item id>``: change one."""
+        more = {key: fields.pop(key) for key in self._CALL_OPTIONS if key in fields}
+        payload: dict = {}
+        if picture is not None:
+            payload["drawing"] = b64(picture)
+            self.lab.track(picture)
+        payload.update(fields)
+        return self.call("PATCH", f"/api/pieces/{pid}/items/{item_id}", json_body=payload, **more)
+
+    def remove_item(self, pid: str, item_id: str, **more) -> Answer:
+        """``DELETE /api/pieces/<pid>/items/<item id>``: take one off."""
+        return self.call("DELETE", f"/api/pieces/{pid}/items/{item_id}", **more)
+
+    def wear(self, pid: str, item_id="sword", picture: bytes | None = ITEM_DRAWING, **fields) -> dict:
+        """Put an item on and expect it to work; returns the new document."""
+        answer = self.add_item(pid, item_id, picture, **fields)
+        assert answer.status == 200, f"expected 200 for putting {item_id!r} on, got {answer!r}"
+        return answer.json()
+
+    # -- a look into the server's folders -----------------------------------------
+    def files_dir(self, doc: dict) -> Path:
+        """Where the files of the piece as it is now lie: ``<data>/<id>/r<revision>``."""
+        return self.data / doc["id"] / f"r{doc.get('revision', 0)}"
+
+    def drawings_dir(self, pid: str) -> Path:
+        return self.data / pid / DRAWINGS_DIR
+
+    def drawings(self, pid: str) -> dict[str, bytes]:
+        """What is kept under ``<data>/<id>/drawings``: name -> bytes."""
+        folder = self.drawings_dir(pid)
+        if not folder.is_dir():
+            return {}
+        return {path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+    def folder_state(self, pid: str) -> dict[str, bytes]:
+        """Every file in the piece's folder: relative name -> bytes."""
+        folder = self.data / pid
+        if not folder.is_dir():
+            return {}
+        return {path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+    def served(self, doc: dict) -> dict[str, bytes]:
+        """Everything the piece hands out right now: file key -> bytes, plus
+        what is in the zip (``zip:<name>`` -> bytes)."""
+        got: dict[str, bytes] = {}
+        for key, address in doc["files"].items():
+            answer = self.get(address)
+            assert answer.status == 200, f"files[{key!r}] of {doc['id']} is listed but not served: {answer!r}"
+            got[key] = answer.body
+        answer = self.get(doc["bundle"])
+        assert answer.status == 200, f"the zip of {doc['id']} is not served: {answer!r}"
+        with zipfile.ZipFile(io.BytesIO(answer.body)) as archive:
+            for name in archive.namelist():
+                got["zip:" + name] = archive.read(name)
+        return got
 
     def raw(self, data: bytes, **more) -> bytes:
         """Send any bytes; the reply (if any) is still held to the rules for
@@ -812,6 +941,8 @@ class Srv:
             if needle in asked:
                 continue  # the caller named it first; saying it back gives nothing away
             assert needle not in lowered, f"S12: {what} gives away a server folder ({needle!r}): {blob[:600]!r}"
+        for mark in self.lab.upload_marks():
+            assert mark not in blob, f"S12: {what} hands out (part of) a drawing that was uploaded: {blob[:300]!r}"
         assert TRACEBACK.encode() not in blob, f"S17: {what} shows a Python traceback: {blob[:600]!r}"
         if self.token:
             assert self.token.encode("utf-8") not in blob, f"S10: {what} contains the password: {blob[:600]!r}"
@@ -861,6 +992,8 @@ class Lab:
         self.children: list[Child] = []
         self.sockets: list[socket.socket] = []
         self._extra_needles: set[bytes] = set()
+        self._uploads: dict[bytes, None] = {}
+        self._uploads_lock = threading.Lock()
         self.mp.setattr(tempfile, "tempdir", str(self.tmp))
         for name in ("TMP", "TEMP", "TMPDIR"):
             self.mp.setenv(name, str(self.tmp))
@@ -870,6 +1003,21 @@ class Lab:
     # -- what must never appear in an answer --------------------------------------
     def needles(self) -> list[bytes]:
         return [self.root.name.lower().encode()] + sorted(self._extra_needles)
+
+    def track(self, upload: bytes) -> None:
+        """Remember a picture that was uploaded: from now on no answer of any
+        server in this lab may contain it (S12 - drawings are never handed
+        out).  Only the newest ones are kept in mind."""
+        with self._uploads_lock:
+            for mark in fingerprints(upload):
+                self._uploads.pop(mark, None)
+                self._uploads[mark] = None
+            while len(self._uploads) > 160:
+                self._uploads.pop(next(iter(self._uploads)))
+
+    def upload_marks(self) -> list[bytes]:
+        with self._uploads_lock:
+            return list(self._uploads)
 
     def _note_paths(self, seen) -> None:
         """A temporary file may live outside the lab; remember where, so that
@@ -1041,6 +1189,9 @@ def kit() -> SimpleNamespace:
         UNLISTED_SECRET=UNLISTED_SECRET,
         TRACEBACK=TRACEBACK,
         SKETCH=SKETCH,
+        ITEM_DRAWING=ITEM_DRAWING,
+        drawing=drawing,
+        fingerprints=fingerprints,
         PNG_SIGNATURE=PNG_SIGNATURE,
         ID_RE=ID_RE,
         MAIN_DRIVER=MAIN_DRIVER,

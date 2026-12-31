@@ -48,6 +48,15 @@ def _pipeline_build(request: BuildRequest) -> BuildReport:
     return build_piece(request)
 
 
+def _wardrobe():
+    """The three public functions of the items module that work out what a
+    piece wears after a change (contracts/items.py), loaded on first use:
+    ``(add_item, modify_item, remove_item)``."""
+    from sketch2piece.items import add_item, modify_item, remove_item
+
+    return add_item, modify_item, remove_item
+
+
 def _bind_problem(error: OSError, host: str, port: int) -> str:
     code = error.errno
     windows_code = getattr(error, "winerror", None)
@@ -153,7 +162,7 @@ class _PieceServer:
             except (RuntimeError, OSError):
                 pass
             scrubber = Scrubber(hidden)
-            store = PieceStore(config, build, data_folder, tmp_root, scrubber, operator_note)
+            store = PieceStore(config, build, data_folder, tmp_root, scrubber, operator_note, _wardrobe)
             store.adopt()
         except BaseException:
             httpd.server_close()
@@ -244,11 +253,13 @@ class _PieceServer:
     def stop(self) -> None:
         """Stop accepting requests and free the port.
 
-        Pieces still waiting are given up.  A build that is running gets a
-        few seconds to finish; after that it is abandoned and whatever it
-        still produces is thrown away.  Callers still connected are answered
-        if that is quick and hung up on otherwise.  Safe to call more than
-        once, from any thread, and before ``start``.
+        Pieces still waiting are given up (their folders, drawing included,
+        are removed) and so are changes of items still waiting.  A build that
+        is running gets a few seconds to finish; after that it is abandoned
+        and whatever it still produces is thrown away - a piece whose items
+        were being changed is as it was before the change.  Callers still
+        connected are answered if that is quick and hung up on otherwise.
+        Safe to call more than once, from any thread, and before ``start``.
         """
         with self._stop_lock:
             with self._state_lock:
@@ -289,9 +300,16 @@ def make_server(config: ServerConfig | None = None, build: BuildFunction | None 
     Output
         A running-server object with ``host``, ``port`` (the real one, also
         when 0 was asked for), ``url`` and the methods ``start``,
-        ``serve_forever`` and ``stop``.  It keeps rules S1 - S18 of
+        ``serve_forever`` and ``stop``.  It keeps rules S1 - S23 of
         ``contracts/server.py``; addresses, fields and status codes are those
         of ``contracts/server.yaml``.
+
+    What the server keeps on disk
+        One folder per piece inside the data folder: the piece's files, its
+        document, and - privately, never handed out by any address - the
+        drawings it was sent for the piece and for each of its items, which
+        it needs to rebuild the piece when its items change.  All of it is
+        removed with the piece.
 
     What happens here, before anything is answered
         * The shared password is read from the environment variable named by
@@ -299,9 +317,11 @@ def make_server(config: ServerConfig | None = None, build: BuildFunction | None 
           password is required.
         * The port is claimed.
         * The data folder is created if missing and checked to be writable.
-        * Finished pieces found in it are made known again (S14); if there
-          are more than ``config.max_pieces`` the oldest are removed (S13).
-          Everything else in the folder is left alone.
+        * Finished pieces found in it are made known again, with their
+          items (S14); if there are more than ``config.max_pieces`` the
+          oldest are removed (S13).  What a change of items left behind that
+          was cut short when the server last stopped is cleared out of those
+          pieces' folders.  Everything else in the data folder is left alone.
 
     Errors
         ServerInputError  ``config`` is neither None nor a ServerConfig, or

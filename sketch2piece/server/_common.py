@@ -2,7 +2,8 @@
 
 Nothing here talks to the network or keeps state about pieces.  It holds the
 fixed limits (how long a caller may take, how much is buffered), the rule for
-file names the server is willing to hand out, the "hide the server's folders"
+file names the server is willing to hand out, the names of what is kept in a
+piece's folder and the rule for item ids, the "hide the server's folders"
 text filter (rule S12), the time stamps, the password check (S10) and the
 request log (S18).
 """
@@ -21,7 +22,9 @@ from datetime import datetime, timezone
 from typing import Iterable
 from urllib.parse import quote
 
-from contracts.pipeline import REPORT_FILE
+from contracts.common import is_safe_name
+from contracts.items import MAX_ITEM_ID_CHARS
+from contracts.pipeline import BASE_RECIPE_FILE, REPORT_FILE
 from contracts.server import PIECE_DOCUMENT_FILE, PIECE_ID_PATTERN
 
 # --------------------------------------------------------------------------
@@ -74,9 +77,65 @@ FILE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,199}")
 fits.  No slash, backslash, colon, blank or control character can appear, so
 such a name is always one plain address segment."""
 
-NEVER_SERVED_NAMES = frozenset({PIECE_DOCUMENT_FILE.lower(), REPORT_FILE.lower()})
-"""``report.json`` holds the server's own folder names and ``piece.json`` is
-the server's own record; neither is ever listed or handed out as a file."""
+SETTINGS_FILE = "build_settings.json"
+"""Kept privately in each piece's folder: the settings of the request that
+made the piece (description, name, height, mesh step, formats, sprites, work
+size), so that the piece can be rebuilt the same way when its items change.
+Never handed out, never part of an answer."""
+
+NEVER_SERVED_NAMES = frozenset({PIECE_DOCUMENT_FILE.lower(), REPORT_FILE.lower(), SETTINGS_FILE.lower()})
+"""``report.json`` holds the server's own folder names, ``piece.json`` is the
+server's own record and ``build_settings.json`` its private note of how the
+piece was asked for; none of them is ever listed or handed out as a file."""
+
+# --------------------------------------------------------------------------
+# What is kept where inside a piece's folder (see the top of the contract)
+# --------------------------------------------------------------------------
+BASE_DRAWING = "base"
+"""``drawings/base``: the drawing the piece was made from."""
+ITEM_DRAWING_PREFIX = "item-"
+"""``drawings/item-<item id>``: one drawing per item."""
+BASE_RECIPE = BASE_RECIPE_FILE
+"""``base_recipe.json`` directly in the piece's folder: the piece's own
+recipe, reused whenever its items change."""
+
+REVISION_DIR_RE = re.compile(r"r(0|[1-9][0-9]{0,17})")
+"""``r<revision>``: the folder holding the files of one revision."""
+_ITEM_ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,%d}" % (MAX_ITEM_ID_CHARS - 1)
+ITEM_FILE_RE = re.compile(r"item-(%s)" % _ITEM_ID)
+"""The file name of an item's drawing; group 1 is the item id."""
+ITEM_BACKUP_RE = re.compile(r"item-(%s)\.r(0|[1-9][0-9]{0,17})" % _ITEM_ID)
+"""An item's PREVIOUS drawing, put aside while a change that replaces it is
+being rebuilt: ``item-<item id>.r<revision before the change>``.  The dot
+keeps it apart from every real item file (an item id has no dot)."""
+
+
+def is_item_id(value: object) -> bool:
+    """True when ``value`` is a str the server accepts as an item id: a safe
+    name (letters, digits, '-' and '_', not starting with punctuation, not a
+    Windows device name) of at most MAX_ITEM_ID_CHARS characters.  Anything
+    else - None, bytes, an empty or over-long text, a text with a dot, a
+    slash, a blank or a line break in it - gives False.  Never raises.
+
+    Only a value that passes is ever used to make a file name."""
+    return isinstance(value, str) and len(value) <= MAX_ITEM_ID_CHARS and is_safe_name(value)
+
+
+def revision_dir_name(revision: int) -> str:
+    """``r<revision>`` - the name of the folder for one revision's files.
+    Input: a whole number >= 0 (anything else raises ValueError)."""
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+        raise ValueError("a revision is a whole number, 0 or more")
+    return "r%d" % revision
+
+
+def item_drawing_name(item_id: str) -> str:
+    """``item-<item id>`` - the file name of an item's drawing.  Input: a
+    valid item id (anything else raises ValueError, so that no other text can
+    ever become part of a file name)."""
+    if not is_item_id(item_id):
+        raise ValueError("not an item id")
+    return ITEM_DRAWING_PREFIX + item_id
 
 REPLACEMENT = "<server>"
 _MIN_SPELLING = 6

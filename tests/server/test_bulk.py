@@ -3,8 +3,12 @@
 Realistic volumes: an evening's worth of pieces described in many languages,
 many callers at once, a mixed crowd of good and bad requests, a data folder
 left behind by an earlier run with a lot in it, long lists of made-up file
-paths.  The pipeline is played by the stand-in from conftest.py, so nothing
-here draws or computes anything; what is tested is the server's bookkeeping.
+paths - and (contract revision 3) evenings of dressing pieces up: hundreds of
+items put on, changed, redrawn and taken off, by one caller after another and
+by many at once.  The pipeline is played by the stand-in from conftest.py, so
+nothing here draws or computes anything; what is tested is the server's
+bookkeeping - above all that every drawing it keeps stays private, stays with
+its own piece, and goes when its piece or its item goes.
 
 Every Faker is seeded, so every run sends the same data.  The request body is
 sent in both spellings of JSON the server has to accept: non-ASCII text as
@@ -16,19 +20,23 @@ from __future__ import annotations
 import io
 import json
 import random
+import re
 import urllib.parse
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 from faker import Faker
 
 from contracts.common import is_safe_name
 from contracts.export import ExportFormat
-from contracts.pipeline import RecipeOrigin
+from contracts.items import MAX_ITEM_ID_CHARS, MAX_ITEMS, Item, Outfit, Placement
+from contracts.pipeline import BASE_RECIPE_FILE, RecipeOrigin
 from contracts.recipe import BackMode, BaseShape, Recipe, Style, Thickness
 from contracts.server import (
+    DRAWINGS_DIR,
     PIECE_DOCUMENT_FILE,
     ErrorDocument,
     HealthDocument,
@@ -59,15 +67,46 @@ def as_model(document: dict) -> PieceDocument:
     return PieceDocument.model_validate(document)
 
 
-def post_utf8(srv, payload: dict):
+def post_utf8(srv, payload: dict, address: str = "/api/pieces"):
     """The same request, with non-ASCII text sent as plain UTF-8 and the
     character set named in the Content-Type."""
     return srv.call(
         "POST",
-        "/api/pieces",
+        address,
         body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json; charset=utf-8"},
     )
+
+
+def items_of(document: dict) -> tuple[Item, ...]:
+    return tuple(Item.model_validate(entry) for entry in document.get("items", []))
+
+
+def revision_dirs(srv, pid: str) -> set[str]:
+    folder = srv.data / pid
+    if not folder.is_dir():
+        return set()
+    return {entry.name for entry in folder.iterdir() if entry.is_dir() and re.fullmatch(r"r\d+", entry.name)}
+
+
+def holders(root: Path, uploads) -> list[str]:
+    """Every file below ``root`` (the server's data folder and the temporary
+    folder are both in there) that holds one of the uploaded pictures."""
+    marks = [upload[:64] for upload in uploads if len(upload) >= 64]
+    found = []
+    for path in sorted(root.rglob("*")):
+        try:
+            data = path.read_bytes() if path.is_file() else b""
+        except OSError:
+            continue  # it went away while we looked
+        if any(mark in data for mark in marks):
+            found.append(path.relative_to(root).as_posix())
+    return found
+
+
+def kept_for(guest) -> dict[str, bytes]:
+    """What the server must keep for a piece: its own drawing and one per item."""
+    return {"base": guest.sketch, **{f"item-{item_id}": picture for item_id, picture in guest.pictures.items()}}
 
 
 # ==========================================================================
@@ -120,7 +159,10 @@ def test_bulk_an_evening_of_pieces_described_in_many_languages(lab, kit):
             assert model.recipe == seen.report.recipe, "text must survive the trip in every language"
         if "height_mm" in fields:
             assert seen.request.height_mm == fields["height_mm"]
-        assert not seen.sketch_path.exists(), f"#{index}: the uploaded sketch is still on the server"
+        assert srv.drawings(model.id) == {"base": sketch}, f"#{index}: the sketch must be kept with its piece, byte for byte, and nothing else"
+        assert Path(seen.request.out_dir).parent.name == model.id and Path(seen.request.out_dir).name == "r0"
+        assert (model.revision, model.items) == (0, ())
+    everything = [sketch for _, sketch, _ in asked]
 
     # the list: everything, newest first, each document as it was first given
     listing = srv.get("/api/pieces").json()
@@ -147,15 +189,16 @@ def test_bulk_an_evening_of_pieces_described_in_many_languages(lab, kit):
         assert answer.status == 200, repr(answer)
         with zipfile.ZipFile(io.BytesIO(answer.body)) as bundle:
             listed = {address.rsplit("/", 1)[1] for address in document["files"].values()}
-            assert sorted(bundle.namelist()) == sorted(listed)
+            assert sorted(bundle.namelist()) == sorted(listed), "the zip holds the listed files and nothing else - no drawing"
             for filename in listed:
                 assert bundle.read(filename) == written[filename]
 
-    # and everything can be removed again
+    # and everything can be removed again - the kept sketches with it
     for pid in ids:
         assert srv.delete(f"/api/pieces/{pid}").status == 204
     assert srv.listing() == [] and srv.health()["pieces"] == 0
-    assert srv.piece_dirs() == set(), "removed pieces must leave no folder behind"
+    kit.until(lambda: srv.piece_dirs() == set(), 10, what="removed pieces to leave no folder behind")
+    assert holders(lab.root, everything) == [], "the sketch of a removed piece is still on the server"
     assert srv.get(f"/api/pieces/{ids[0]}").status == 404
 
 
@@ -190,7 +233,9 @@ def test_bulk_many_callers_at_once_each_get_their_own_piece(lab, kit):
         assert document["name"] == name and document["status"] == "done"
         assert seen.sketch_bytes == sketch, f"{name} was built from somebody else's sketch"
         assert seen.request.description == description
-        assert Path(seen.request.out_dir).name == document["id"], f"{name} was told about somebody else's piece"
+        assert Path(seen.request.out_dir).parent.name == document["id"], f"{name} was told about somebody else's piece"
+        assert seen.sketch_path.parent.parent.name == document["id"], f"{name} was built from a drawing kept with somebody else's piece"
+        assert srv.drawings(document["id"]) == {"base": sketch}, f"{name}: the kept drawing is not the one that was sent"
         assert model.status == 200 and model.body == seen.written[f"{name}.glb"], f"{name} was handed somebody else's model"
     health = srv.health()
     assert (health["pieces"], health["queued"], health["running"]) == (len(plans), 0, 0)
@@ -316,20 +361,24 @@ def test_bulk_a_mixed_crowd_of_good_and_bad_requests(lab, kit):
 # ==========================================================================
 # tidying up under volume
 # ==========================================================================
-def test_bulk_tidying_up_keeps_exactly_the_newest(lab):
+def test_bulk_tidying_up_keeps_exactly_the_newest(lab, kit):
     def error(request):
         return SketchEmptyError("Nothing was drawn.") if request.name.startswith("blank") else None
 
     keep = 12
     srv = lab.serve(lab.builder(error=error, light=True), max_pieces=keep)
-    ids, done = [], set()
+    ids, done, sketches, pictures = [], set(), [], {}
     for index in range(60):
         blank = index % 7 == 3
-        answer = srv.post({"name": f"{'blank' if blank else 'kept'}{index:03d}", "formats": ["glb"]})
+        sketches.append(kit.drawing(f"tidy {index}"))
+        answer = srv.post({"name": f"{'blank' if blank else 'kept'}{index:03d}", "formats": ["glb"]}, sketch=sketches[-1])
         assert answer.status == (422 if blank else 201), f"#{index}: {answer!r}"
         ids.append(answer.json()["id"])
         if not blank:
             done.add(ids[-1])
+            if index % 2:  # every other piece wears something by the time it is tidied away
+                pictures[index] = kit.drawing(f"tidy item {index}")
+                assert srv.add_item(ids[-1], "hat", pictures[index]).status == 200
         if index % 10 == 9:
             assert [document["id"] for document in srv.listing()] == ids[::-1][:keep], f"after {index + 1} pieces"
             assert srv.health()["pieces"] == min(keep, index + 1)
@@ -346,17 +395,37 @@ def test_bulk_tidying_up_keeps_exactly_the_newest(lab):
         document = srv.doc(pid)
         if document["status"] == "done":
             assert srv.get(document["files"]["glb"]).status == 200
+    # S12 / S13: what was tidied away took its drawings with it; what stayed kept its own
+    removed = [sketches[index] for index in range(60 - keep)] + [picture for index, picture in pictures.items() if index < 60 - keep]
+    kit.until(lambda: holders(lab.root, removed) == [], 10, what="the drawings of the pieces that were tidied away to be gone")
+    for index in range(60 - keep, 60):
+        if ids[index] in done:
+            expected = {"base": sketches[index], **({"item-hat": pictures[index]} if index in pictures else {})}
+            assert srv.drawings(ids[index]) == expected, f"piece #{index} lost or gained a drawing"
 
 
 # ==========================================================================
 # a data folder left by an earlier run, with a lot in it
 # ==========================================================================
-def plant(data: Path, pid: str, name: str, created: str, status: str, content: bytes) -> dict:
-    """Write one piece folder the way an earlier run would have left it."""
+def planted_drawing(pid: str, what: str = "base") -> bytes:
+    return b"\x89PNG\r\n\x1a\nITEM-DRAWING:planted:" + f"{pid}/{what}".encode()
+
+
+def plant(data: Path, pid: str, name: str, created: str, status: str, content: bytes, items: tuple = ()) -> dict:
+    """Write one piece folder the way an earlier run would have left it (the
+    layout in contracts/server.py: piece.json, r<revision>/ with the files,
+    drawings/ with the kept pictures, base_recipe.json)."""
     folder = data / pid
     folder.mkdir(parents=True)
     if status == "done":
-        (folder / f"{name}.glb").write_bytes(content)
+        revision = 2 * len(items)
+        (folder / f"r{revision}").mkdir()
+        (folder / f"r{revision}" / f"{name}.glb").write_bytes(content)
+        (folder / DRAWINGS_DIR).mkdir()
+        (folder / DRAWINGS_DIR / "base").write_bytes(planted_drawing(pid))
+        for item in items:
+            (folder / DRAWINGS_DIR / f"item-{item.id}").write_bytes(planted_drawing(pid, item.id))
+        (folder / BASE_RECIPE_FILE).write_text(Recipe(subject=name).model_dump_json(), encoding="utf-8")
         document = PieceDocument(
             id=pid, name=name, status=PieceStatus.DONE, created=created, finished=created,
             recipe=Recipe(subject=name), recipe_origin=RecipeOrigin.BASELINE,
@@ -365,6 +434,8 @@ def plant(data: Path, pid: str, name: str, created: str, status: str, content: b
             timings_s={"total": 0.5},
             files={"glb": f"/api/pieces/{pid}/files/{name}.glb"},
             bundle=f"/api/pieces/{pid}/bundle.zip",
+            revision=revision,
+            items=items,
         )
     elif status == "failed":
         document = PieceDocument(id=pid, name=name, status=PieceStatus.FAILED, created=created, finished=created,
@@ -398,7 +469,10 @@ def test_bulk_restart_finds_a_full_data_folder_again_and_leaves_the_rest_alone(l
         created = (start + timedelta(minutes=minutes[index])).strftime("%Y-%m-%dT%H:%M:%SZ")
         status = "done" if index < 90 else "failed" if index < 114 else "queued" if index < 122 else "running"
         content = b"glTF planted " + kit.fake_bytes(pid, 100 + index)
-        document = plant(data, pid, name, created, status, content)
+        worn = ()
+        if index % 4 == 1:  # every fourth piece of the earlier run wears something
+            worn = (Item(id="hat", y=0.1), Item(id=f"cape{index}", placement=Placement.BEHIND, hidden=bool(index % 8 == 1)))[: 1 + index % 3 % 2]
+        document = plant(data, pid, name, created, status, content, worn)
         if status in ("done", "failed"):
             planted[pid] = document
             contents[pid] = content
@@ -418,10 +492,11 @@ def test_bulk_restart_finds_a_full_data_folder_again_and_leaves_the_rest_alone(l
             (entry / PIECE_DOCUMENT_FILE).write_text(json.dumps(next(iter(planted.values()))), encoding="utf-8")
         else:
             entry = data / ("p" + fake.unique.hexify("^" * 16))  # named like a piece, but holding no valid piece.json
-            entry.mkdir()
+            (entry / DRAWINGS_DIR).mkdir(parents=True)
             if index % 2:
                 (entry / PIECE_DOCUMENT_FILE).write_text(rng.choice(["", "{", "[]", "null", '{"id": 5}', fake.sentence()]), encoding="utf-8")
             (entry / "stray.glb").write_bytes(kit.CANARY.encode())
+            (entry / DRAWINGS_DIR / "base").write_bytes(kit.CANARY.encode())
         junk_names.append(entry.name)
     before = {name: snapshot(data / name) if (data / name).is_dir() else (data / name).read_bytes() for name in junk_names}
 
@@ -441,20 +516,53 @@ def test_bulk_restart_finds_a_full_data_folder_again_and_leaves_the_rest_alone(l
             assert srv.get(f"/api/pieces/{name}").status == 404
             assert srv.get(f"/api/pieces/{name}/files/stray.glb").status == 404
             assert srv.delete(f"/api/pieces/{name}").status == 404
-    for pid in expected_order[::6]:
+            assert srv.add_item(name, "hat").status == 404, "nothing can be put on what is not a piece"
+            assert srv.remove_item(name, "base").status == 404
+    dressed = [pid for pid in expected_order if planted[pid].get("items")]
+    assert len(dressed) >= 15, "the earlier run should have left plenty of pieces that wear something"
+    for pid in expected_order[::6] + dressed:
         document = planted[pid]
         if document["status"] == "done":
             answer = srv.get(document["files"]["glb"])
-            assert answer.status == 200 and answer.body == contents[pid]
+            assert answer.status == 200 and answer.body == contents[pid], "the files of a piece lie in the folder of its revision"
             with zipfile.ZipFile(io.BytesIO(srv.get(document["bundle"]).body)) as bundle:
-                assert bundle.namelist() == [document["name"] + ".glb"]
+                assert bundle.namelist() == [document["name"] + ".glb"], "the zip holds the listed files and nothing else"
+            # the kept drawings and the base recipe are not files of the piece (S12)
+            for hidden in ("base", "drawings/base", "drawings%2fbase", "..%2fdrawings%2fbase", "item-hat", "drawings/item-hat",
+                           BASE_RECIPE_FILE, f"../{BASE_RECIPE_FILE}", f"r{document['revision']}/{document['name']}.glb"):
+                answer = srv.get(f"/api/pieces/{pid}/files/{hidden}")
+                assert answer.status == 404, f"GET .../files/{hidden}: {answer!r}"
+                assert b"ITEM-DRAWING" not in answer.body
+            assert srv.get(f"/api/pieces/{pid}/{DRAWINGS_DIR}/base").status == 404
         else:
             assert srv.get(f"/api/pieces/{pid}/bundle.zip").status in (404, 409)
 
+    # A piece of the earlier run can be dressed further when the server finds
+    # all it needs for that in its folder; if it does not, it says so (409
+    # 'NotChangeable') - it never fails in any other way, and never loses the piece.
+    changed = 0
+    for pid in dressed:
+        document = planted[pid]
+        answer = srv.change_item(pid, document["items"][0]["id"], x=0.25)
+        assert answer.status in (200, 409), f"changing an item of a piece from an earlier run: {answer!r}"
+        if answer.status == 409:
+            assert ErrorDocument.model_validate(answer.json()).error.kind == "NotChangeable"
+            assert as_model(srv.doc(pid)) == as_model(document), "a refused change must leave the piece as it was"
+            assert srv.get(document["files"]["glb"]).body == contents[pid]
+        else:
+            changed += 1
+            assert answer.json()["revision"] == document["revision"] + 1
+            assert items_of(answer.json())[0] == Item.model_validate({**document["items"][0], "x": 0.25})
+            assert srv.build.last().sketch_bytes == planted_drawing(pid), "the rebuild must start from the piece's own kept drawing"
+            assert srv.build.last().item_bytes == {item["id"]: planted_drawing(pid, item["id"]) for item in document["items"]}
+        assert srv.drawings(pid) == {"base": planted_drawing(pid), **{f"item-{item['id']}": planted_drawing(pid, item["id"]) for item in document["items"]}}
+    assert srv.build.count == changed, "nothing but the changes that were accepted is built"
+
     newest = srv.make(name="tonight")
     assert srv.listing()[0]["id"] == newest["id"], "a piece made now is newer than anything from the earlier run"
-    gone = expected_order[-1]
-    assert srv.delete(f"/api/pieces/{gone}").status == 204 and not (data / gone).exists()
+    for gone in (expected_order[-1], dressed[0]):
+        assert srv.delete(f"/api/pieces/{gone}").status == 204
+        kit.until(lambda: not (data / gone).exists(), 10, what="the folder of a removed piece (its drawings included) to be gone")
     srv.stop()
     after = {name: snapshot(data / name) if (data / name).is_dir() else (data / name).read_bytes() for name in junk_names}
     assert after == before, "what is not a piece must be left exactly as it was"
@@ -465,13 +573,15 @@ def test_bulk_restart_finds_a_full_data_folder_again_and_leaves_the_rest_alone(l
 # ==========================================================================
 def test_bulk_made_up_paths_in_many_languages_are_all_not_found(lab, kit):
     srv = lab.serve()
-    known = srv.make(name="known")
+    kept = {"base": kit.drawing("the known piece"), "item-sword": kit.drawing("its sword")}
+    known = srv.wear(srv.make(name="known", sketch=kept["base"])["id"], "sword", kept["item-sword"])
     (srv.data / "inside.txt").write_text(kit.CANARY, encoding="utf-8")
     listed = {address.rsplit("/", 1)[1] for address in known["files"].values()}
     people = fakers(5)
-    prefixes = ["/", "/api/", "/api/pieces/", f"/api/pieces/{known['id']}/", f"/api/pieces/{known['id']}/files/", "/api/health/", "/static/"]
+    prefixes = ["/", "/api/", "/api/pieces/", f"/api/pieces/{known['id']}/", f"/api/pieces/{known['id']}/files/", "/api/health/", "/static/",
+                f"/api/pieces/{known['id']}/{DRAWINGS_DIR}/", f"/api/pieces/{known['id']}/files/{DRAWINGS_DIR}/", f"/api/pieces/{known['id']}/items/"]
     tried = 0
-    for index in range(330):
+    for index in range(450):
         fake = people[LOCALES[index % len(LOCALES)]]
         made_up = [
             fake.file_name(),
@@ -485,12 +595,15 @@ def test_bulk_made_up_paths_in_many_languages_are_all_not_found(lab, kit):
             continue
         address = prefixes[index % len(prefixes)] + urllib.parse.quote(made_up, safe="/\\:~")
         answer = srv.get(address)
-        assert answer.status == 404, f"GET {address}: {answer!r}"
+        takes_changes = address.startswith(f"/api/pieces/{known['id']}/items/")  # (nothing to GET there: 404, or 405)
+        assert answer.status in ((404, 405) if takes_changes else (404,)), f"GET {address}: {answer!r}"
         ErrorDocument.model_validate(answer.json())
         assert kit.CANARY.encode() not in answer.body
+        assert b"ITEM-DRAWING:" not in answer.body, f"GET {address} handed out a drawing the server keeps"
         tried += 1
-    assert tried >= 300
-    assert srv.doc(known["id"])["status"] == "done" and srv.alive()
+    assert tried >= 420
+    assert as_model(srv.doc(known["id"])) == as_model(known) and srv.alive()
+    assert srv.drawings(known["id"]) == kept, "a kept drawing was changed or removed"
 
 
 def test_bulk_names_in_many_languages_are_accepted_exactly_when_they_are_safe(lab):
@@ -530,16 +643,28 @@ def test_bulk_names_in_many_languages_are_accepted_exactly_when_they_are_safe(la
 # ==========================================================================
 # sizes and combinations
 # ==========================================================================
-def test_bulk_sketches_of_every_size_arrive_byte_for_byte(lab):
+def test_bulk_sketches_and_item_pictures_of_every_size_arrive_and_are_kept_byte_for_byte(lab, kit):
     srv = lab.serve()
     rng = random.Random(7)
+    sent = []
     for size in (1, 2, 3, 1023, 65_536, 300_001, 1_500_000, 3_000_000):
         sketch = rng.randbytes(size)
         answer = srv.post({"name": f"size{size}"}, sketch=sketch, timeout=60.0)
         assert answer.status == 201, f"{size} bytes: {answer.status}"
         seen = srv.build.for_name(f"size{size}")
         assert seen.sketch_bytes == sketch, f"a sketch of {size} bytes did not arrive byte for byte"
-        assert not seen.sketch_path.exists()
+        pid = answer.json()["id"]
+        assert srv.drawings(pid) == {"base": sketch}, f"a sketch of {size} bytes is not kept byte for byte"
+        # ... and an item's picture of the same size, on top
+        picture = rng.randbytes(size)
+        answer = srv.add_item(pid, "big", picture, timeout=60.0)
+        assert answer.status == 200, f"an item picture of {size} bytes: {answer.status}"
+        assert srv.build.last().item_bytes == {"big": picture} and srv.build.last().sketch_bytes == sketch
+        assert srv.drawings(pid) == {"base": sketch, "item-big": picture}
+        assert srv.delete(f"/api/pieces/{pid}").status == 204
+        sent += [sketch, picture]
+    kit.until(lambda: srv.piece_dirs() == set(), 10, what="removed pieces to leave no folder behind")
+    assert holders(lab.root, sent) == [], "a drawing of a removed piece is still on the server"
 
 
 def test_bulk_every_combination_of_formats(lab, kit):
@@ -568,3 +693,320 @@ def test_bulk_every_combination_of_formats(lab, kit):
             assert all(bundle.read(filename) == seen.written[filename] for filename in expected.values())
         assert srv.get(f"/api/pieces/{document['id']}/files/report.json").status == 404
         assert srv.get(f"/api/pieces/{document['id']}/files/leftover.bin").status == 404
+
+
+# ==========================================================================
+# contract revision 3: evenings of dressing pieces up
+# ==========================================================================
+def random_settings(rng: random.Random, for_change: bool = False) -> dict:
+    """A handful of an item's settings, as a caller might send them."""
+    choices = {
+        "placement": lambda: rng.choice([placement.value for placement in Placement]),
+        "x": lambda: round(rng.uniform(-1, 2), 3),
+        "y": lambda: round(rng.uniform(-1, 2), 3),
+        "scale": lambda: round(rng.uniform(0.05, 4), 3),
+        "rotate_deg": lambda: rng.choice([-360, -90, -12.5, 0, 45, 180, 360]),
+        "flip": lambda: rng.random() < 0.5,
+        "thickness": lambda: rng.choice([thickness.value for thickness in Thickness]),
+        "hidden": lambda: rng.random() < 0.2,
+    }
+    names = rng.sample(sorted(choices), rng.randint(1 if for_change else 0, 4))
+    return {name: choices[name]() for name in names}
+
+
+def plain_id(text: str, fallback: str) -> str:
+    """Whatever Faker came up with, cut down to something that is an item id."""
+    cut = re.sub(r"[^a-z0-9_-]", "", text.lower())[:MAX_ITEM_ID_CHARS]
+    return cut if is_safe_name(cut) else fallback
+
+
+def test_bulk_an_evening_of_dressing_up(lab, kit):
+    """Ten pieces, some 170 requests to put items on, change them, redraw
+    them and take them off - checked against a plain model of what every
+    piece must wear and what the server must keep for it.  Then the server is
+    restarted, and at the end half of the pieces are removed."""
+    build = lab.builder(light=True)
+    srv = lab.serve(build, max_pieces=1000)
+    fake = Faker("en_US")
+    fake.seed_instance(9)
+    rng = random.Random(9)
+    guests = {}
+    for number in range(10):
+        name = f"guest{number:02d}"
+        sketch = kit.drawing(f"guest {number}", rng.randint(60, 3000))
+        description = fake.sentence()
+        document = srv.make(name=name, description=description, formats=["glb"], height_mm=20 + number, sketch=sketch)
+        guests[document["id"]] = SimpleNamespace(name=name, sketch=sketch, description=description, worn=[], pictures={}, revision=0)
+    order = list(guests)
+    dropped = []  # pictures that must be kept nowhere any more: refused, replaced, or their item was taken off
+    counts = dict.fromkeys(["put on", "refused", "changed", "redrawn", "taken off", "not found"], 0)
+    for step in range(170):
+        pid = rng.choice(order)
+        guest = guests[pid]
+        action = rng.choice(["add", "add", "add", "again", "change", "change", "redraw", "remove", "stranger"])
+        picture = kit.drawing(f"step {step}", rng.randint(60, 2000))
+        calls = build.count
+        if action == "add" or (action == "again" and guest.worn):
+            item_id = plain_id(rng.choice([fake.word(), fake.user_name(), fake.color_name(), fake.first_name()]), f"item{step}")
+            if action == "again":  # an id the piece already wears
+                item_id = rng.choice(guest.worn).id
+            fields = random_settings(rng)
+            answer = srv.add_item(pid, item_id, picture, **fields)
+            if item_id in guest.pictures or len(guest.worn) >= MAX_ITEMS:
+                assert answer.status == 409, f"step {step}: {answer!r}"
+                kind = ErrorDocument.model_validate(answer.json()).error.kind
+                allowed = ({"ItemExists"} if item_id in guest.pictures else set()) | ({"TooManyItems"} if len(guest.worn) >= MAX_ITEMS else set())
+                assert kind in allowed, f"step {step}: wrong reason {kind!r} for refusing {item_id!r}"
+                dropped.append(picture)
+                counts["refused"] += 1
+                assert build.count == calls
+                continue
+            guest.worn.append(Item(id=item_id, **fields))
+            guest.pictures[item_id] = picture
+            counts["put on"] += 1
+        elif action == "stranger" or not guest.worn:
+            answer = rng.choice([
+                lambda: srv.change_item(pid, "nosuchitem", picture, hidden=True),
+                lambda: srv.remove_item(pid, "nosuchitem"),
+                lambda: srv.change_item("p" + fake.hexify("^" * 16), "hat", x=0.5),
+            ])()
+            assert answer.status == 404, f"step {step}: {answer!r}"
+            ErrorDocument.model_validate(answer.json())
+            dropped.append(picture)
+            counts["not found"] += 1
+            assert build.count == calls
+            continue
+        else:
+            item = rng.choice(guest.worn)
+            if action == "remove":
+                answer = srv.remove_item(pid, item.id)
+                guest.worn = [other for other in guest.worn if other.id != item.id]
+                dropped.append(guest.pictures.pop(item.id))
+                counts["taken off"] += 1
+            else:
+                fields = random_settings(rng, for_change=action == "change")
+                answer = srv.change_item(pid, item.id, picture if action == "redraw" else None, **fields)
+                changed = Item.model_validate({**item.model_dump(mode="json"), **fields})
+                guest.worn = [changed if other.id == item.id else other for other in guest.worn]
+                if action == "redraw":
+                    dropped.append(guest.pictures[item.id])
+                    guest.pictures[item.id] = picture
+                counts["redrawn" if action == "redraw" else "changed"] += 1
+        assert answer.status == 200, f"step {step} ({action}): {answer!r}"
+        guest.revision += 1
+        assert build.count == calls + 1, f"step {step}: one change, one rebuild"
+        document = answer.json()
+        assert document["revision"] == guest.revision and items_of(document) == tuple(guest.worn), f"step {step} ({action})"
+        seen = build.last()
+        assert seen.problem is None and seen.request.name == guest.name
+        assert seen.outfit == Outfit(revision=guest.revision, items=tuple(guest.worn))
+        assert seen.sketch_bytes == guest.sketch and seen.item_bytes == guest.pictures, f"step {step}: the rebuild was given a wrong picture"
+    assert min(counts.values()) >= 8, f"the evening should hold plenty of everything: {counts}"
+
+    def check(server, pid, guest):
+        document = server.doc(pid)
+        assert document["revision"] == guest.revision and items_of(document) == tuple(guest.worn), guest.name
+        assert server.drawings(pid) == kept_for(guest), f"{guest.name}: the kept drawings are not exactly the piece's own and one per item"
+        assert revision_dirs(server, pid) == {f"r{guest.revision}"}, f"{guest.name}: only the newest revision's folder may be left"
+        handed_out = server.served(document)
+        listed = {address.rsplit("/", 1)[1] for address in document["files"].values()}
+        assert {name[4:] for name in handed_out if name.startswith("zip:")} == listed, "the zip holds the listed files and nothing else"
+        for name, data in handed_out.items():
+            assert b"ITEM-DRAWING:" not in data, f"{guest.name}: {name} holds a drawing"
+        return document, handed_out
+
+    before = {}
+    for pid, guest in guests.items():
+        kit.until(lambda: srv.drawings(pid) == kept_for(guest), 10, what="the drawings of items that were taken off or redrawn to be gone")
+        document, handed_out = check(srv, pid, guest)
+        last = [seen for seen in build.calls if seen.request.name == guest.name and seen.report is not None][-1]
+        assert handed_out["glb"] == last.written[f"{guest.name}.glb"], f"{guest.name}: the model is not that of the last rebuild"
+        before[pid] = (document, handed_out)
+    assert build.count == len(guests) + sum(guest.revision for guest in guests.values())
+    assert holders(lab.root, dropped) == [], "a picture that was refused, replaced, or whose item was taken off is still on the server"
+    assert srv.health()["pieces"] == len(guests)
+
+    # S14: after a restart everything is as it was - and can be dressed further
+    srv.stop()
+    rebuild = lab.builder(light=True)
+    again = lab.serve(rebuild, max_pieces=1000)
+    assert {document["id"] for document in again.listing()} == set(order), "every piece is known again after the restart"
+    for pid, guest in guests.items():
+        document, handed_out = check(again, pid, guest)
+        assert as_model(document) == as_model(before[pid][0]) and handed_out == before[pid][1], f"{guest.name} changed over the restart"
+    assert rebuild.count == 0, "nothing is built again on a restart"
+    for pid in order[:5]:
+        guest = guests[pid]
+        if len(guest.worn) < MAX_ITEMS and "afterparty" not in guest.pictures:
+            guest.pictures["afterparty"] = kit.drawing(f"after the restart {guest.name}")
+            guest.worn.append(Item(id="afterparty", placement=Placement.BESIDE))
+            answer = again.add_item(pid, "afterparty", guest.pictures["afterparty"], placement="beside")
+        else:
+            dropped.append(guest.pictures.pop(guest.worn[0].id))
+            answer = again.remove_item(pid, guest.worn.pop(0).id)
+        assert answer.status == 200, f"{guest.name} must still be changeable after a restart: {answer!r}"
+        guest.revision += 1
+        seen = rebuild.last()
+        assert seen.outfit == Outfit(revision=guest.revision, items=tuple(guest.worn))
+        assert seen.sketch_bytes == guest.sketch and seen.item_bytes == guest.pictures
+        assert (seen.request.name, seen.request.description, seen.request.height_mm) == (guest.name, guest.description, 20 + order.index(pid)), (
+            "also after a restart a rebuild uses the settings of the original request"
+        )
+        assert [fmt.value for fmt in seen.request.formats] == ["glb"]
+        kit.until(lambda: again.drawings(pid) == kept_for(guest), 10, what="the kept drawings to follow the change")
+        check(again, pid, guest)
+
+    # S7 / S12: when a piece goes, its drawings go - and nobody else's
+    for pid in order[5:]:
+        assert again.delete(f"/api/pieces/{pid}").status == 204
+    kit.until(lambda: again.piece_dirs() == set(order[:5]), 10, what="the folders of the removed pieces to be gone")
+    gone = [picture for pid in order[5:] for picture in kept_for(guests[pid]).values()]
+    assert holders(lab.root, gone + dropped) == [], "drawings of removed pieces are still on the server"
+    for pid in order[:5]:
+        check(again, pid, guests[pid])
+
+
+def test_bulk_many_players_dress_their_own_pieces_at_once(lab, kit):
+    build = lab.builder(delay=0.005, light=True)
+    srv = lab.serve(build, workers=4, max_queue=1000, max_pieces=1000)
+    players = []
+    for index in range(24):
+        name = f"player{index:02d}"
+        sketch = kit.drawing(f"{name} base", 100 + 31 * index)
+        players.append(SimpleNamespace(
+            name=name, sketch=sketch, pid=srv.make(name=name, formats=["glb"], sketch=sketch)["id"],
+            hat=kit.drawing(f"{name} hat"), cape=kit.drawing(f"{name} cape"), better=kit.drawing(f"{name} better hat"),
+        ))
+
+    def evening(player):
+        return [
+            srv.add_item(player.pid, "hat", player.hat, x=0.5, y=0.125, timeout=60.0),
+            srv.add_item(player.pid, "cape", player.cape, placement="behind", timeout=60.0),
+            srv.change_item(player.pid, "hat", player.better, rotate_deg=15, timeout=60.0),
+            srv.remove_item(player.pid, "cape", timeout=60.0),
+        ]
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(evening, players))
+
+    assert build.max_active <= 4, f"workers is 4, but {build.max_active} builds ran at the same time"
+    assert build.count == len(players) * 5, "every piece is built once and rebuilt once per change"
+    for player, answers in zip(players, results):
+        assert [answer.status for answer in answers] == [200] * 4, f"{player.name}: {answers!r}"
+        assert [answer.json()["revision"] for answer in answers] == [1, 2, 3, 4]
+        document = srv.doc(player.pid)
+        assert document["revision"] == 4 and items_of(document) == (Item(id="hat", x=0.5, y=0.125, rotate_deg=15),), player.name
+        assert as_model(document) == as_model(answers[-1].json())
+        kit.until(lambda: srv.drawings(player.pid) == {"base": player.sketch, "item-hat": player.better}, 10,
+                  what=f"exactly {player.name}'s own drawing and newest hat to be kept")
+        mine = sorted((seen for seen in build.calls if seen.request.name == player.name), key=lambda seen: seen.outfit.revision)
+        assert [seen.outfit.revision for seen in mine] == [0, 1, 2, 3, 4]
+        expected = [{}, {"hat": player.hat}, {"hat": player.hat, "cape": player.cape},
+                    {"hat": player.better, "cape": player.cape}, {"hat": player.better}]
+        for seen, pictures in zip(mine, expected):
+            assert seen.problem is None
+            assert seen.sketch_bytes == player.sketch, f"{player.name} was rebuilt from somebody else's drawing"
+            assert seen.item_bytes == pictures, f"{player.name} was rebuilt with a wrong or somebody else's item picture"
+            assert seen.out_dir.parent.name == player.pid and seen.out_dir.name == f"r{seen.outfit.revision}"
+        model = srv.get(document["files"]["glb"])
+        assert model.status == 200 and model.body == mine[-1].written[f"{player.name}.glb"], f"{player.name} was handed somebody else's model"
+        assert revision_dirs(srv, player.pid) == {"r4"}
+    health = srv.health()
+    assert (health["pieces"], health["queued"], health["running"]) == (len(players), 0, 0)
+    replaced = [picture for player in players for picture in (player.hat, player.cape)]
+    kit.until(lambda: holders(lab.root, replaced) == [], 10, what="the replaced pictures, and those of the items that were taken off, to be gone")
+
+
+def test_bulk_a_crowd_changing_one_piece_at_once_never_mixes_anything_up(lab, kit):
+    """Sixteen callers at a time all try to put an item on the same piece.
+    One change is made at a time: everyone else is told 409 'Busy' (S23) and
+    leaves no trace.  The waves go on until the piece wears all it can."""
+    build = lab.builder(delay=0.02, light=True)
+    srv = lab.serve(build, workers=4, max_queue=1000)
+    sketch = kit.drawing("the shared piece")
+    pid = srv.make(name="shared", formats=["glb"], sketch=sketch)["id"]
+    winners, turned_away, reasons = [], [], set()
+    wave = 0
+    while len(winners) < MAX_ITEMS:
+        wave += 1
+        assert wave <= 60, "the piece never got its items"
+        crowd = [(f"w{wave:02d}n{number:02d}", kit.drawing(f"wave {wave} number {number}")) for number in range(16)]
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            answers = list(pool.map(lambda entry: srv.add_item(pid, entry[0], entry[1], timeout=60.0), crowd))
+        won = 0
+        for (item_id, picture), answer in zip(crowd, answers):
+            if answer.status == 200:
+                winners.append((answer.json()["revision"], item_id, picture))
+                assert answer.json()["items"][-1]["id"] == item_id, "the answer to a change shows that change"
+                won += 1
+                continue
+            assert answer.status == 409, f"{item_id}: {answer!r}"
+            reasons.add(ErrorDocument.model_validate(answer.json()).error.kind)
+            turned_away.append(picture)
+        assert won >= 1, "when nobody else is changing the piece, one of the callers must get through"
+    assert reasons <= {"Busy", "TooManyItems"}, f"unexpected reasons for turning a caller away: {reasons}"
+    assert "Busy" in reasons, "sixteen at once were never told to wait their turn"
+
+    winners.sort()
+    assert [revision for revision, _, _ in winners] == list(range(1, MAX_ITEMS + 1)), "every change that was made got the next revision"
+    document = srv.doc(pid)
+    assert document["revision"] == MAX_ITEMS
+    assert [item["id"] for item in document["items"]] == [item_id for _, item_id, _ in winners], "the items are worn in the order they were put on"
+    assert build.count == 1 + MAX_ITEMS, "a caller who was turned away must not cause a build"
+    pictures = {item_id: picture for _, item_id, picture in winners}
+    kit.until(lambda: srv.drawings(pid) == {"base": sketch, **{f"item-{item_id}": picture for item_id, picture in pictures.items()}}, 10,
+              what="exactly the pictures of the items that were put on to be kept")
+    kit.until(lambda: holders(lab.root, turned_away) == [], 10, what="the pictures of the callers who were turned away to be gone")
+    last = build.last()
+    assert last.outfit.revision == MAX_ITEMS and last.item_bytes == pictures and last.sketch_bytes == sketch
+    assert srv.get(document["files"]["glb"]).body == last.written["shared.glb"]
+    assert revision_dirs(srv, pid) == {f"r{MAX_ITEMS}"}
+
+    # full: from now on everybody is told so
+    late = kit.drawing("one too many")
+    answer = srv.add_item(pid, "onemore", late)
+    assert answer.status == 409 and ErrorDocument.model_validate(answer.json()).error.kind == "TooManyItems", repr(answer)
+    assert build.count == 1 + MAX_ITEMS and holders(lab.root, [late]) == []
+    assert as_model(srv.doc(pid)) == as_model(document)
+
+
+def test_bulk_item_ids_in_many_languages_are_accepted_exactly_when_they_are_plain_names(lab, kit):
+    srv = lab.serve(lab.builder(light=True))
+    sketch = kit.drawing("the model")
+    pid = srv.make(name="model", formats=["glb"], sketch=sketch)["id"]
+    people = fakers(10)
+    accepted = refused = 0
+    for index in range(112):
+        fake = people[LOCALES[index % len(LOCALES)]]
+        item_id = [
+            fake.first_name(),
+            fake.user_name(),
+            fake.word(),
+            fake.slug(),
+            fake.file_name(),
+            fake.last_name() + "_" + str(fake.random_int(1, 99)),
+            fake.name(),
+            fake.user_name().replace(".", "-")[:MAX_ITEM_ID_CHARS],
+        ][index % 8]
+        picture = kit.drawing(f"candidate {index}")
+        lab.track(picture)
+        calls = srv.build.count
+        payload = {"id": item_id, "drawing": kit.b64(picture), "placement": "beside"}
+        address = f"/api/pieces/{pid}/items"
+        answer = post_utf8(srv, payload, address) if index % 2 else srv.call("POST", address, json_body=payload)
+        if is_safe_name(item_id) and len(item_id) <= MAX_ITEM_ID_CHARS:
+            assert answer.status == 200, f"{item_id!r} is a plain name: {answer!r}"
+            assert items_of(answer.json()) == (Item(id=item_id, placement=Placement.BESIDE),)
+            assert srv.build.last().item_bytes == {item_id: picture}
+            assert srv.drawings(pid) == {"base": sketch, f"item-{item_id}": picture}
+            assert srv.remove_item(pid, item_id).status == 200
+            accepted += 1
+        else:
+            assert answer.status == 400, f"{item_id!r} is not a plain name: {answer!r}"
+            assert "id" in ErrorDocument.model_validate(answer.json()).error.message
+            assert srv.build.count == calls, "a refused item must not be built"
+            refused += 1
+        kit.until(lambda: srv.drawings(pid) == {"base": sketch}, 10, what="nothing but the piece's own drawing to be kept")
+    assert accepted >= 30 and refused >= 30, f"the list should hold plenty of both: {accepted} accepted, {refused} refused"
+    assert srv.doc(pid)["items"] == [] and srv.doc(pid)["revision"] == 2 * accepted
+    assert [path.name for path in srv.drawings_dir(pid).iterdir()] == ["base"], "the drawings folder holds one file again"

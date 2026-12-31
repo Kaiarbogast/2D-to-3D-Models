@@ -347,7 +347,11 @@ class Pipeline(Protocol):
                 report.json (this BuildReport as JSON).  Nothing is written
                 outside out_dir.
             L7  WARNINGS from every stage are collected, prefixed as
-                described on BuildReport, in stage order.
+                described on BuildReport, in stage order.  NO SENTENCE TWICE:
+                a warning whose whole text (prefix included) has already been
+                collected is not added again.  (With items the piece is read
+                twice - on its own and with its items, L9 - and would
+                otherwise say the same thing twice.)
             L8  ``timings_s`` has a non-negative number for every stage that
                 ran, and 'total'.
             L9  ITEMS.  When ``request.outfit`` has no items, everything is

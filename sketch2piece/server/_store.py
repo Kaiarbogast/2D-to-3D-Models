@@ -54,6 +54,34 @@ Rules of the house
       A link inside a folder is removed as a link; what it points at is
       never touched.
 
+A file held for a moment is not a failure (S21)
+    On Windows an antivirus program or the search index often opens a file
+    the instant it has been written; for that instant the file cannot be
+    replaced, renamed or removed.  Wherever the server saves one of its own
+    small files - a piece's record, its settings, its base recipe, an item's
+    drawing - and wherever a held file would otherwise make a request fail
+    (putting a drawing back after a change that did not happen, clearing the
+    folder a change is about to build into, reading the settings, reading
+    the records on start), it tries again with short pauses for up to
+    ``SAVE_RETRY_SECONDS`` before giving up (``_patiently``, ``_try_file``).
+    * What counts as "held": the errors Windows gives for it - "access
+      denied" and "in use by another process" (``PermissionError``) - and a
+      few "busy" error numbers (``_is_held``).  Not waited for: a folder
+      that is missing, a folder sitting where the file should be, a file
+      marked read-only, a full disk - none of them goes away by waiting.
+    * The first pause is a hundredth of a second and the pauses grow to a
+      tenth, so a file that is let go at once costs next to nothing.
+    * The waiting is done without holding the lock of the table of pieces,
+      so other pieces are answered meanwhile; the one lock that belongs to a
+      single piece's files is only ever held for one try.
+    * When a save is given up, its temporary file is removed again.
+    * DONE MEANS SAVED.  A piece is never called DONE unless its record is
+      on disk.  When the record of a NEW piece cannot be saved, the piece
+      FAILS ('InternalError') although its build succeeded; it then has no
+      record at all, so its folder goes with the piece, or on the next start
+      like an unfinished piece's.  When the record of a CHANGE cannot be
+      saved, the change has not happened: the piece is exactly as it was.
+
 One place per piece
     Everything about a piece hangs on its ``_Piece`` record: the document,
     the folder, the table of files and the lock for its files.  A build is a
@@ -95,6 +123,7 @@ A rebuild that outlives its server
 from __future__ import annotations
 
 import collections
+import errno
 import json
 import math
 import os
@@ -129,6 +158,7 @@ from contracts.server import (
     DRAWINGS_DIR,
     HIDDEN_FILE_KEYS,
     PIECE_DOCUMENT_FILE,
+    SAVE_RETRY_SECONDS,
     ItemChange,
     ItemRequest,
     PieceDocument,
@@ -196,9 +226,34 @@ _NOT_OURS = "not ours"
 _SWEEP_SECONDS = 1.0
 """How often an idle worker tries again to remove an old revision's folder
 that could not be removed when it was replaced (a file in it was in use)."""
-_RECORDING_PATIENCE_S = 5.0
+_RECORDING_PATIENCE_S = 2 * SAVE_RETRY_SECONDS + 4.0
 """How long ``stop`` waits, beyond its patience with running builds, for a
-build that HAS ended to be written down (a moment of disk work)."""
+build that HAS ended to be written down - a moment of disk work, or, when
+another program holds the files, at most two rounds of ``SAVE_RETRY_SECONDS``
+(the record, and the recipe or the folder's tidying)."""
+_QUICK_PATIENCE_S = 0.3
+"""How long a small file operation is tried again when nothing asks for more
+(tidying on start, sweeping): as long as it always was."""
+_PAUSE_FIRST_S = 0.01
+_PAUSE_MOST_S = 0.1
+"""The pauses between tries at a file another program holds: they start at
+the first value and double up to the second, so that a file let go at once
+costs next to nothing and a file held for seconds is not hammered."""
+_HELD_WINERRORS = frozenset({5, 32, 33})
+"""Windows' own numbers for "access denied", "in use by another process" and
+"another process has locked a part of the file"."""
+_HELD_ERRNOS = frozenset(
+    number
+    for number in (
+        errno.EACCES,
+        errno.EPERM,
+        errno.EBUSY,
+        getattr(errno, "ETXTBSY", None),
+        errno.EAGAIN,
+    )
+    if number is not None
+)
+"""Error numbers that say "busy" or "not allowed just now"."""
 _isjunction = getattr(os.path, "isjunction", lambda path: False)
 
 # A rebuild cannot be interrupted.  When a server is stopped in the middle of
@@ -567,36 +622,140 @@ def _wipe_folder(path: object, *, mark: bool) -> bool:
         return not os.path.lexists(folder)
 
 
-def _write_whole(path: object, text: str) -> None:
-    """Write a small text file, complete or not at all."""
+def _is_held(problem: object) -> bool:
+    """Does this error say "another program has the file open just now" -
+    the kind of trouble that goes away by itself (S21)?
+
+    True for the errors Windows gives when a file that is open elsewhere is
+    replaced, renamed, removed, written or read: "access denied" and "in use
+    by another process" (both arrive as ``PermissionError``), a locked part
+    of a file, and the "busy" error numbers of other systems.  False for
+    everything that waiting cannot cure - nothing there, something already
+    there, not a folder, a full disk, a name that cannot be used - and for
+    anything that is not an ``OSError`` at all.  Never raises.
+    """
+    if not isinstance(problem, OSError):
+        return False
+    if isinstance(problem, (FileNotFoundError, FileExistsError, NotADirectoryError, IsADirectoryError)):
+        return False
+    if isinstance(problem, PermissionError):
+        return True
+    return getattr(problem, "winerror", None) in _HELD_WINERRORS or problem.errno in _HELD_ERRNOS
+
+
+def _stuck_for_good(path: object) -> bool:
+    """After an error that looks like "held": is what sits at ``path`` in
+    fact something no waiting will move - a folder where the file should be,
+    or a file marked read-only?  (Windows answers "access denied" for both,
+    exactly as for a file another program holds.)  False when nothing is
+    there or it cannot be looked at.  Never raises."""
+    try:
+        info = os.lstat(os.fspath(path))  # type: ignore[arg-type]
+    except (OSError, ValueError, TypeError):
+        return False
+    return stat.S_ISDIR(info.st_mode) or not info.st_mode & stat.S_IWRITE
+
+
+def _patiently(action: Callable[[], Any], deadline: float, *in_the_way: object) -> Any:
+    """Do one small file operation and give back what it returns; when it
+    fails because another program holds the file (``_is_held``), try again
+    with short, growing pauses until ``deadline`` (a ``time.monotonic()``
+    value) has passed - one last try is made at the deadline (S21).
+
+    ``in_the_way`` names the paths the operation writes over: when one of
+    them turns out to be a folder or a read-only file the error is passed on
+    at once, because that never goes away.
+
+    Errors: whatever ``action`` raised last - at once when it is not a
+    "held" error, otherwise when the deadline has passed.  With a deadline
+    that has already passed ``action`` is tried exactly once.
+    """
+    pause = _PAUSE_FIRST_S
+    while True:
+        try:
+            return action()
+        except OSError as problem:
+            left = deadline - time.monotonic()
+            if left <= 0 or not _is_held(problem) or any(_stuck_for_good(path) for path in in_the_way):
+                raise
+        time.sleep(min(pause, left))
+        pause = min(pause * 2, _PAUSE_MOST_S)
+
+
+def _read_small(path: object, limit: int) -> bytes:
+    """The first ``limit`` bytes of a file.  Errors: OSError."""
+    with open(os.fspath(path), "rb") as handle:  # type: ignore[arg-type]
+        return handle.read(limit)
+
+
+def _write_whole(path: object, text: str, patience: float = SAVE_RETRY_SECONDS) -> None:
+    """Write a small text file, complete or not at all: the text is written
+    under a temporary name beside the target (``<name>.tmp``) and then moved
+    over it in one step.
+
+    A FILE HELD FOR A MOMENT IS NOT A FAILURE (S21): when writing the
+    temporary file or moving it over the target fails because another
+    program holds one of them, it is tried again with short pauses for up to
+    ``patience`` seconds in all (``_patiently``).  The caller must not hold
+    a lock others wait for.
+
+    Errors: OSError (also ValueError for a path that cannot be used) - at
+    once when the trouble is not of the passing kind (the folder is missing,
+    a folder or a read-only file sits where the target should be, the disk
+    is full), otherwise when ``patience`` has run out.  The target is then
+    exactly as it was and the temporary file is removed again.  Only if the
+    temporary file is itself still held does it stay for now: removing it
+    is tried for a moment and then left to whatever comes first - the next
+    save (which writes over it), the next tidying of the piece's folder
+    (``_settle``: before every change and on start) or the removal of the
+    piece.  It is never handed out and never counts as a record.
+    """
     target = os.fspath(path)  # type: ignore[arg-type]
     partial = target + ".tmp"
-    try:
+    deadline = time.monotonic() + max(0.0, patience)
+
+    def write() -> None:
         with open(partial, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
             if not text.endswith("\n"):
                 handle.write("\n")
-        os.replace(partial, target)
+
+    try:
+        _patiently(write, deadline, partial)
+        _patiently(lambda: os.replace(partial, target), deadline, target)
     except BaseException:
-        try:
-            os.remove(partial)
-        except OSError:
-            pass
+        if not _stuck_for_good(partial):  # (a folder of that name is not the server's to remove)
+            _try_file(lambda: os.remove(partial))
         raise
 
 
-def _try_file(action: Callable[[], None]) -> bool:
-    """Do one small file operation, with a few more tries when the file is
-    in use for a moment.  True when it worked (or there was nothing to do)."""
-    for attempt in range(4):
+def _try_file(action: Callable[[], None], patience: float = _QUICK_PATIENCE_S, *in_the_way: object) -> bool:
+    """Do one small file operation, with more tries when it does not work at
+    once.  True when it worked (or there was nothing to do: the file is not
+    there); False when it was given up.  Never raises on account of the
+    disk.
+
+    Any trouble is tried again for ``_QUICK_PATIENCE_S``; trouble that says
+    another program holds the file (``_is_held``) is tried again for
+    ``patience`` seconds in all, with short, growing pauses (S21) - unless
+    one of the paths ``in_the_way`` (what the operation removes or writes
+    over) is a folder or a read-only file, which no waiting moves.
+    """
+    started = time.monotonic()
+    pause = _PAUSE_FIRST_S
+    while True:
         try:
             action()
             return True
         except FileNotFoundError:
             return True
-        except OSError:
-            time.sleep(0.05 * (attempt + 1))
-    return False
+        except OSError as problem:
+            spent = time.monotonic() - started
+            waited_for = _is_held(problem) and not any(_stuck_for_good(path) for path in in_the_way)
+            if spent >= (patience if waited_for else min(patience, _QUICK_PATIENCE_S)):
+                return False
+        time.sleep(pause)
+        pause = min(pause * 2, _PAUSE_MOST_S)
 
 
 class PieceStore:
@@ -766,6 +925,11 @@ class PieceStore:
         removed and how many pieces were left alone.  Nothing is said about a
         count of zero.
 
+        A record another program holds at that moment is waited for (S21):
+        reading the records is given ``SAVE_RETRY_SECONDS`` in all - for all
+        of them together, however many are held - before such a piece is
+        left alone.
+
         From here on this store is the one that looks after the data folder
         (see ``_KEEPERS``).
 
@@ -784,13 +948,14 @@ class PieceStore:
         found: list[tuple[int, int, _Piece]] = []
         unfinished: list[str] = []
         left_alone = 0
+        patient_until = time.monotonic() + SAVE_RETRY_SECONDS  # for all the records together
         for entry in entries:
-            piece = self._adopt_one(entry)
+            piece = self._adopt_one(entry, patient_until)
             if piece is not None:
                 found.append((piece.created_key[0], piece.finish_key[0], piece))
             elif PIECE_ID_RE.fullmatch(entry.name) is not None:
                 try:
-                    verdict = self._what_is_left(entry.path)
+                    verdict = self._what_is_left(entry.path, patient_until)
                 except Exception:
                     verdict = _UNREADABLE  # cannot tell: never removed
                 if verdict == _UNFINISHED:
@@ -820,10 +985,14 @@ class PieceStore:
                         % (piece.id, printable(type(exc).__name__, 60))
                     )
 
-    def _what_is_left(self, path: object) -> str:
+    def _what_is_left(self, path: object, patient_until: float | None = None) -> str:
         """What is the folder at ``path``, which the caller found directly in
         the data folder, named like a piece id (S14)?  It is only asked about
         folders that are not a piece this server has taken in.
+
+        A ``piece.json`` another program holds at that moment is tried again
+        until ``patient_until`` (a ``time.monotonic()`` value; None: for a
+        moment only) before it counts as unreadable (S21).
 
         ``_UNFINISHED``     a real folder (not a link) that carries the marker
                             (a real file of that name, empty or not, not a
@@ -848,27 +1017,25 @@ class PieceStore:
         if not _is_plain_dir(folder) or not _is_plain_file(os.path.join(folder, MARKER)):
             return _NOT_OURS
         doc_path = os.path.join(folder, PIECE_DOCUMENT_FILE)
-        for attempt in range(3):
-            # Only "it is not there" counts as not there: any other trouble
-            # with looking at the record means "cannot tell".
-            try:
-                info = os.lstat(doc_path)
-                if _is_link(doc_path) or not stat.S_ISREG(info.st_mode):
-                    return _UNFINISHED  # a folder or a link of that name is no record
-                if info.st_size > MAX_DOCUMENT_BYTES:
-                    return _UNREADABLE
-                with open(doc_path, "rb") as handle:
-                    raw = handle.read(MAX_DOCUMENT_BYTES + 1)
-            except FileNotFoundError:
-                return _UNFINISHED
-            except (OSError, ValueError):
-                time.sleep(0.05 * (attempt + 1))
-                continue
-            said = _says_finished(raw)
-            if said is None:
+        if patient_until is None:
+            patient_until = time.monotonic() + _QUICK_PATIENCE_S
+        # Only "it is not there" counts as not there: any other trouble with
+        # looking at the record means "cannot tell".
+        try:
+            info = os.lstat(doc_path)
+            if _is_link(doc_path) or not stat.S_ISREG(info.st_mode):
+                return _UNFINISHED  # a folder or a link of that name is no record
+            if info.st_size > MAX_DOCUMENT_BYTES:
                 return _UNREADABLE
-            return _SAYS_FINISHED if said else _UNFINISHED
-        return _UNREADABLE
+            raw = _patiently(lambda: _read_small(doc_path, MAX_DOCUMENT_BYTES + 1), patient_until)
+        except FileNotFoundError:
+            return _UNFINISHED
+        except (OSError, ValueError):
+            return _UNREADABLE
+        said = _says_finished(raw)
+        if said is None:
+            return _UNREADABLE
+        return _SAYS_FINISHED if said else _UNFINISHED
 
     def _clear_unfinished(self, names: list[str], left_alone: int) -> None:
         """Remove the folders unfinished pieces left behind (S14) and tell
@@ -914,7 +1081,11 @@ class PieceStore:
                 % (left_alone, "" if left_alone == 1 else "s")
             )
 
-    def _adopt_one(self, entry: os.DirEntry) -> _Piece | None:
+    def _adopt_one(self, entry: os.DirEntry, patient_until: float = 0.0) -> _Piece | None:
+        """The finished piece in the folder ``entry``, or None when there is
+        none that can be taken in (see ``adopt``).  A record another program
+        holds at that moment is tried again until ``patient_until`` (a
+        ``time.monotonic()`` value) before it is given up (S21)."""
         name = entry.name
         if PIECE_ID_RE.fullmatch(name) is None:
             return None
@@ -925,8 +1096,7 @@ class PieceStore:
             info = os.lstat(doc_path)
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_DOCUMENT_BYTES:
                 return None
-            with open(doc_path, "rb") as handle:
-                raw = handle.read(MAX_DOCUMENT_BYTES + 1)
+            raw = _patiently(lambda: _read_small(doc_path, MAX_DOCUMENT_BYTES + 1), patient_until)
             doc = PieceDocument.model_validate_json(raw)
         except (OSError, ValueError):
             return None
@@ -1191,7 +1361,19 @@ class PieceStore:
         finished: int,
     ) -> None:
         """The second half of ``_finish``: everything that is written down
-        about a first build that has ended."""
+        about a first build that has ended.
+
+        DONE MEANS SAVED (S21): a piece is only ever called DONE once its
+        record is on disk.  When the record of a piece whose build succeeded
+        cannot be saved - another program still holds the file after
+        ``SAVE_RETRY_SECONDS``, or it cannot be written at all - the piece
+        FAILS instead: status FAILED, kind 'InternalError', the general
+        message, answer 500, no files.  No record is written for it then
+        (the file could not be written a moment ago), so its folder - the
+        drawing included - goes the way an unfinished piece's does: with the
+        piece when it is removed or tidied away, and otherwise on the next
+        start (S14).  ``_save_document`` has told the person running the
+        server, in one line without a path."""
         doc: PieceDocument | None = None
         files: dict[str, str] = {}
         http_status = 201
@@ -1224,7 +1406,19 @@ class PieceStore:
             )
         elif report is not None:
             self._save_base_recipe(piece, report.recipe)
-        self._save_document(piece, doc)
+        saved = self._save_document(piece, doc)
+        if not saved and doc.status is PieceStatus.DONE:
+            # S21, DONE MEANS SAVED: a piece that would not be there after a
+            # restart is never reported as done.
+            http_status, files = 500, {}
+            doc = PieceDocument(
+                id=piece.id,
+                name=piece.name,
+                status=PieceStatus.FAILED,
+                created=piece.doc.created,
+                finished=micros_to_text(finished),
+                error=self._internal_error(),
+            )
         with self._cond:
             piece.doc = doc
             piece.status = doc.status
@@ -1354,7 +1548,14 @@ class PieceStore:
 
     def _save_document(self, piece: _Piece, doc: PieceDocument) -> bool:
         """Write ``piece.json`` (S4, S21), complete or not at all.  True when
-        it was written."""
+        it was written.
+
+        When another program holds the file it is tried again for up to
+        ``SAVE_RETRY_SECONDS`` (S21, see ``_write_whole``); callers do not
+        hold the lock of the table of pieces meanwhile.  False - with a note
+        for the person running the server - when it could not be written;
+        the record on disk, if there was one, is then exactly as it was and
+        no temporary file is left.  Never raises."""
         try:
             os.makedirs(piece.folder, exist_ok=True)
             _write_whole(os.path.join(piece.folder, PIECE_DOCUMENT_FILE), doc.model_dump_json(indent=2))
@@ -1368,7 +1569,8 @@ class PieceStore:
 
     def _save_base_recipe(self, piece: _Piece, recipe: Recipe) -> None:
         """Keep the piece's own recipe as ``base_recipe.json`` in its folder
-        (S4), exactly as the build reported it, for later changes (S20)."""
+        (S4), exactly as the build reported it, for later changes (S20).  A
+        file held for a moment is waited for as in ``_save_document``."""
         try:
             _write_whole(piece.folder / BASE_RECIPE, recipe.model_dump_json(indent=2))
         except Exception as exc:
@@ -1444,18 +1646,21 @@ class PieceStore:
             pass
         return sorted(numbers)
 
-    def _remove_revision(self, piece: _Piece, revision: int, *, tries: int = 4) -> bool:
+    def _remove_revision(self, piece: _Piece, revision: int, *, tries: int = 4, patience: float = 0.0) -> bool:
         """Remove ``<piece folder>/r<revision>``.  True when it is gone
         afterwards.  Never touches anything else and never follows a link (a
         link of that name is left where it is and counts as not removed).
 
         A file in it that another program has open cannot be deleted on
-        Windows: the removal is tried ``tries`` times with short pauses and
-        then given up for now (S22: whoever calls tries again later)."""
+        Windows: the removal is tried ``tries`` times with short pauses - and
+        with ``patience`` above zero for at least that many seconds (S21) -
+        and then given up for now (S22: whoever calls tries again later)."""
         if not self._own_folder(piece):
             return False
         path = os.fspath(self._revision_dir(piece, revision))
-        for attempt in range(max(1, tries)):
+        patient_until = time.monotonic() + max(0.0, patience)
+        attempt = 0
+        while True:
             # The lock is held for one try only: handing out the piece's
             # current files never waits for the pauses between the tries.
             with piece.io_lock:
@@ -1470,11 +1675,13 @@ class PieceStore:
                     return True
                 except OSError:
                     pass
-            if attempt + 1 < tries:
-                time.sleep(0.05 * (attempt + 1))
+            attempt += 1
+            if attempt >= tries and time.monotonic() >= patient_until:
+                break
+            time.sleep(min(0.05 * attempt, 0.15))
         return not os.path.lexists(path)
 
-    def _settle(self, piece: _Piece) -> tuple[bool, list[int]]:
+    def _settle(self, piece: _Piece, patience: float = 0.0, needed: int | None = None) -> tuple[bool, list[int]]:
         """Make a piece's folder agree with its document.
 
         * Every ``r<M>`` other than the document's revision is removed: the
@@ -1486,9 +1693,20 @@ class PieceStore:
           removed otherwise; then every ``item-<id>`` whose item the piece
           does not wear is removed - the drawing of an item that was taken
           off, or one sent with a change that did not happen (S12).
+        * A temporary file left by a save that could not be completed
+          (``piece.json.tmp`` and its like) is removed.
 
         Must only be called while nothing else is changing the piece: when it
         is read back on start, or by whoever holds its ``changing`` mark.
+
+        A FILE HELD FOR A MOMENT (S21): with ``patience`` above zero - given
+        wherever a request's answer depends on the outcome - a drawing that
+        another program holds is waited for, for up to that many seconds for
+        all of them together; so is the one revision folder ``needed`` (the
+        folder a change is about to build into, or the one a change that
+        did not happen has left).  Other old revision folders are never
+        waited for: an idle worker removes them later.  Without ``patience``
+        everything gets a few quick tries only.
 
         Returns ``(drawings_ok, left)``: whether the drawings are now as they
         should be, and the numbers of the revision folders that could not be
@@ -1498,13 +1716,27 @@ class PieceStore:
             doc = piece.doc
         if not self._own_folder(piece) or not _is_plain_dir(piece.folder):
             return True, []
+        patient_until = time.monotonic() + max(0.0, patience)
+
+        def remaining() -> float:
+            return max(_QUICK_PATIENCE_S, patient_until - time.monotonic())
+
         current = doc.revision
         wearing = {item.id for item in doc.items}
         left = [
             number
             for number in self._revision_numbers(piece)
-            if number != current and not self._remove_revision(piece, number)
+            if number != current
+            and not self._remove_revision(
+                piece, number, patience=patient_until - time.monotonic() if number == needed else 0.0
+            )
         ]
+        # The temporary file of a save that was given up, or that was cut
+        # short by the server being killed: it goes now if it is still there.
+        for name in (PIECE_DOCUMENT_FILE, BASE_RECIPE, SETTINGS_FILE):
+            partial = os.path.join(piece.folder, name + ".tmp")
+            if _is_plain_file(partial):
+                _try_file(lambda: os.remove(partial), _QUICK_PATIENCE_S, partial)
         drawings = os.path.join(piece.folder, DRAWINGS_DIR)
         if not _is_plain_dir(drawings):
             return True, left
@@ -1523,16 +1755,16 @@ class PieceStore:
             item_id, number = match.group(1), int(match.group(2))
             if number == current and item_id in wearing:
                 target = os.path.join(drawings, item_drawing_name(item_id))
-                ok &= _try_file(lambda: os.replace(aside, target))
+                ok &= _try_file(lambda: os.replace(aside, target), remaining(), target)
             else:
-                ok &= _try_file(lambda: os.remove(aside))
+                ok &= _try_file(lambda: os.remove(aside), remaining(), aside)
         for name in names:
             match = ITEM_FILE_RE.fullmatch(name)
             if match is None or match.group(1) in wearing:
                 continue
             stray = os.path.join(drawings, name)
             if _is_plain_file(stray):
-                ok &= _try_file(lambda: os.remove(stray))
+                ok &= _try_file(lambda: os.remove(stray), remaining(), stray)
         return ok, left
 
     def delete(self, piece_id: str) -> str:
@@ -1818,7 +2050,10 @@ class PieceStore:
         queued = False
         try:
             outfit = self._new_outfit(piece, doc, plan)
-            drawings_ok, left = self._settle(piece)
+            # S21: a file another program holds for a moment - a drawing that
+            # is to go, something in the folder this change builds into - is
+            # waited for before the change is turned away.
+            drawings_ok, left = self._settle(piece, SAVE_RETRY_SECONDS, outfit.revision)
             if not drawings_ok or outfit.revision in left:
                 self._note("the folder of piece %s could not be made ready for a change" % piece.id)
                 raise StoreFailure()
@@ -1850,7 +2085,8 @@ class PieceStore:
         finally:
             if not queued:
                 if touched:
-                    self._settle(piece)  # the request's drawing goes, the previous one comes back
+                    # the request's drawing goes, the previous one comes back
+                    self._settle(piece, SAVE_RETRY_SECONDS)
                 with self._cond:
                     if slot:
                         self._queued -= 1
@@ -1968,8 +2204,13 @@ class PieceStore:
         try:
             if not _is_plain_file(path) or os.path.getsize(path) > MAX_DOCUMENT_BYTES:
                 raise ValueError("no usable settings file")
-            with open(path, "rb") as handle:
-                settings = _Settings.model_validate_json(handle.read(MAX_DOCUMENT_BYTES + 1))
+            # S21: a settings file another program holds for a moment is
+            # waited for, so that the piece is not rebuilt with other settings
+            # than its own.
+            raw = _patiently(
+                lambda: _read_small(path, MAX_DOCUMENT_BYTES + 1), time.monotonic() + SAVE_RETRY_SECONDS
+            )
+            settings = _Settings.model_validate_json(raw)
             if settings.name != doc.name:
                 settings = settings.model_copy(update={"name": doc.name})
             return settings, ""
@@ -1994,13 +2235,22 @@ class PieceStore:
         config = self.config
         if plan.drawing is not None:
             target = os.fspath(self._item_drawing(piece, plan.item_id))
+            drawing = plan.drawing
+            # S21: the item's present drawing may have been written a moment
+            # ago and still be held by another program - that is waited for.
+            patient_until = time.monotonic() + SAVE_RETRY_SECONDS
+
+            def write() -> None:
+                with open(target, "wb") as handle:
+                    handle.write(drawing)
+
             if plan.kind == "modify":
                 # The item's present drawing is put aside under a name that
                 # says which revision it belongs to; it comes back if the
                 # change does not happen and goes if it does.
-                os.replace(target, "%s.r%d" % (target, doc.revision))
-            with open(target, "wb") as handle:
-                handle.write(plan.drawing)
+                aside = "%s.r%d" % (target, doc.revision)
+                _patiently(lambda: os.replace(target, aside), patient_until, aside)
+            _patiently(write, patient_until, target)
         settings, note = self._settings_of(piece, doc)
         sketch = self._base_drawing(piece)
         pictures = {item.id: self._item_drawing(piece, item.id) for item in outfit.items}
@@ -2172,14 +2422,19 @@ class PieceStore:
             status, error = failure if failure is not None else (
                 500, PieceError(kind="InternalError", message=_INTERNAL_CHANGE)
             )
-            self._settle(piece)  # the document is unchanged: the folder goes back to it
+            # The document is unchanged: the folder goes back to it - the new
+            # revision's folder goes, an item's previous drawing comes back
+            # (S21; a file held for a moment is waited for).
+            self._settle(piece, SAVE_RETRY_SECONDS, change.outfit.revision)
             with self._cond:
                 change.status, change.error = status, error
         else:
             with self._cond:
                 piece.doc = doc  # S22: the document and the files switch together
                 piece.files = files
-            _, left = self._settle(piece)  # the previous revision goes
+            # The previous revision goes (an idle worker tries again if a file
+            # in it is in use), and so does the drawing of an item taken off.
+            _, left = self._settle(piece, SAVE_RETRY_SECONDS)
             with self._cond:
                 change.status, change.document = 200, doc
                 if left:

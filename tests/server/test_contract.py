@@ -59,6 +59,7 @@ from contracts.server import (
     MARKER_FILE,
     PIECE_DOCUMENT_FILE,
     PIECE_ID_PATTERN,
+    SAVE_RETRY_SECONDS,
     ErrorDocument,
     HealthDocument,
     ItemChange,
@@ -5622,3 +5623,446 @@ def test_S14_S7_removing_a_piece_while_another_program_has_one_of_its_files_open
     assert [doc["id"] for doc in second.listing()] == [other["id"]], "a piece that was removed never comes back - not even after a restart"
     assert second.get(f"/api/pieces/{pid}").status == 404
     assert second.add_item(other["id"], "hat").status == 200, "the piece next to it is still there and can still be changed"
+
+
+# ==========================================================================
+# ==========================================================================
+#   Rule S21, last paragraph: A FILE HELD FOR A MOMENT IS NOT A FAILURE
+#
+#   On Windows a virus scanner or the search index often opens a file the
+#   instant it has been written; for that instant it cannot be replaced.
+#   When the server cannot save a piece's record (or another small file of
+#   its own) because another program holds it, it tries again for up to
+#   SAVE_RETRY_SECONDS before giving up: a file that is released within one
+#   second never fails a request - wherever the server saves a record.
+#
+#   "Held" in these tests means: opened for reading by somebody else, the
+#   way such programs do it - everybody may still read the file, nobody can
+#   write to it, replace it or remove it until it is let go.
+# ==========================================================================
+# ==========================================================================
+_KERNEL32 = []
+
+
+def hold_open(path: Path):
+    """Open the file the way a virus scanner does (see above).  Gives the
+    function that lets go of it - or None when the file could not be opened
+    like that (not on Windows; or the file is being written this instant)."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    if not _KERNEL32:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        _KERNEL32.append(kernel32)
+    kernel32 = _KERNEL32[0]
+    # GENERIC_READ; FILE_SHARE_READ (and nothing else); OPEN_EXISTING; FILE_ATTRIBUTE_NORMAL
+    handle = kernel32.CreateFileW(str(path), 0x80000000, 0x00000001, None, 3, 0x00000080, None)
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        return None
+    return lambda: kernel32.CloseHandle(handle)
+
+
+class Held:
+    """A file another program has open for a while."""
+
+    def __init__(self, path: Path) -> None:
+        self._release = hold_open(path)
+        if self._release is None:
+            pytest.skip("on this computer a file cannot be held the way a virus scanner holds it")
+        self._guard = threading.Lock()
+        self._timer = None
+        self.since = time.monotonic()
+        self.lasted = None
+
+    def let_go(self) -> None:
+        with self._guard:
+            if self._release is not None:
+                self._release()
+                self._release = None
+                self.lasted = time.monotonic() - self.since
+
+    def let_go_after(self, seconds: float) -> None:
+        self._timer = threading.Timer(seconds, self.let_go)
+        self._timer.daemon = True
+        self._timer.start()
+
+
+def require_holding(lab) -> None:
+    """Skip the test on a computer where a file that is held like this can
+    still be written or replaced (there the rule has nothing to do)."""
+    probe, spare = lab.root / "hold_probe.txt", lab.root / "hold_probe.new"
+    probe.write_bytes(b"old")
+    spare.write_bytes(b"new")
+    held = Held(probe)
+    blocked = 0
+    try:
+        try:
+            os.replace(spare, probe)
+        except OSError:
+            blocked += 1
+        try:
+            with open(probe, "wb"):
+                pass
+        except OSError:
+            blocked += 1
+        readable = probe.read_bytes() == b"old"
+    finally:
+        held.let_go()
+        for path in (probe, spare):
+            path.unlink(missing_ok=True)
+    if blocked != 2 or not readable:
+        pytest.skip("on this computer a file that another program has open can still be written or replaced")
+
+
+def record_says(record: Path, document: dict) -> bool:
+    try:
+        return same(json.loads(record.read_text(encoding="utf-8")), document)
+    except (OSError, ValueError):
+        return False
+
+
+def top_level(folder: Path) -> set[str]:
+    """What lies directly in a piece's folder - the revision folder under one name whatever its number."""
+    return {re.sub(r"^r\d+$", "r<revision>", name) for name in listing_of(folder)}
+
+
+# the three ways to change what a piece wears (the piece wears a sword), and what it wears afterwards
+SAVE_CHANGES = {
+    "an item is put on": (lambda srv, pid, picture, **more: srv.add_item(pid, "shield", picture, **more), ["shield", "sword"]),
+    "an item is changed": (lambda srv, pid, picture, **more: srv.change_item(pid, "sword", x=0.25, **more), ["sword"]),
+    "an item is redrawn": (lambda srv, pid, picture, **more: srv.change_item(pid, "sword", picture, **more), ["sword"]),
+    "an item is taken off": (lambda srv, pid, picture, **more: srv.remove_item(pid, "sword", **more), []),
+}
+
+
+def test_S21_the_server_keeps_trying_for_at_least_the_second_the_rule_promises():
+    assert isinstance(SAVE_RETRY_SECONDS, (int, float)) and SAVE_RETRY_SECONDS >= 1.0
+
+
+@pytest.mark.parametrize("held_s", [0.3, 1.0], ids=["held for 0.3 s", "held for 1 s"])
+@pytest.mark.parametrize("change", ["an item is put on", "an item is changed", "an item is taken off"])
+def test_S21_a_record_another_program_holds_for_a_moment_does_not_fail_a_change(lab, kit, change, held_s):
+    require_holding(lab)
+    srv = lab.serve()
+    pid = srv.make(name="knight")["id"]
+    before = srv.wear(pid, "sword")
+    folder = srv.data / pid
+    record = folder / PIECE_DOCUMENT_FILE
+    lay_before = top_level(folder)
+    act, worn = SAVE_CHANGES[change]
+
+    held = Held(record)  # another program has the record open ...
+    try:
+        held.let_go_after(held_s)  # ... and lets go of it a moment later
+        answer = act(srv, pid, kit.drawing("HELD new picture", 300), timeout=SAVE_RETRY_SECONDS + 60)
+    finally:
+        held.let_go()
+
+    if held.lasted < SAVE_RETRY_SECONDS - 0.5:  # (always, unless this computer stood still for seconds)
+        assert answer.status == 200, (
+            f"{change} while another program held piece.json for {held.lasted:.2f} s: {answer!r} - a file that is released within one second never fails a request")
+    assert answer.status in (200, 500)
+    if answer.status == 200:
+        doc = answer.json()
+        assert doc["status"] == "done" and doc["revision"] == before["revision"] + 1
+        assert sorted(item["id"] for item in doc["items"]) == worn
+        if change == "an item is changed":
+            assert doc["items"][0]["x"] == 0.25
+        # the document is saved - the one that was answered
+        kit.until(lambda: record_says(record, doc), 5, what="piece.json to hold the document that was answered")
+        assert same(srv.doc(pid), doc)
+        kit.until(lambda: top_level(folder) == lay_before, 5, what="the piece's folder to hold what it held before and nothing else (nothing half-written)")
+        srv.stop()
+        assert same(lab.serve().doc(pid), doc), "after a restart the piece is as it was answered"
+
+
+@pytest.mark.parametrize("change", list(SAVE_CHANGES))
+def test_S21_a_record_held_for_longer_than_the_server_keeps_trying_fails_the_change_cleanly(lab, kit, change):
+    require_holding(lab)
+    srv = lab.serve()
+    pid = srv.make(name="knight", sketch=kit.drawing("HELD knight", 400))["id"]
+    srv.wear(pid, "sword", kit.drawing("HELD sword", 300))
+    other = srv.make(name="other")
+    folder = srv.data / pid
+    was, files_before, builds = snapshot(srv, pid), tree(folder), srv.build.count
+    picture = kit.drawing("HELD new picture", 300)
+    act, _ = SAVE_CHANGES[change]
+
+    held = Held(folder / PIECE_DOCUMENT_FILE)  # held for as long as the request takes: the server has to give up by itself
+    try:
+        started = time.monotonic()
+        answer = act(srv, pid, picture, timeout=SAVE_RETRY_SECONDS + 30)
+        waited = time.monotonic() - started
+        assert answer.status == 500, f"{change} while piece.json could not be saved at all: {answer!r}"
+        assert ErrorDocument.model_validate(answer.json()).error.kind == "InternalError"
+        assert waited >= 1.0, f"the server gave up after {waited:.2f} s - but a file that is released within one second must never fail a request"
+        assert srv.alive(), "giving up on one record must not stop the server"
+        assert same(srv.doc(other["id"]), other) and srv.get(other["files"]["glb"]).status == 200
+    finally:
+        held.let_go()
+
+    # after the release: the piece is exactly as it was before the change
+    assert_as_before(srv, pid, was, "the change could not be saved")
+    assert srv.build.count == builds + 1, "the build is called once for a change - not again for every try at saving"
+
+    def unchanged() -> bool:
+        return {name: blob for name, blob in tree(folder).items() if name != PIECE_DOCUMENT_FILE} == {
+            name: blob for name, blob in files_before.items() if name != PIECE_DOCUMENT_FILE}
+
+    try:
+        kit.until(unchanged, 10)
+    except AssertionError:
+        now = tree(folder)
+        raise AssertionError(
+            "after a change that could not be saved the piece's folder must hold exactly what it held before; "
+            f"new: {sorted(set(now) - set(files_before))}, gone: {sorted(set(files_before) - set(now))}, "
+            f"changed: {sorted(name for name in set(now) & set(files_before) if now[name] != files_before[name] and name != PIECE_DOCUMENT_FILE)}"
+        ) from None
+    if change in ("an item is put on", "an item is redrawn"):
+        assert_kept_nowhere(lab, picture, "the drawing came with a change that failed")
+    # ... and it can be changed as ever
+    again = srv.change_item(pid, "sword", y=0.4)
+    assert again.status == 200 and again.json()["revision"] == was["the document"].revision + 1
+
+
+def test_S21_while_the_server_waits_for_a_held_record_other_pieces_are_answered(lab, kit):
+    require_holding(lab)
+    srv = lab.serve()
+    pid = srv.make(name="knight")["id"]
+    before = srv.wear(pid, "sword")
+    other = srv.make(name="other")
+    result = {}
+
+    def change() -> None:
+        try:
+            result["answer"] = srv.change_item(pid, "sword", x=0.3, timeout=SAVE_RETRY_SECONDS + 60)
+        except Exception as problem:  # noqa: BLE001 - shown below
+            result["problem"] = problem
+
+    held = Held(srv.data / pid / PIECE_DOCUMENT_FILE)
+    worker = threading.Thread(target=change, daemon=True)
+    try:
+        worker.start()
+        time.sleep(0.3)  # by now the piece is rebuilt and the server is waiting for the record
+        assert worker.is_alive(), f"the change was answered although its record could not be saved yet: {result}"
+        answers = {
+            "the other piece": srv.get(f"/api/pieces/{other['id']}", timeout=SAVE_RETRY_SECONDS + 30),
+            "a file of the other piece": srv.get(other["files"]["glb"], timeout=SAVE_RETRY_SECONDS + 30),
+            "the health check": srv.get("/api/health", timeout=SAVE_RETRY_SECONDS + 30),
+        }
+        # Had the server made these wait until it was through with the held piece, that piece's own answer
+        # would be here a moment later; a server that answers them meanwhile is still waiting for the record.
+        time.sleep(0.3)
+        still_waiting = worker.is_alive()
+    finally:
+        held.let_go()
+    worker.join(SAVE_RETRY_SECONDS + 90)
+
+    for what, answer in answers.items():
+        assert answer.status == 200, f"{what} while another piece waits for its record: {answer!r}"
+    assert same(answers["the other piece"].json(), other)
+    assert still_waiting, "the other piece was answered only after the server had finished with the piece whose record was held"
+    assert "problem" not in result and not worker.is_alive(), f"the change itself never came back: {result}"
+    answer = result["answer"]
+    if held.lasted < 1.0:
+        assert answer.status == 200, f"the record was let go after {held.lasted:.2f} s: {answer!r}"
+    assert answer.status in (200, 500)
+    if answer.status == 200:
+        assert answer.json()["revision"] == before["revision"] + 1
+
+
+class Scanner(threading.Thread):
+    """Plays the virus scanner: every file lying directly in a piece's folder
+    (the record and the server's other small files) is opened the instant it
+    has been written or replaced, and kept open for ``hold_s`` seconds."""
+
+    def __init__(self, data: Path, hold_s: float) -> None:
+        super().__init__(daemon=True)
+        self.data, self.hold_s = data, hold_s
+        self.grabbed: dict[str, int] = {}
+        self._known: dict[str, tuple] = {}
+        self._open: dict[str, tuple] = {}
+        self._halt = threading.Event()
+
+    def run(self) -> None:
+        while not self._halt.is_set():
+            now = time.monotonic()
+            for key in [key for key, (_, due) in self._open.items() if due <= now]:
+                self._open.pop(key)[0]()
+            try:
+                folders = [entry.path for entry in os.scandir(self.data) if PIECE_FOLDER_NAME.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)]
+            except OSError:
+                folders = []
+            for folder in folders:
+                try:
+                    entries = [(entry.path, entry.name, os.stat(entry.path)) for entry in os.scandir(folder) if entry.is_file(follow_symlinks=False)]
+                except OSError:
+                    continue
+                for path, name, stat in entries:
+                    mark = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+                    if path in self._open or self._known.get(path) == mark:
+                        continue
+                    release = hold_open(Path(path))
+                    if release is not None:
+                        self._open[path] = (release, time.monotonic() + self.hold_s)
+                        self._known[path] = mark
+                        self.grabbed[name] = self.grabbed.get(name, 0) + 1
+            time.sleep(0.002)
+        for release, _ in self._open.values():
+            release()
+        self._open.clear()
+
+    def finish(self) -> None:
+        self._halt.set()
+        self.join(10)
+
+
+PIECE_FOLDER_NAME = re.compile(PIECE_ID_PATTERN)
+
+
+@pytest.mark.parametrize("held_s", [0.3, 1.0], ids=["each held for 0.3 s", "each held for 1 s"])
+def test_S21_with_a_scanner_opening_every_record_the_instant_it_is_written_no_request_fails(lab, kit, held_s):
+    """What happened on the busy machine, on purpose: each request comes
+    straight after the one before, whose freshly saved record a scanner still
+    has open."""
+    require_holding(lab)
+    srv = lab.serve()
+    scanner = Scanner(srv.data, held_s)
+    scanner.start()
+    try:
+        made = srv.post({"name": "knight"}, timeout=SAVE_RETRY_SECONDS + 60)  # a new piece: built and saved under the scanner's eyes
+        assert made.status == 201 and made.json()["status"] == "done", f"a new piece while a scanner opens its files for {held_s} s each: {made!r}"
+        pid = made.json()["id"]
+        steps = [
+            ("the sword is put on", lambda: srv.add_item(pid, "sword", timeout=SAVE_RETRY_SECONDS + 60)),
+            ("the sword is moved", lambda: srv.change_item(pid, "sword", x=0.25, timeout=SAVE_RETRY_SECONDS + 60)),
+            ("a shield is put on", lambda: srv.add_item(pid, "shield", timeout=SAVE_RETRY_SECONDS + 60)),
+            ("the sword is taken off", lambda: srv.remove_item(pid, "sword", timeout=SAVE_RETRY_SECONDS + 60)),
+        ]
+        answers = [(what, act()) for what, act in steps]
+    finally:
+        scanner.finish()
+
+    for revision, (what, answer) in enumerate(answers, 1):
+        assert answer.status == 200, f"'{what}' failed although no file was ever held for longer than {held_s} s: {answer!r}"
+        assert answer.json()["revision"] == revision
+    final = answers[-1][1].json()
+    assert [item["id"] for item in final["items"]] == ["shield"]
+    assert scanner.grabbed.get(PIECE_DOCUMENT_FILE, 0) >= 3, f"(the test's own premise: the scanner did hold the record again and again - it held {scanner.grabbed})"
+    record = srv.data / pid / PIECE_DOCUMENT_FILE
+    kit.until(lambda: record_says(record, final), 5, what="piece.json to hold the last answered document")
+    srv.stop()
+    assert same(lab.serve().doc(pid), final), "after a restart the piece is as it was last answered"
+
+
+def hold_the_record_of_a_piece_in_the_making(srv, kit, pid: str) -> Held:
+    """Another program holds ``piece.json`` of a piece that is still being
+    built.  A server that keeps no record of a piece in the making has no
+    such file yet; then one is put there first - the record such a piece
+    would have, saying 'running' - so that there is something to hold.  To
+    the server it comes to the same: a record it cannot put in place."""
+    record = srv.data / pid / PIECE_DOCUMENT_FILE
+    try:
+        kit.until(record.is_file, 0.5)
+    except AssertionError:
+        record.write_bytes(unfinished_document(pid, "running"))
+    return Held(record)
+
+
+@pytest.mark.parametrize("held_s", [0.3, 1.0], ids=["held for 0.3 s", "held for 1 s"])
+def test_S21_a_new_pieces_record_held_for_a_moment_while_its_build_ends_does_not_fail_the_piece(lab, kit, held_s):
+    """A build that finished is saved as patiently as a change."""
+    require_holding(lab)
+    gate = lab.gate()
+    build = lab.builder(gate=gate)
+    srv = lab.serve(build)
+    answer = srv.post({"name": "knight", "wait": False})
+    assert answer.status == 202
+    pid = answer.json()["id"]
+    record = srv.data / pid / PIECE_DOCUMENT_FILE
+    build.wait_started()
+    held = hold_the_record_of_a_piece_in_the_making(srv, kit, pid)
+    try:
+        held.let_go_after(held_s)
+        gate.set()
+        done = srv.wait_for(pid, timeout=SAVE_RETRY_SECONDS + 30)
+    finally:
+        held.let_go()
+    if held.lasted >= SAVE_RETRY_SECONDS - 0.5:  # (never, unless this computer stood still for seconds)
+        assert done["status"] in ("done", "failed")
+        return
+    assert done["status"] == "done", (
+        f"a new piece whose record another program held for {held.lasted:.2f} s when its build ended: {done} - "
+        "a file that is released within one second never fails a request")
+    kit.until(lambda: record_says(record, done), 5, what="piece.json to hold the finished piece")
+    srv.stop()
+    assert same(lab.serve().doc(pid), done), "after a restart the finished piece is known again"
+
+
+@pytest.mark.parametrize("waiting", [False, True], ids=["asked for without waiting", "asked for and waited for"])
+def test_S21_done_means_saved_a_new_piece_whose_record_cannot_be_saved_fails_and_is_never_called_done(lab, kit, waiting):
+    """The server never reports a piece as DONE that would not be there after
+    a restart: when the record of a new piece still cannot be saved after
+    SAVE_RETRY_SECONDS, the piece FAILS (kind 'InternalError'), although its
+    build succeeded."""
+    require_holding(lab)
+    gate = lab.gate()
+    build = lab.builder(gate=gate)
+    srv = lab.serve(build)
+    result = {}
+    if waiting:
+        def ask() -> None:
+            try:
+                result["answer"] = srv.post({"name": "knight"}, timeout=SAVE_RETRY_SECONDS + 90)
+            except Exception as problem:  # noqa: BLE001 - shown below
+                result["problem"] = problem
+
+        worker = threading.Thread(target=ask, daemon=True)
+        worker.start()
+        build.wait_started()
+        (pid,) = [doc["id"] for doc in srv.listing()]
+    else:
+        first = srv.post({"name": "knight", "wait": False})
+        assert first.status == 202
+        pid = first.json()["id"]
+        build.wait_started()
+
+    held = hold_the_record_of_a_piece_in_the_making(srv, kit, pid)  # ... and it is not let go while the server tries
+    seen = []
+    try:
+        gate.set()  # the build ends well - but its record cannot be saved
+        deadline = time.monotonic() + SAVE_RETRY_SECONDS + 60
+        while True:
+            status = srv.doc(pid)["status"]
+            if not seen or seen[-1] != status:
+                seen.append(status)
+            if status in ("done", "failed") or time.monotonic() > deadline:
+                break
+            time.sleep(0.02)
+        assert "done" not in seen, f"THE PIECE WAS REPORTED AS DONE ALTHOUGH ITS RECORD COULD NOT BE SAVED (it went {seen}) - after a restart it would not be there"
+        final = srv.doc(pid)
+        assert final["status"] == "failed", f"a new piece whose record could not be saved must end FAILED; it went {seen}"
+        assert PieceDocument.model_validate(final).error.kind == "InternalError"
+        assert srv.get(f"/api/pieces/{pid}/bundle.zip").status in (404, 409), "a piece that failed hands out no files"
+        if waiting:
+            worker.join(SAVE_RETRY_SECONDS + 90)
+            assert "answer" in result, f"the request that waited for the piece never came back: {result}"
+            answer = result["answer"]
+            assert answer.status == 500, f"the answer for a piece that could not be saved: {answer!r}"
+            assert answer.json()["id"] == pid and answer.json()["status"] == "failed" and answer.json()["error"]["kind"] == "InternalError"
+        assert srv.alive(), "giving up on one record must not stop the server"
+        assert [doc["status"] for doc in srv.listing() if doc["id"] == pid] == ["failed"]
+    finally:
+        held.let_go()
+
+    other = srv.make(name="other")  # the server goes on as ever
+    assert srv.doc(pid)["status"] == "failed", "it does not turn DONE afterwards either"
+    srv.stop()
+    listed = {doc["id"]: doc["status"] for doc in lab.serve().listing()}
+    assert listed.get(pid) in (None, "failed"), f"after a restart the piece that could not be saved is listed as {listed.get(pid)}"
+    assert listed.get(other["id"]) == "done"

@@ -313,6 +313,29 @@ def make_server(config: ServerConfig | None = None, build: BuildFunction | None 
         (``.sketch2piece``), put there before anything else, by which the
         server knows the folder as its own.
 
+    A file held for a moment is not a failure (S21)
+        When another program (an antivirus program, the search index) holds
+        one of the server's own small files at the moment the server wants
+        to save, replace or read it - a piece's record, its settings, its
+        base recipe, an item's drawing - the server tries again with short
+        pauses for up to ``SAVE_RETRY_SECONDS`` (3 s) before it gives up; a
+        file let go within a second never makes a request fail.  Other
+        pieces are answered meanwhile.  When a save is given up, the record
+        on disk is as it was: a change is then answered 500 with the piece
+        exactly as before, a new piece whose settings could not be kept is
+        answered 500 with nothing left behind.  The same patience is used
+        once, for all records together, when the records are read on start.
+
+    Done means saved (S21)
+        A piece is never reported as DONE unless its record is on disk.  A
+        new piece whose build succeeded but whose record could not be saved
+        FAILS: its document says FAILED with kind 'InternalError' (a waiting
+        ``POST /api/pieces`` answers 500 with that document, ``GET`` shows
+        it), and one line on standard error says so without a folder path.
+        Such a piece has no record, so after a restart it is not there: its
+        folder, drawing included, is removed with the piece (DELETE, tidying
+        up) or, at the latest, on the next start like an unfinished one.
+
     What happens here, before anything is answered
         * The shared password is read from the environment variable named by
           ``config.token_env``.  Unset, empty, or ``token_env`` None: no

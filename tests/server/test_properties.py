@@ -1,0 +1,768 @@
+"""Property-based tests for ``sketch2piece.server`` (black box, Hypothesis).
+
+The boundary is hammered with generated input: valid requests in every
+combination, requests that are wrong in every way the generator can think of,
+arbitrary bytes on the wire, addresses built from trick fragments, passwords
+that are nearly right, error messages stuffed with server folders, and random
+sequences of making / failing / removing pieces checked against a small model
+of what the server must then hold.
+
+Hypothesis runs derandomised and without an example database, so every run
+tries the same inputs.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import string
+import urllib.parse
+from pathlib import Path
+
+import pytest
+from hypothesis import HealthCheck, Phase, assume, example, given, settings
+from hypothesis import strategies as st
+from pydantic import ValidationError
+
+from contracts.common import RESERVED_NAMES, is_safe_name
+from contracts.export import ExportFormat
+from contracts.interpret import BackendKind, ModelConfig
+from contracts.pipeline import BuildRequest
+from contracts.recipe import BackMode, BaseShape, Recipe, Style, Thickness
+from contracts.server import (
+    PIECE_ID_PATTERN,
+    ErrorDocument,
+    HealthDocument,
+    PieceDocument,
+    PieceRequest,
+    ServerConfig,
+)
+from contracts.sketch import SketchEmptyError, SketchInputError, SketchOptions
+from sketch2piece.server import make_server  # noqa: F401 - the module under test must be importable
+
+PASSWORD = "Pr0perty-pa55/word+=:~z"
+OLLAMA = ModelConfig(kind="ollama", model="qwen-test:2b", url="http://127.0.0.1:9")
+JSON_HEADERS = {"Content-Type": "application/json"}
+LIMIT = 4096
+STRANGER = "pfeedfacecafebeef"  # a folder named like a piece that no server ever made
+
+
+def props(examples: int, shrink: bool = True):
+    """``shrink=False`` for the tests where a failing try costs seconds of
+    waiting and a smaller example would explain nothing more."""
+    return settings(
+        max_examples=examples,
+        deadline=None,
+        derandomize=True,
+        database=None,
+        suppress_health_check=list(HealthCheck),
+        print_blob=False,
+        phases=list(Phase) if shrink else [Phase.explicit, Phase.reuse, Phase.generate],
+    )
+
+
+# --------------------------------------------------------------------------
+# the servers these tests share
+# --------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def world(shared_lab, kit):
+    lab = shared_lab
+    state = {"template": None, "raise": None}
+
+    def error(request):
+        if state["raise"] is not None:
+            return state["raise"]
+        template = state["template"]
+        if template is None:
+            return None
+        sketch, out = Path(request.sketch), Path(request.out_dir)
+        data = out.parent
+        return SketchInputError(
+            template.format(
+                sketch=sketch, sketch_posix=sketch.as_posix(), sketch_repr=repr(str(sketch)),
+                out=out, out_posix=out.as_posix(), out_repr=repr(str(out)),
+                data=data, data_posix=data.as_posix(), data_repr=repr(str(data)),
+                tmp=sketch.parent, tmp_posix=sketch.parent.as_posix(), tmp_repr=repr(str(sketch.parent)),
+            )
+        )
+
+    plain = lab.serve(model=OLLAMA, max_pieces=100_000)
+    known = plain.make(name="alpha")
+    other = plain.make(name="beta")
+    (plain.data / "inside.txt").write_text(kit.CANARY, encoding="utf-8")
+    locked = lab.serve(token=PASSWORD, data=lab.root / "s2pdata_locked")
+    small = lab.serve(max_body_bytes=LIMIT, data=lab.root / "s2pdata_small")
+    leaky = lab.serve(lab.builder(error=error), data=lab.root / "s2pdata_leaky", max_pieces=100_000)
+    return type("World", (), dict(lab=lab, plain=plain, known=known, other=other, locked=locked, small=small, leaky=leaky, state=state))
+
+
+def guarded(world) -> str:
+    """The one piece the server with a password looks after (made on first
+    use); nothing in these tests may reach, change or remove it."""
+    if not hasattr(world, "guarded_piece"):
+        document = world.locked.make(name="guarded")
+        world.guarded_piece = document["id"]
+        world.guarded_file = document["files"]["glb"]
+        (world.locked.data / STRANGER).mkdir()
+        (world.locked.data / STRANGER / "guarded.glb").write_text("not the server's to hand out or remove", encoding="utf-8")
+    return world.guarded_piece
+
+
+# --------------------------------------------------------------------------
+# strategies
+# --------------------------------------------------------------------------
+safe_names = st.from_regex(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", fullmatch=True).filter(is_safe_name)
+recipes = st.builds(
+    Recipe,
+    subject=st.text(max_size=80),
+    style=st.sampled_from(list(Style)),
+    thickness=st.sampled_from(list(Thickness)),
+    base=st.sampled_from(list(BaseShape)),
+    back=st.sampled_from(list(BackMode)),
+).map(lambda recipe: recipe.model_dump(mode="json"))
+valid_fields = st.fixed_dictionaries(
+    {},
+    optional={
+        "description": st.text(max_size=200),
+        "name": safe_names,
+        "use_model": st.booleans(),
+        "height_mm": st.none() | st.integers(5, 500) | st.floats(5, 500, allow_nan=False),
+        "mesh_step": st.none() | st.integers(1, 8),
+        "sprites": st.none() | st.integers(0, 64),
+        "work_size": st.none() | st.integers(16, 512),
+        "formats": st.none() | st.just([]) | st.lists(st.sampled_from([fmt.value for fmt in ExportFormat]), unique=True, max_size=4),
+        "recipe": st.none() | recipes,
+        "wait": st.just(True),
+    },
+)
+json_scalars = st.none() | st.booleans() | st.integers(-(10**6), 10**6) | st.floats(allow_nan=False, allow_infinity=False, width=32) | st.text(max_size=12)
+json_values = st.recursive(json_scalars, lambda inner: st.lists(inner, max_size=3) | st.dictionaries(st.text(max_size=6), inner, max_size=3), max_leaves=8)
+field_names = st.sampled_from(sorted(PieceRequest.model_fields))
+
+
+def expect_build_request(request: BuildRequest, fields: dict, server_model: ModelConfig) -> None:
+    """S2, for any request: the BuildRequest holds what was asked for."""
+    defaults = BuildRequest(sketch=request.sketch, out_dir=request.out_dir)
+    assert request.description == fields.get("description", "")
+    assert request.name == fields.get("name", "piece")
+    assert request.height_mm == fields.get("height_mm")
+    assert request.mesh_step == fields.get("mesh_step")
+    sprites = fields.get("sprites")
+    assert request.sprite_frames == (defaults.sprite_frames if sprites is None else sprites)
+    work_size = fields.get("work_size")
+    assert request.sketch_options.work_size == (SketchOptions().work_size if work_size is None else work_size)
+    formats = fields.get("formats")
+    assert request.formats == (defaults.formats if formats is None else tuple(ExportFormat(fmt) for fmt in formats))
+    if fields.get("use_model", True):
+        assert request.model == server_model
+    else:
+        assert request.model.kind is BackendKind.NONE
+    assert (request.recipe_file is not None) == (fields.get("recipe") is not None)
+
+
+# --------------------------------------------------------------------------
+# S2 / S3 / S4 - valid requests
+# --------------------------------------------------------------------------
+@props(30)
+@given(fields=valid_fields, sketch=st.binary(min_size=1, max_size=1500))
+def test_any_valid_request_is_built_exactly_as_asked(world, kit, spec, fields, sketch):
+    srv = world.plain
+    calls = srv.build.count
+    assert spec.problems({"sketch": kit.b64(sketch), **fields}, "PieceRequest") == [], "the generator itself must keep to server.yaml"
+    answer = srv.post(fields, sketch=sketch)
+    assert answer.status == 201, repr(answer)
+    assert srv.build.count == calls + 1, "build must be called exactly once"
+    seen = srv.build.last()
+    assert seen.sketch_bytes == sketch, "the sketch file must hold exactly the bytes that were sent"
+    expect_build_request(seen.request, fields, OLLAMA)
+    if fields.get("recipe") is not None:
+        assert Recipe.model_validate_json(seen.recipe_text) == Recipe.model_validate(fields["recipe"])
+    payload = answer.json()
+    assert spec.problems(payload, "PieceDocument") == []
+    document = PieceDocument.model_validate(payload)
+    assert document.status.value == "done" and document.name == fields.get("name", "piece")
+    assert re.fullmatch(PIECE_ID_PATTERN[1:-1], document.id)
+    assert answer.header("Location") == f"/api/pieces/{document.id}"
+    assert Path(seen.request.out_dir).resolve() == (srv.data / document.id).resolve()
+    assert document.bundle == f"/api/pieces/{document.id}/bundle.zip"
+    assert "report" not in document.files
+    for address in document.files.values():
+        assert re.fullmatch(rf"/api/pieces/{document.id}/files/[A-Za-z0-9][A-Za-z0-9._-]*", address)
+    kit.until(lambda: not seen.sketch_path.exists(), 3, what="the temporary sketch file to be removed")
+
+
+@props(20)
+@given(sketch=st.binary(min_size=1, max_size=6000), key=st.sampled_from(["glb", "recipe", "preview", "prompt"]))
+def test_any_bytes_are_a_sketch_and_any_listed_file_comes_back_byte_for_byte(world, sketch, key):
+    srv = world.plain
+    doc = srv.make(sketch=sketch, description="bytes are bytes")
+    seen = srv.build.last()
+    assert seen.sketch_bytes == sketch
+    address = doc["files"][key]
+    answer = srv.get(address)
+    assert answer.status == 200
+    assert answer.body == seen.written[address.rsplit("/", 1)[1]]
+    assert sketch not in answer.body or len(sketch) < 8, "the upload itself is never handed out"
+
+
+@props(30)
+@given(text=st.text(alphabet=st.characters(exclude_categories=("Cs", "Cc"), exclude_characters="/\\:"), min_size=1, max_size=300).map(str.strip).filter(bool),
+       kind=st.sampled_from([SketchEmptyError, SketchInputError]))
+def test_any_project_error_comes_back_with_its_own_name_and_message(world, text, kind):
+    srv = world.leaky
+    world.state["raise"] = kind(text)
+    try:
+        answer = srv.post({"name": "fails"})
+    finally:
+        world.state["raise"] = None
+    assert answer.status == 422, repr(answer)
+    document = PieceDocument.model_validate(answer.json())
+    assert document.status.value == "failed"
+    assert document.error.kind == kind.__name__
+    assert document.error.message == text
+    assert document.files == {} and document.bundle is None
+
+
+class UnforeseenProblem(Exception):
+    """Not one of the project's errors."""
+
+
+@props(16)
+@given(detail=st.text(alphabet=string.ascii_letters + string.digits, min_size=8, max_size=40),
+       kind=st.sampled_from([RuntimeError, ValueError, KeyError, ZeroDivisionError, OSError, AssertionError, TypeError, NotImplementedError, UnforeseenProblem]))
+def test_any_other_error_answers_500_and_gives_nothing_away(world, detail, kind):
+    srv = world.leaky
+    world.state["raise"] = kind(f"zq-{detail}-qz went wrong in module frobnicator")
+    try:
+        answer = srv.post({"name": "crash"})
+    finally:
+        world.state["raise"] = None
+    assert answer.status == 500, repr(answer)
+    document = PieceDocument.model_validate(answer.json())
+    assert document.status.value == "failed" and document.error is not None
+    assert document.error.kind == "InternalError"
+    assert document.error.message.strip(), "a general message for a person is still due"
+    assert document.files == {} and document.bundle is None
+    again = srv.get(f"/api/pieces/{document.id}")
+    for text in (answer.text, again.text):
+        for secret in (f"zq-{detail}-qz", "frobnicator", kind.__name__):
+            assert secret not in text, f"the answer gives away a detail of the failure: {secret!r}"
+    assert srv.make(name="next")["status"] == "done", "the server must carry on after a failed build"
+
+
+# --------------------------------------------------------------------------
+# S9 - requests that must be refused
+# --------------------------------------------------------------------------
+def judge(body: dict, spec) -> str:
+    """'bad' = the contract's model refuses it (400 is due); 'good' = it keeps
+    to server.yaml to the letter (it must be accepted); 'either' = in between
+    (the model reads "3" as 3 where the yaml says integer, or the sketch is
+    base64 in a looser spelling - both answers pass)."""
+    try:
+        PieceRequest.model_validate_json(json.dumps(body))
+    except ValidationError:
+        return "bad"
+    sketch = body.get("sketch")
+    try:
+        textbook = base64.b64encode(base64.b64decode(sketch, validate=True)).decode("ascii") == sketch
+    except (ValueError, TypeError):
+        textbook = False
+    return "good" if textbook and spec.problems(body, "PieceRequest") == [] else "either"
+
+
+@props(64)
+@given(fields=valid_fields, field=field_names, value=json_values)
+def test_a_request_with_one_field_replaced_by_anything_is_judged_as_the_contract_says(world, spec, fields, field, value):
+    srv = world.plain
+    body = {"sketch": "aGVsbG8=", **fields, field: value}
+    verdict = judge(body, spec)
+    calls, folders = srv.build.count, len(srv.piece_dirs())
+    answer = srv.call("POST", "/api/pieces", json_body=body)
+    if verdict == "bad":
+        assert answer.status == 400, f"{field}={value!r}: {answer!r}"
+        error = ErrorDocument.model_validate(answer.json()).error
+        assert field in error.message, f"the message must name the field {field!r}: {error.message!r}"
+        assert srv.build.count == calls and len(srv.piece_dirs()) == folders, "a refused request must not be built or get a folder"
+    elif verdict == "good":
+        assert answer.status == (202 if body.get("wait") is False else 201), f"{field}={value!r}: {answer!r}"
+    else:
+        assert answer.status in (201, 202, 400), f"{field}={value!r}: {answer!r}"
+    if answer.status == 202:  # not waited for: let it finish before the next example counts builds
+        srv.wait_for(answer.json()["id"])
+
+
+out_of_range = st.one_of(
+    st.tuples(st.just("height_mm"), st.floats(max_value=4.999, allow_nan=False, allow_infinity=False) | st.floats(min_value=500.001, allow_nan=False, allow_infinity=False)),
+    st.tuples(st.just("mesh_step"), st.integers(max_value=0) | st.integers(min_value=9)),
+    st.tuples(st.just("sprites"), st.integers(max_value=-1) | st.integers(min_value=65)),
+    st.tuples(st.just("work_size"), st.integers(max_value=15) | st.integers(min_value=513)),
+    st.tuples(st.just("description"), st.integers(10_001, 10_400).map(lambda size: "d" * size)),
+    st.tuples(st.just("name"), st.text(min_size=0, max_size=80).filter(lambda name: not is_safe_name(name))),
+    st.tuples(st.just("name"), st.sampled_from(sorted(RESERVED_NAMES)).flatmap(lambda name: st.sampled_from([name, name.lower(), name.title()]))),
+    st.tuples(st.just("formats"), st.lists(st.text(max_size=5).filter(lambda fmt: fmt not in {"glb", "stl", "ply", "obj"}), min_size=1, max_size=3)),
+    st.tuples(st.just("sketch"), st.text(alphabet="!$%&*(){}[]<>~^", min_size=1, max_size=40)),
+    st.tuples(st.just("sketch"), st.from_regex(r"[A-Za-z0-9]{0,3}[!$%*~^]{1,3}[A-Za-z0-9+/]{4,12}", fullmatch=True)),
+)
+
+
+@props(64)
+@given(fields=valid_fields, bad=out_of_range)
+def test_any_out_of_range_value_answers_400_naming_the_field(world, fields, bad):
+    srv = world.plain
+    field, value = bad
+    calls, folders = srv.build.count, len(srv.piece_dirs())
+    answer = srv.call("POST", "/api/pieces", json_body={"sketch": "aGVsbG8=", **fields, field: value})
+    assert answer.status == 400, f"{field}={value!r}: {answer!r}"
+    error = ErrorDocument.model_validate(answer.json()).error
+    assert field in error.message, f"the message must name the field {field!r}: {error.message!r}"
+    assert srv.build.count == calls and len(srv.piece_dirs()) == folders
+
+
+@props(50)
+@given(fields=valid_fields, extra=st.dictionaries(
+    st.from_regex(r"[A-Za-z_][A-Za-z0-9_]{0,20}", fullmatch=True).filter(lambda key: key not in PieceRequest.model_fields),
+    json_values, min_size=1, max_size=3))
+def test_any_unknown_field_answers_400_naming_it(world, fields, extra):
+    srv = world.plain
+    calls, folders = srv.build.count, len(srv.piece_dirs())
+    answer = srv.call("POST", "/api/pieces", json_body={"sketch": "aGVsbG8=", **fields, **extra})
+    assert answer.status == 400, f"{sorted(extra)}: {answer!r}"
+    message = ErrorDocument.model_validate(answer.json()).error.message
+    assert any(key in message for key in extra), f"the message must name an unknown field of {sorted(extra)}: {message!r}"
+    assert srv.build.count == calls and len(srv.piece_dirs()) == folders
+
+
+@props(64)
+@given(body=st.binary(max_size=300) | json_values.map(lambda value: json.dumps(value).encode()) | st.text(max_size=120).map(lambda text: text.encode("utf-8")))
+def test_any_body_that_is_not_a_valid_request_answers_400(world, body):
+    srv = world.plain
+    try:
+        PieceRequest.model_validate_json(body)
+        assume(False)  # (never happens: a valid request needs a sketch)
+    except ValueError:
+        pass
+    calls, folders = srv.build.count, len(srv.piece_dirs())
+    answer = srv.call("POST", "/api/pieces", body=body, headers=JSON_HEADERS)
+    assert answer.status == 400, f"{body[:80]!r}: {answer!r}"
+    ErrorDocument.model_validate(answer.json())
+    assert srv.build.count == calls and len(srv.piece_dirs()) == folders
+
+
+@props(50, shrink=False)
+@given(announced=st.integers(LIMIT + 1, 10**15))
+def test_any_announced_length_over_the_limit_answers_413_before_the_body(world, kit, announced):
+    srv = world.small
+    head = kit.request_bytes("POST", "/api/pieces", srv.port, {"Content-Type": "application/json", "Content-Length": str(announced)})
+    calls, folders = srv.build.count, srv.piece_dirs()
+    answer = kit.parse_answer(srv.raw(head, timeout=6.0, half_close=False))
+    assert answer is not None and answer.status == 413, f"Content-Length {announced}: {answer!r}"
+    ErrorDocument.model_validate(answer.json())
+    assert srv.build.count == calls and srv.piece_dirs() == folders
+
+
+@props(12)
+@given(size=st.integers(200, LIMIT))
+def test_any_body_up_to_the_limit_is_read(world, kit, size):
+    srv = world.small
+    skeleton = len(json.dumps({"sketch": "aGVsbG8=", "description": ""}).encode())
+    body = json.dumps({"sketch": "aGVsbG8=", "description": "d" * (size - skeleton)}).encode()
+    assert len(body) == size
+    answer = srv.call("POST", "/api/pieces", body=body, headers=JSON_HEADERS)
+    assert answer.status == 201, f"a body of {size} bytes (limit {LIMIT}): {answer!r}"
+    assert srv.delete(f"/api/pieces/{answer.json()['id']}").status == 204
+
+
+# --------------------------------------------------------------------------
+# S6 / S8 - addresses
+# --------------------------------------------------------------------------
+FRAGMENTS = [
+    "/", "/", "/", "api", "pieces", "files", "bundle.zip", "health", "..", ".", "...", "%2e%2e", "%2E%2E", "%2e", "%2f", "%2F",
+    "\\", "%5c", "%5C", "%252e%252e", "%252f", "%c0%af", "%c0%ae", "%00", "%0a", "%0d%0a", "%20", "%09", ";", ":", "::$DATA",
+    "C:", "~1", "*", "secret.txt", "inside.txt", "report.json", "piece.json", "leftover.bin", "alpha.glb", "beta.glb",
+    "ALPHA.GLB", "alpha.glb.", "recipe.json", "preview.png", "API", "Pieces", "FILES", "p0123456789abcdef", "P", "p", "0",
+]
+CLIMBS = [
+    "../", "..%2f", "..%2F", "%2e%2e/", "%2e%2e%2f", "%2E%2E%2F", "..\\", "..%5c", "%2e%2e%5c", "%252e%252e%252f", "....//", "..;/",
+    "./", "//", "files/", "files%2f", "%00/", "",
+]
+TARGETS = [
+    "secret.txt", "inside.txt", "report.json", "piece.json", "leftover.bin", "alpha.glb", "beta.glb", "sketch.png",
+    "alpha.glb%00.json", "report.json%00.glb", "report.json.", "report.json%20", "REPORT.JSON", "report.json::$DATA", "leftover.bin/", "piece.json?x=alpha.glb",
+    "ALPHA.GLB", "Alpha.glb", "alpha.GLB", "BUNDLE.ZIP", "Bundle.zip", "FILES/alpha.glb", "Files/alpha.glb",
+]
+random_parts = st.lists(
+    st.sampled_from(FRAGMENTS) | st.text(alphabet=string.ascii_letters + string.digits + "._-~!$&'()*+,;=:@%\\", max_size=6),
+    min_size=1, max_size=9,
+)
+# ... and aimed ones: zero to four steps "up" or "sideways", then a file that must never be handed out
+aimed_parts = st.tuples(st.lists(st.sampled_from(CLIMBS), max_size=4), st.sampled_from(TARGETS)).map(lambda pair: [*pair[0], pair[1]])
+address_parts = random_parts | aimed_parts
+WHERE = ["root", "pieces", "piece", "files", "other"]
+
+
+def every_target_everywhere(test):
+    """... and each of those files asked for outright, at every place - tried
+    on every run, whatever the generator comes up with."""
+    for where in WHERE:
+        for target in TARGETS:
+            test = example(parts=[target], where=where)(test)
+    return test
+
+
+REAL_SHAPE = re.compile(r"/api/pieces/p[0-9a-f]{16}(/bundle\.zip|/files/[^/]+)?")
+
+
+def plain_form(address: str) -> str:
+    """The address with every spelling trick undone - what the most forgiving
+    server imaginable could take it for."""
+    text = address
+    for _ in range(3):
+        text = urllib.parse.unquote(text, errors="replace")
+    text = text.replace("\\", "/").split("?")[0].split("#")[0].split(";")[0]
+    kept: list[str] = []
+    for part in text.split("/"):
+        part = part.strip(" .\t\r\n\x00") if part.strip(". ") else part
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if kept:
+                kept.pop()
+            continue
+        kept.append(part.split(":")[0])
+    return "/" + "/".join(kept)
+
+
+@props(100)
+@given(parts=address_parts, where=st.sampled_from(WHERE))
+@every_target_everywhere
+def test_any_address_that_is_not_one_answers_404_and_hands_out_nothing(world, kit, parts, where):
+    srv = world.plain
+    known, other = world.known, world.other
+    prefix = {
+        "root": "/",
+        "pieces": "/api/pieces/",
+        "piece": f"/api/pieces/{known['id']}/",
+        "files": f"/api/pieces/{known['id']}/files/",
+        "other": f"/api/pieces/{known['id']}/files/../{other['id']}/",
+    }[where]
+    address = prefix + "".join(parts)
+    plain = plain_form(address)
+    may_be_real = plain in ("/", "/api/health", "/api/pieces")
+    if REAL_SHAPE.fullmatch(plain):  # ... of a piece that exists, and (for a file) of a file that is listed for it
+        owner = {known["id"]: known, other["id"]: other}.get(plain.split("/")[3])
+        name = plain.split("/files/", 1)[1] if "/files/" in plain else None
+        may_be_real = owner is not None and (name is None or name in {listed.rsplit("/", 1)[1] for listed in owner["files"].values()})
+    answer = srv.get(address)
+    body = answer.body
+    assert kit.CANARY.encode() not in body, f"GET {address} handed out a file from outside the pieces"
+    assert kit.REPORT_SECRET.encode() not in body, f"GET {address} handed out report.json"
+    assert kit.UNLISTED_SECRET.encode() not in body, f"GET {address} handed out a file that is not listed"
+    if may_be_real:  # a looser spelling of a real address: the strict answer is 404, a lenient 200 does no harm
+        assert answer.status in (200, 404), f"GET {address}: {answer!r}"
+        return
+    assert answer.status == 404, f"GET {address}: {answer!r}"
+    ErrorDocument.model_validate(answer.json())
+    deleted = srv.delete(address)
+    assert deleted.status in (404, 405), f"DELETE {address}: {deleted!r}"
+    for piece in (known, other):  # (their folders here, their documents in the test that follows)
+        assert (srv.data / piece["id"] / "piece.json").is_file(), f"DELETE {address} removed a piece"
+
+
+def test_the_pieces_are_all_still_there_after_every_one_of_those_addresses(world):
+    srv = world.plain
+    for piece in (world.known, world.other):
+        document = srv.doc(piece["id"])
+        assert document["status"] == "done" and document["files"] == piece["files"], "a piece changed while made-up addresses were asked for"
+        assert srv.get(piece["files"]["glb"]).status == 200
+
+
+not_an_id = st.one_of(
+    st.from_regex(r"p[0-9a-f]{0,15}", fullmatch=True),
+    st.from_regex(r"p[0-9a-f]{17,40}", fullmatch=True),
+    st.from_regex(r"[0-9a-oq-zA-Z_-][0-9a-f]{16}", fullmatch=True),
+    st.tuples(st.integers(0, 15), st.sampled_from("ABCDEFGgxyzXYZ_.~-"), st.text("0123456789abcdef", min_size=16, max_size=16)).map(
+        lambda parts: "p" + parts[2][: parts[0]] + parts[1] + parts[2][parts[0] + 1:]
+    ),
+    st.from_regex(r"p[0-9a-f]{16}(%00|%0a|%20|\.|;|%2f|\\|:|~|\$)[a-z0-9]{0,4}", fullmatch=True),
+    st.from_regex(r"(%20|%00|\.|_|-)p[0-9a-f]{16}", fullmatch=True),
+)
+
+
+TWISTS = {
+    # spellings of a real piece's id that are not its id (S8: the id is p + 16 of 0-9a-f, nothing else)
+    "shouted": lambda pid, at: pid.upper(),
+    "capital p": lambda pid, at: "P" + pid[1:],
+    "capital digits": lambda pid, at: "p" + pid[1:].upper(),
+    "one capital": lambda pid, at: pid[: 1 + at] + pid[1 + at:].capitalize(),
+    "one short": lambda pid, at: pid[: 1 + at] + pid[2 + at:],
+    "one more": lambda pid, at: pid[: 1 + at] + pid[1 + at] + pid[1 + at:],
+    "two swapped": lambda pid, at: pid[: 1 + at] + pid[1 + at: 3 + at][::-1] + pid[3 + at:],
+    "blank after": lambda pid, at: pid + "%20",
+    "blank before": lambda pid, at: "%20" + pid,
+    "nothing after": lambda pid, at: pid + "%00",
+    "dot after": lambda pid, at: pid + ".",
+    "line end after": lambda pid, at: pid + "%0a",
+}
+
+
+@props(60)
+@given(text=not_an_id | st.from_regex(r"p[0-9a-f]{16}", fullmatch=True), twist=st.none() | st.sampled_from(sorted(TWISTS)), at=st.integers(0, 14))
+@example(text=STRANGER, twist=None, at=0)
+def test_anything_but_the_id_of_a_known_piece_is_not_found(world, text, twist, at):
+    srv = world.locked  # (holds no pieces but the one made here)
+    real = guarded(world)
+    if twist is not None:
+        text = TWISTS[twist](real, at)
+    assume(text != real)
+    for address in (f"/api/pieces/{text}", f"/api/pieces/{text}/bundle.zip", f"/api/pieces/{text}/files/guarded.glb"):
+        answer = srv.get(address)
+        assert answer.status == 404, f"GET {address}: {answer!r}"
+        ErrorDocument.model_validate(answer.json())
+    answer = srv.delete(f"/api/pieces/{text}")
+    assert answer.status == 404, f"DELETE /api/pieces/{text}: {answer!r}"
+    assert srv.doc(real)["status"] == "done"
+    assert (srv.data / STRANGER / "guarded.glb").is_file(), "a folder the server did not make was removed"
+
+
+@props(60)
+@given(pid=st.from_regex(r"p[0-9a-f]{16}", fullmatch=True))
+def test_the_contract_model_and_the_yaml_agree_on_what_an_id_is(spec, pid):
+    document = {"id": pid, "name": "x", "status": "queued", "created": "2026-01-01T00:00:00Z"}
+    assert spec.problems(document, "PieceDocument") == []
+    PieceDocument.model_validate(document)
+    for broken in (pid.upper(), pid[:-1], pid + "0", "q" + pid[1:], pid + "\n", " " + pid):
+        assert spec.problems({**document, "id": broken}, "PieceDocument"), broken
+        with pytest.raises(ValidationError):
+            PieceDocument.model_validate({**document, "id": broken})
+
+
+# --------------------------------------------------------------------------
+# S10 - the password
+# --------------------------------------------------------------------------
+header_text = st.text(alphabet=st.characters(min_codepoint=33, max_codepoint=126), max_size=40)
+mutated_password = st.one_of(
+    st.integers(0, len(PASSWORD) - 1).map(lambda index: PASSWORD[:index] + PASSWORD[index + 1:]),
+    st.tuples(st.integers(0, len(PASSWORD) - 1), st.sampled_from(string.ascii_letters + string.digits + "-_/+=")).map(
+        lambda pair: PASSWORD[: pair[0]] + pair[1] + PASSWORD[pair[0] + 1:]
+    ),
+    st.tuples(st.integers(0, len(PASSWORD)), st.sampled_from(string.ascii_letters + string.digits + "-_/+=")).map(
+        lambda pair: PASSWORD[: pair[0]] + pair[1] + PASSWORD[pair[0]:]
+    ),
+    st.integers(1, len(PASSWORD) - 1).map(lambda cut: PASSWORD[:cut]),
+    st.integers(1, len(PASSWORD) - 1).map(lambda cut: PASSWORD[cut:]),
+    st.just(PASSWORD.upper()), st.just(PASSWORD.lower()), st.just(PASSWORD + PASSWORD), st.just(PASSWORD[::-1]),
+    header_text,
+)
+wrong_authorization = st.one_of(
+    mutated_password.map(lambda word: f"Bearer {word}"),
+    st.tuples(st.sampled_from(["Basic", "Token", "Digest", "Negotiate", "Bear", "Bearers", "Bearer:", "X-Bearer", ""]), st.just(PASSWORD)).map(" ".join),
+    header_text,
+    st.tuples(header_text, header_text).map(" ".join),
+)
+
+
+@props(100)
+@given(value=wrong_authorization, target=st.sampled_from(["list", "piece", "file", "bundle", "delete", "unknown"]))
+def test_any_authorization_but_the_exact_password_is_refused(world, value, target):
+    srv = world.locked
+    assume(not re.fullmatch(r"(?i)bearer\s+" + re.escape(PASSWORD), value.strip()))
+    pid = guarded(world)
+    method, address = {
+        "list": ("GET", "/api/pieces"),
+        "piece": ("GET", f"/api/pieces/{pid}"),
+        "file": ("GET", world.guarded_file),
+        "bundle": ("GET", f"/api/pieces/{pid}/bundle.zip"),
+        "delete": ("DELETE", f"/api/pieces/{pid}"),
+        "unknown": ("GET", "/no/such/address"),
+    }[target]
+    answer = srv.call(method, address, auth=value)
+    assert answer.status == 401, f"{method} {address} with Authorization {value!r}: {answer!r}"
+    assert (answer.header("WWW-Authenticate") or "").split(" ")[0] == "Bearer"
+    ErrorDocument.model_validate(answer.json())
+    assert srv.call("GET", "/api/health", auth=value).status == 200, "health never needs the password"
+    assert srv.doc(pid)["status"] == "done", "nothing may be done without the password"
+
+
+# --------------------------------------------------------------------------
+# S12 - nothing leaks
+# --------------------------------------------------------------------------
+PLACEHOLDERS = [
+    "{sketch}", "{sketch_posix}", "{sketch_repr}", "{out}", "{out_posix}", "{out_repr}",
+    "{data}", "{data_posix}", "{data_repr}", "{tmp}", "{tmp_posix}", "{tmp_repr}",
+]
+words = st.text(alphabet=string.ascii_letters + string.digits + ".,;!()[]-_", min_size=1, max_size=12)
+
+
+@props(40)
+@given(chunks=st.lists(st.sampled_from(PLACEHOLDERS) | words, min_size=1, max_size=8))
+def test_any_error_message_naming_server_folders_comes_back_without_them(world, chunks):
+    srv = world.leaky
+    assume(any(chunk in PLACEHOLDERS for chunk in chunks))
+    world.state["template"] = "Could not go on: " + " ".join(chunk if chunk in PLACEHOLDERS else chunk.replace("{", "").replace("}", "") for chunk in chunks) + " ."
+    try:
+        answer = srv.post({"name": "leaky"})  # (searched for the folders on arrival - see conftest)
+    finally:
+        world.state["template"] = None
+    assert answer.status == 422, repr(answer)
+    document = PieceDocument.model_validate(answer.json())
+    message = document.error.message
+    assert document.error.kind == "SketchInputError"
+    assert "<server>" in message, f"folders in an error message must be replaced by <server>: {message!r}"
+    assert message.startswith("Could not go on: "), f"the rest of the message must stay: {message!r}"
+    for chunk in chunks:
+        if chunk not in PLACEHOLDERS:
+            assert chunk in message, f"the word {chunk!r} was lost from the message: {message!r}"
+    again = srv.doc(document.id)  # the same answer, asked for again, is searched as well
+    assert again["error"]["message"] == message
+
+
+# --------------------------------------------------------------------------
+# S17 - never a crash
+# --------------------------------------------------------------------------
+wire_garbage = st.one_of(
+    st.binary(max_size=300),
+    st.tuples(
+        st.sampled_from([b"GET", b"POST", b"DELETE", b"OPTIONS", b"PUT", b"HEAD", b"get", b"G\x00T", b""]),
+        st.binary(max_size=40) | st.sampled_from([b"/", b"/api/health", b"/api/pieces", b"*", b"/api/pieces/../..", b"http://127.0.0.1/"]),
+        st.sampled_from([b"HTTP/1.1", b"HTTP/1.0", b"HTTP/9.9", b"HTTP/", b"", b"HTTP/1.1 extra", b"\xff"]),
+        st.lists(
+            st.tuples(
+                st.sampled_from([b"Content-Length", b"Content-Type", b"Authorization", b"Transfer-Encoding", b"Host", b"Expect", b"X"]),
+                st.binary(max_size=20) | st.sampled_from([b"0", b"5", b"-1", b"999999999999", b"application/json", b"chunked", b"100-continue"]),
+            ).map(b": ".join),
+            max_size=4,
+        ).map(b"\r\n".join),
+        st.binary(max_size=60),
+    ).map(lambda parts: parts[0] + b" " + parts[1] + b" " + parts[2] + b"\r\n" + parts[3] + b"\r\n\r\n" + parts[4]),
+)
+
+
+@props(64)
+@given(data=wire_garbage)
+def test_any_bytes_on_the_wire_leave_the_server_answering(world, kit, data):
+    srv = world.plain
+    calls = srv.build.count
+    # (what the server prints is collected here and not in a fixture: pytest
+    # puts its own capture back between a fixture and the test)
+    with kit.printed_output() as printed:
+        reply = srv.raw(data, timeout=3.0)  # searched for tracebacks and folders on arrival
+        answer = kit.parse_answer(reply)
+        still_answering = srv.alive()
+    assert answer is None or 100 <= answer.status <= 599
+    assert kit.CANARY.encode() not in reply
+    assert still_answering, f"the server stopped answering after {data[:80]!r}"
+    assert srv.build.count == calls, f"{data[:80]!r} started a build"
+    assert kit.TRACEBACK not in printed.text(), f"{data[:80]!r} made the server print a Python traceback:\n{printed.text()[-1500:]}"
+
+
+# --------------------------------------------------------------------------
+# S5 / S7 / S13 - a random life of making, failing and removing pieces
+# --------------------------------------------------------------------------
+steps = st.lists(
+    st.one_of(
+        st.tuples(st.just("make"), st.just(0)),
+        st.tuples(st.just("fail"), st.just(0)),
+        st.tuples(st.just("remove"), st.integers(0, 30)),
+        st.tuples(st.just("ask"), st.integers(0, 30)),
+    ),
+    min_size=1, max_size=18,
+)
+
+
+@props(12)
+@given(script=steps, keep=st.integers(1, 5))
+def test_any_sequence_of_requests_leaves_exactly_the_pieces_the_rules_say(world, kit, script, keep):
+    lab = world.lab
+    data = lab.root / f"s2pdata_life_{world.state.setdefault('lives', 0)}"
+    world.state["lives"] += 1
+    build = lab.builder(error=lambda request: SketchEmptyError("blank") if request.name == "bad" else None)
+    srv = lab.serve(build, data=data, max_pieces=keep)
+    try:
+        alive: list[str] = []  # the model: ids the server must still know, oldest first
+        ever: list[str] = []
+        for action, number in script:
+            if action in ("make", "fail"):
+                answer = srv.post({"name": "good" if action == "make" else "bad"})
+                assert answer.status == (201 if action == "make" else 422)
+                pid = answer.json()["id"]
+                assert pid not in ever, "an id was used twice"
+                ever.append(pid)
+                alive.append(pid)
+                del alive[: max(0, len(alive) - keep)]  # S13: only the newest ``keep`` finished pieces stay
+            elif ever:
+                pid = ever[number % len(ever)]
+                if action == "remove":
+                    kit.until(lambda: len(srv.listing()) <= keep, 5, what="tidying up to finish")
+                    answer = srv.delete(f"/api/pieces/{pid}")
+                    assert answer.status == (204 if pid in alive else 404), f"DELETE {pid}: {answer!r}"
+                    if pid in alive:
+                        alive.remove(pid)
+                else:
+                    kit.until(lambda: len(srv.listing()) <= keep, 5, what="tidying up to finish")
+                    answer = srv.get(f"/api/pieces/{pid}")
+                    assert answer.status == (200 if pid in alive else 404), f"GET {pid}: {answer!r}"
+        kit.until(lambda: [doc["id"] for doc in srv.listing()] == alive[::-1], 5, what="the list to be the surviving pieces, newest first")
+        kit.until(lambda: srv.piece_dirs() == set(alive), 5, what="the folders to be those of the surviving pieces")
+        health = HealthDocument.model_validate(srv.health())
+        assert (health.pieces, health.queued, health.running) == (len(alive), 0, 0)
+        assert build.count == len(ever)
+    finally:
+        srv.stop()
+
+
+# --------------------------------------------------------------------------
+# the contract's own models
+# --------------------------------------------------------------------------
+@props(80)
+@given(fields=valid_fields, sketch=st.binary(min_size=1, max_size=200))
+def test_any_valid_request_fits_both_the_model_and_the_yaml(kit, spec, fields, sketch):
+    body = {"sketch": kit.b64(sketch), **fields}
+    assert spec.problems(body, "PieceRequest") == []
+    request = PieceRequest.model_validate_json(json.dumps(body))
+    assert request.sketch == sketch
+    assert PieceRequest.model_validate_json(request.model_dump_json()) == request
+    for field, value in fields.items():
+        if field == "formats" and value is not None:
+            assert request.formats == tuple(ExportFormat(fmt) for fmt in value)
+        elif field == "recipe" and value is not None:
+            assert request.recipe == Recipe.model_validate(value)
+        else:
+            assert getattr(request, field) == value
+
+
+@props(80)
+@given(name=st.text(max_size=70))
+def test_a_name_is_accepted_by_the_model_exactly_when_it_is_a_safe_name(name):
+    body = json.dumps({"sketch": "aGVsbG8=", "name": name})
+    if is_safe_name(name):
+        assert PieceRequest.model_validate_json(body).name == name
+    else:
+        with pytest.raises(ValidationError):
+            PieceRequest.model_validate_json(body)
+
+
+@props(80)
+@given(port=st.integers(-70000, 140000), workers=st.integers(-3, 12), queue=st.integers(-5, 1100), keep=st.integers(-5, 100_100),
+       body=st.integers(0, 80 * 1024 * 1024), wait=st.floats(-10, 4000, allow_nan=False))
+def test_serverconfig_accepts_exactly_the_documented_ranges(port, workers, queue, keep, body, wait):
+    fine = (0 <= port <= 65535 and 1 <= workers <= 8 and 0 <= queue <= 1000 and 1 <= keep <= 100_000
+            and 1024 <= body <= 64 * 1024 * 1024 and 0 < wait <= 3600)
+    settings_ = dict(port=port, workers=workers, max_queue=queue, max_pieces=keep, max_body_bytes=body, max_wait_s=wait)
+    if fine:
+        config = ServerConfig(**settings_)
+        assert (config.port, config.workers, config.max_queue, config.max_pieces, config.max_body_bytes) == (port, workers, queue, keep, body)
+    else:
+        with pytest.raises(ValidationError):
+            ServerConfig(**settings_)
+
+
+@props(60)
+@given(host=st.text(min_size=1, max_size=30))
+def test_serverconfig_host_is_a_plain_address_or_name(host):
+    bad = any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "/\\@?#" for ch in host)
+    if bad:
+        with pytest.raises(ValidationError):
+            ServerConfig(host=host)
+    else:
+        assert ServerConfig(host=host).host == host

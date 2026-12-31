@@ -14,10 +14,18 @@ cross-origin header only when switched on.
 Since contract revision 3 a piece can wear items (contracts/items.py) and the
 server keeps the uploaded drawings, privately, with the piece.  The second
 half of this file (S19 - S23 and "the drawings stay private") is about that.
+
+Revision 3.1 adds to S14: NO DRAWING OUTLIVES ITS PIECE.  Every piece folder
+carries an empty marker file; on start the server removes its own folders of
+pieces that were never finished, and touches nothing else.  The last part of
+this file is about that - including a server that is killed outright while it
+is making a piece - and about the server's own papers (the marker, the build
+settings), which nobody is handed.
 """
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -43,10 +51,12 @@ from contracts.pipeline import BASE_RECIPE_FILE, BlenderMode, BuildRequest, Pipe
 from contracts.recipe import BaseShape, Build, Layer, Part, Recipe, Style, Thickness, Tuning
 from contracts.server import (
     API_VERSION,
+    BUILD_SETTINGS_FILE,
     DEFAULT_PORT,
     DEFAULT_TOKEN_ENV,
     DRAWINGS_DIR,
     HIDDEN_FILE_KEYS,
+    MARKER_FILE,
     PIECE_DOCUMENT_FILE,
     PIECE_ID_PATTERN,
     ErrorDocument,
@@ -124,13 +134,18 @@ def planted_drawing(item_id: str) -> bytes:
 
 
 def plant_piece(data: Path, pid: str, *, name: str = "planted", status: str = "done", created: str = "2026-01-05T10:00:00Z", files=None,
-                revision: int = 0, items=(), drawings: bool = True, base_recipe: bool = True) -> dict:
+                revision: int = 0, items=(), drawings: bool = True, base_recipe: bool = True, marker: bool = True) -> dict:
     """Write a piece folder by hand, the way an earlier run of the server
     would have left it (see WHAT IS KEPT WHERE in contracts/server.py):
     ``<data>/<id>/piece.json``, its files in ``r<revision>/``, the drawings
-    in ``drawings/`` and the piece's own recipe as ``base_recipe.json``."""
+    in ``drawings/``, the piece's own recipe as ``base_recipe.json`` and the
+    empty marker file (``marker=False``: a folder the server did not mark).
+    (``build_settings.json`` is not planted: what it looks like inside is the
+    server's own business.)"""
     folder = data / pid
     folder.mkdir(parents=True)
+    if marker:
+        (folder / MARKER_FILE).write_bytes(b"")
     items = tuple(items)
     if status == "done":
         files = files if files is not None else {"glb": (f"{name}.glb", b"glTF planted " + pid.encode())}
@@ -1843,8 +1858,10 @@ def test_S14_pieces_written_by_an_earlier_run_are_listed_newest_first(lab):
 def test_S14_anything_else_in_the_data_folder_is_ignored_and_left_untouched(lab, kit):
     data = lab.data
     good = plant_piece(data, "p1111111111111111", name="good")
-    was_running = plant_piece(data, "p2222222222222222", name="interrupted", status="running")
-    was_queued = plant_piece(data, "p3333333333333333", name="waiting", status="queued")
+    # (none of what follows carries the server's marker; what happens to an
+    # unfinished folder that does is tested at the end of this file)
+    was_running = plant_piece(data, "p2222222222222222", name="interrupted", status="running", marker=False)
+    was_queued = plant_piece(data, "p3333333333333333", name="waiting", status="queued", marker=False)
     junk: dict[Path, bytes] = {}
 
     def litter(relative: str, content: bytes) -> None:
@@ -1883,26 +1900,59 @@ def test_S14_anything_else_in_the_data_folder_is_ignored_and_left_untouched(lab,
         assert path.read_bytes() == content, f"{path.relative_to(data)} was changed or removed"
     assert (data / "empty_folder").is_dir() and (data / "peeeeeeeeeeeeeeee").is_dir()
     for left in (was_running, was_queued):
-        assert (data / left["id"] / PIECE_DOCUMENT_FILE).is_file(), "an interrupted piece is not brought back - and not deleted"
+        assert listing_of(data / left["id"]) == {PIECE_DOCUMENT_FILE}, "an interrupted piece in a folder without the marker is not brought back - and not touched"
     assert lab.secret.read_text(encoding="utf-8") == kit.CANARY
 
 
-def test_S14_a_piece_that_was_being_built_when_the_server_stopped_is_not_brought_back(lab):
+def settle(folder: Path, quiet: float = 0.3, limit: float = 10.0) -> None:
+    """Wait until nothing below ``folder`` has changed for a moment (a server
+    that was told to stop may be writing its last file)."""
+
+    def look() -> dict:
+        found = {}
+        for path in folder.rglob("*"):
+            try:
+                found[path.as_posix()] = path.stat().st_size if path.is_file() else -1
+            except OSError:
+                pass
+        return found
+
+    deadline = time.monotonic() + limit
+    before = look()
+    while time.monotonic() < deadline:
+        time.sleep(quiet)
+        now = look()
+        if now == before:
+            return
+        before = now
+
+
+def test_S14_a_piece_that_was_being_built_when_the_server_stopped_is_not_brought_back(lab, kit):
     gate = lab.gate()
     build = lab.builder(gate=gate)
     first = lab.serve(build, workers=1)
-    running = first.post({"wait": False, "name": "first"}).json()["id"]
+    uploads = {"first": kit.drawing("stopped while it was being built"), "second": kit.drawing("stopped while it waited")}
+    running = first.post({"wait": False, "name": "first"}, sketch=uploads["first"]).json()["id"]
     build.wait_started()
-    queued = first.post({"wait": False, "name": "second"}).json()["id"]
+    queued = first.post({"wait": False, "name": "second"}, sketch=uploads["second"]).json()["id"]
     gate.set()  # stop() may let the running build finish or abandon it
     first.stop()
+    kit.until(lambda: build.active == 0, 10, what="the stand-in builds of the stopped server to end")
+    settle(lab.data)
     second = lab.serve()
     for doc in second.listing():
         assert doc["status"] in ("done", "failed"), "after a restart nothing is queued or running"
     known = {doc["id"] for doc in second.listing()}
     assert known <= {running, queued}
-    for pid in {running, queued} - known:
+    for name, pid in (("first", running), ("second", queued)):
+        if pid in known:
+            assert (lab.data / pid / MARKER_FILE).is_file(), "a finished piece's folder is kept, marker and all"
+            continue
         assert second.get(f"/api/pieces/{pid}").status == 404
+        # revision 3.1: a piece that was never finished leaves nothing behind - above all not the player's drawing
+        kit.until(lambda: not (lab.data / pid).exists(), 10, what="the folder of the piece that was never finished to be removed on start")
+        assert_kept_nowhere(lab, uploads[name], "S14: the piece was never finished")
+    assert second.piece_dirs() == known, "exactly the finished pieces still have a folder"
     health = second.health()
     assert (health["queued"], health["running"]) == (0, 0)
 
@@ -4161,10 +4211,10 @@ def test_S14_S23_after_a_restart_a_piece_whose_drawings_or_base_recipe_are_gone_
 
 def test_S14_a_folder_in_the_documented_layout_is_known_with_its_items_and_never_breaks_the_server(lab, kit):
     # The contract lists what is kept in a piece's folder (piece.json, r<N>/,
-    # drawings/, base_recipe.json) but not where the settings of the request
-    # that made the piece are remembered across a restart.  So for a folder
-    # written by hand in exactly the documented layout both answers pass: the
-    # change is made, or the piece is "NotChangeable".
+    # drawings/, base_recipe.json, the marker, build_settings.json) but not
+    # what build_settings.json looks like inside - so a test cannot write one.
+    # For a folder written by hand without it both answers pass: the change is
+    # made, or the piece is "NotChangeable".
     data = lab.data
     worn = (Item(id="sword", placement=Placement.BESIDE, x=0.8), Item(id="cape", placement=Placement.BEHIND, hidden=True))
     dressed_doc = plant_piece(data, "p00000000000000d1", name="dressed", revision=5, items=worn, created="2026-03-01T08:30:00Z")
@@ -4399,3 +4449,1176 @@ def test_yaml_and_models_accept_and_refuse_the_same_item_bodies(spec, name, mode
             accepted = False
         problems = spec.problems(body, name)
         assert (problems == []) == accepted, f"{name} {body}: the model {'accepts' if accepted else 'refuses'} it, server.yaml says {problems or 'fine'}"
+
+
+# ==========================================================================
+# ==========================================================================
+#   Contract revision 3.1: NO DRAWING OUTLIVES ITS PIECE  (S14)
+#
+#   The server puts the empty marker file MARKER_FILE into every piece folder
+#   the moment it creates it.  On start, a folder directly inside the data
+#   folder whose name is a piece id, that holds the marker and has no
+#   piece.json that says the piece is finished - a piece that was still being
+#   made when the server was stopped or killed - is removed with everything
+#   in it, the player's drawing included.  Anything else is left untouched.
+#   (What "says the piece is finished" means, and what is never removed on a
+#   guess, is tested in the last section of this file.)
+# ==========================================================================
+# ==========================================================================
+LEFT_DRAWING = b"\x89PNG\r\n\x1a\nLEFT-BEHIND-DRAWING " + bytes(range(100, 200))
+LEFT_ITEM = b"\x89PNG\r\n\x1a\nLEFT-BEHIND-ITEM-DRAWING " + bytes(range(60, 160))
+LEFT_WORDS = "LEFT-BEHIND-WORDS a wish nobody else may read"
+LEFT_MARKS = (b"LEFT-BEHIND", b"HALF-WRITTEN")
+
+
+def tree(folder: Path) -> dict:
+    """Everything below a folder: relative name -> its bytes (None for a folder)."""
+    return {path.relative_to(folder).as_posix(): (path.read_bytes() if path.is_file() else None) for path in sorted(folder.rglob("*"))}
+
+
+def plant_folder(data: Path, name: str, content: dict, *, marker=True) -> Path:
+    """A folder in the data folder holding ``content`` (relative name ->
+    bytes) - and, unless told otherwise (``marker=False``), the server's
+    marker: empty, or holding the bytes given as ``marker``."""
+    folder = data / name
+    folder.mkdir(parents=True)
+    if marker is not False:
+        (folder / MARKER_FILE).write_bytes(b"" if marker is True else marker)
+    for relative, blob in content.items():
+        path = folder / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(blob)
+    return folder
+
+
+def unfinished_document(pid: str, status: str) -> bytes:
+    document = PieceDocument(id=pid, name="unfinished", status=PieceStatus(status), created="2026-02-02T02:02:02Z")
+    return document.model_dump_json().encode("utf-8")
+
+
+def half_built(pid: str) -> dict:
+    """What a piece that was still being made leaves in its folder: the
+    player's drawing, the player's words, and files nobody finished."""
+    return {
+        f"{DRAWINGS_DIR}/base": LEFT_DRAWING,
+        "r0/unfinished.glb": b"glTF HALF-WRITTEN",
+        "r0/textures/deep/part.png": b"HALF-WRITTEN " + bytes(300),
+        BUILD_SETTINGS_FILE: json.dumps({"description": LEFT_WORDS, "name": "unfinished"}).encode("utf-8"),
+    }
+
+
+def left_behind(lab) -> list[str]:
+    """Every file below the test's folder that holds something of a planted
+    unfinished piece."""
+    found = []
+    for path in files_in(lab.root):
+        if path.parent == lab.root and path.name.startswith("driver_"):
+            continue  # the test's own helper program
+        try:
+            content = path.read_bytes()
+        except OSError:
+            continue  # it went away while we looked
+        if any(mark in content for mark in LEFT_MARKS):
+            found.append(path.relative_to(lab.root).as_posix())
+    return found
+
+
+UNFINISHED = {
+    "nothing but the marker": lambda pid: {},
+    "a drawing and nothing else": lambda pid: {f"{DRAWINGS_DIR}/base": LEFT_DRAWING},
+    "a drawing and half-written files": half_built,
+    "piece.json says queued": lambda pid: {PIECE_DOCUMENT_FILE: unfinished_document(pid, "queued"), f"{DRAWINGS_DIR}/base": LEFT_DRAWING},
+    "piece.json says running": lambda pid: {PIECE_DOCUMENT_FILE: unfinished_document(pid, "running"), **half_built(pid)},
+    "piece.json is cut off": lambda pid: {
+        PIECE_DOCUMENT_FILE: ('{"id": "%s", "name": "cut", "status": "done", "created": "2026-01-05T10:00:00Z", "files": {"glb": "/api/pie' % pid).encode(),
+        **half_built(pid),
+    },
+    "piece.json is empty": lambda pid: {PIECE_DOCUMENT_FILE: b"", f"{DRAWINGS_DIR}/base": LEFT_DRAWING},
+    "piece.json is not a document": lambda pid: {PIECE_DOCUMENT_FILE: b'["a", "list"]', **half_built(pid)},
+    "piece.json is a bare text": lambda pid: {PIECE_DOCUMENT_FILE: b'"done"', **half_built(pid)},
+    "piece.json has a status that does not exist": lambda pid: {
+        PIECE_DOCUMENT_FILE: json.dumps({"id": pid, "name": "odd", "status": "finished", "created": "2026-01-05T10:00:00Z"}).encode(),
+        f"{DRAWINGS_DIR}/base": LEFT_DRAWING,
+    },
+    "piece.json is not text at all": lambda pid: {PIECE_DOCUMENT_FILE: bytes(range(128, 256)) * 3, f"{DRAWINGS_DIR}/base": LEFT_DRAWING},
+    "an item's drawing too": lambda pid: {
+        PIECE_DOCUMENT_FILE: unfinished_document(pid, "running"), f"{DRAWINGS_DIR}/base": LEFT_DRAWING, f"{DRAWINGS_DIR}/item-sword": LEFT_ITEM,
+    },
+}
+
+
+def test_S14_the_marker_is_a_plain_name_the_contract_fixes():
+    assert MARKER_FILE == ".sketch2piece" and BUILD_SETTINGS_FILE == "build_settings.json"
+    assert MARKER_FILE not in (PIECE_DOCUMENT_FILE, BASE_RECIPE_FILE, BUILD_SETTINGS_FILE, DRAWINGS_DIR)
+    assert not re.fullmatch(r"r\d+", MARKER_FILE) and "/" not in MARKER_FILE and "\\" not in MARKER_FILE
+
+
+@pytest.mark.parametrize("kind", list(UNFINISHED))
+def test_S14_an_unfinished_folder_with_the_marker_is_removed_on_start_with_everything_in_it(lab, kit, kind):
+    data = lab.data
+    finished = plant_piece(data, "p1111111111111111", name="finished")
+    pid = "p2222222222222222"
+    folder = plant_folder(data, pid, UNFINISHED[kind](pid))
+    assert (folder / MARKER_FILE).is_file()
+
+    srv = lab.serve()
+
+    kit.until(lambda: not folder.exists(), 10, what=f"the unfinished folder ({kind}) to be removed on start")
+    assert left_behind(lab) == [], "removed means gone - not moved somewhere else"
+    assert srv.piece_dirs() == {finished["id"]}
+    for address in (f"/api/pieces/{pid}", f"/api/pieces/{pid}/files/unfinished.glb", f"/api/pieces/{pid}/bundle.zip"):
+        assert srv.get(address).status == 404, f"GET {address}: it never became a piece"
+    assert srv.delete(f"/api/pieces/{pid}").status == 404 and srv.add_item(pid, "sword").status == 404
+    assert [doc["id"] for doc in srv.listing()] == [finished["id"]] and srv.health()["pieces"] == 1
+    # the finished piece next to it is not touched
+    assert same(srv.doc(finished["id"]), finished)
+    assert srv.get(finished["files"]["glb"]).body == b"glTF planted p1111111111111111"
+    assert (data / finished["id"] / MARKER_FILE).read_bytes() == b"" and srv.drawings(finished["id"]) == {"base": PLANTED_BASE}
+    assert srv.build.count == 0, "tidying up builds nothing"
+    assert not folder.exists(), "asking about it must not bring the folder back"
+    assert lab.secret.read_text(encoding="utf-8") == kit.CANARY
+
+
+@pytest.mark.parametrize("kind", list(UNFINISHED))
+def test_S14_an_unfinished_folder_without_the_marker_is_left_byte_for_byte_untouched(lab, kit, kind):
+    data = lab.data
+    pid = "p2222222222222222"
+    folder = plant_folder(data, pid, UNFINISHED[kind](pid), marker=False)
+    before = tree(folder)
+
+    srv = lab.serve()
+    assert srv.get(f"/api/pieces/{pid}").status == 404, "it is not brought back as a piece"
+    assert srv.delete(f"/api/pieces/{pid}").status == 404
+    made = srv.make(name="fresh")
+    assert [doc["id"] for doc in srv.listing()] == [made["id"]]
+    srv.stop()
+
+    assert folder.is_dir(), "a folder without the server's marker is not the server's to remove"
+    assert tree(folder) == before, f"a folder without the marker ({kind}) must be left exactly as it was"
+    assert not (folder / MARKER_FILE).exists(), "the server must not mark a folder it did not make"
+
+
+NOT_THE_MARKER = [
+    MARKER_FILE + ".txt", MARKER_FILE + ".bak", MARKER_FILE + "~", MARKER_FILE + "2", MARKER_FILE + "s", MARKER_FILE[:-1], MARKER_FILE[1:], "_" + MARKER_FILE[1:],
+    "x" + MARKER_FILE, f"{DRAWINGS_DIR}/{MARKER_FILE}", f"r0/{MARKER_FILE}", f"nested/deeper/{MARKER_FILE}",
+]
+
+
+def test_S14_only_the_marker_itself_directly_in_the_folder_makes_it_the_servers_own(lab, kit):
+    """A file with a similar name, or the marker's name somewhere deeper in
+    the folder, is not the marker: such a folder is not the server's to
+    remove."""
+    data = lab.data
+    planted = {}
+    for index, name in enumerate(NOT_THE_MARKER):
+        pid = f"p{index + 1:016x}"
+        folder = plant_folder(data, pid, {**half_built(pid), PIECE_DOCUMENT_FILE: unfinished_document(pid, "running"), name: b""}, marker=False)
+        planted[name] = (folder, tree(folder))
+    marked = plant_folder(data, "pffffffffffffffff", half_built("pffffffffffffffff"))
+
+    srv = lab.serve()
+    kit.until(lambda: not marked.exists(), 10, what="the one folder that does hold the marker to be removed on start")
+    srv.make(name="fresh")
+    srv.stop()
+
+    for name, (folder, before) in planted.items():
+        assert folder.is_dir(), f"a folder holding {name!r} - which is not the marker {MARKER_FILE!r} - was removed"
+        assert tree(folder) == before, f"a folder holding {name!r} was changed"
+
+
+ALMOST_PIECE_IDS = [
+    "p", "p123", "p111111111111111", "p11111111111111111", "P5555555555555555", "p00000000000000A1", "p555555555555555g", "q1111111111111111",
+    "p3333333333333333.bak", "p3333333333333333_old", "p3333333333333333 - Copy", "xp3333333333333333", "p3333333333333333x", "p4444 44444444444",
+    "p-444444444444444", "p" + "\uff11" * 16, "p666666666666666\u0666", "piece", "pieces", DRAWINGS_DIR, "notes",
+]
+
+
+def test_S14_a_folder_whose_name_is_almost_a_piece_id_is_left_untouched_even_with_the_marker(lab, kit):
+    data = lab.data
+    planted = {}
+    for name in ALMOST_PIECE_IDS:
+        folder = plant_folder(data, name, {**half_built(name), PIECE_DOCUMENT_FILE: b'{"status": "running"}'})
+        planted[folder] = tree(folder)
+    # named like a piece id, marked and unfinished - but not DIRECTLY inside the data folder
+    for outer in (data / "archive", plant_folder(data, "p7777777777777777", {"readme.txt": b"no marker out here"}, marker=False)):
+        inner = plant_folder(outer, "p8888888888888888", {**half_built("p8888888888888888"), PIECE_DOCUMENT_FILE: unfinished_document("p8888888888888888", "running")})
+        planted[inner] = tree(inner)
+        planted[outer] = tree(outer)
+    # files, not folders
+    loose = {data / "p9999999999999999": b"a FILE named like a piece id", data / MARKER_FILE: b"", data / "readme.txt": kit.CANARY.encode()}
+    for path, content in loose.items():
+        path.write_bytes(content)
+    marked = plant_folder(data, "pffffffffffffffff", half_built("pffffffffffffffff"))
+    finished = plant_piece(data, "p1111111111111111", name="finished")
+
+    srv = lab.serve()
+    kit.until(lambda: not marked.exists(), 10, what="the folder that is named like a piece, marked and unfinished to be removed on start")
+    assert [doc["id"] for doc in srv.listing()] == [finished["id"]]
+    srv.make(name="fresh")
+    srv.stop()
+
+    for folder, before in planted.items():
+        shown = folder.relative_to(data).as_posix()
+        assert folder.is_dir(), f"{shown!r} is not a piece folder directly in the data folder - it was removed"
+        assert tree(folder) == before, f"{shown!r} is not a piece folder directly in the data folder - it was changed"
+    for path, content in loose.items():
+        assert path.is_file() and path.read_bytes() == content, f"the file {path.name!r} in the data folder was changed or removed"
+    assert lab.secret.read_text(encoding="utf-8") == kit.CANARY
+
+
+@pytest.mark.parametrize("status", ["done", "failed"])
+@pytest.mark.parametrize("marker", [True, False], ids=["with the marker", "without the marker"])
+def test_S14_a_folder_with_a_valid_finished_piece_is_kept_and_known_again(lab, kit, status, marker):
+    """DONE or FAILED: the piece is known again and nothing of its folder is
+    removed - whether the folder carries the marker (made by this version of
+    the server) or not (made before there was a marker)."""
+    data = lab.data
+    worn = (Item(id="sword", placement=Placement.BESIDE),) if status == "done" else ()
+    doc = plant_piece(data, "p00000000000000c3", name="kept", status=status, revision=len(worn), items=worn, marker=marker)
+    folder = data / doc["id"]
+    if status == "failed":  # a piece that could not be built still has the drawing it was sent
+        (folder / DRAWINGS_DIR).mkdir()
+        (folder / DRAWINGS_DIR / "base").write_bytes(PLANTED_BASE)
+    before = tree(folder)
+    assert (MARKER_FILE in before) is marker
+
+    for round_number in (1, 2):  # a second restart finds the same
+        srv = lab.serve()
+        assert same(srv.doc(doc["id"]), doc), f"start {round_number}: the piece must be known again"
+        assert [entry["id"] for entry in srv.listing()] == [doc["id"]] and srv.health()["pieces"] == 1
+        if status == "done":
+            assert srv.get(doc["files"]["glb"]).body == b"glTF planted p00000000000000c3"
+        else:
+            assert srv.get(f"/api/pieces/{doc['id']}/bundle.zip").status == 409
+        assert srv.build.count == 0
+        srv.stop()
+        after = tree(folder)
+        for name, content in before.items():
+            if name != PIECE_DOCUMENT_FILE:
+                assert after.get(name, "gone") == content, f"start {round_number}: {name} of a finished piece was changed or removed"
+        assert PieceDocument.model_validate_json(after[PIECE_DOCUMENT_FILE]) == PieceDocument.model_validate(doc)
+
+    srv = lab.serve()
+    assert srv.delete(f"/api/pieces/{doc['id']}").status == 204
+    kit.until(lambda: not folder.exists(), 10, what="the folder of the removed piece to be gone - marker, drawing and all")
+
+
+def test_S14_every_piece_folder_carries_the_empty_marker_from_its_first_moment_to_its_last(lab, kit):
+    gate = lab.gate()
+    state = {"fail": False}
+    build = lab.builder(
+        gate=lambda request: gate if request.name.startswith("slow") else None,
+        error=lambda request: SketchEmptyError("blank page") if request.name == "blank" or state["fail"] else None,
+    )
+    srv = lab.serve(build, workers=1)
+
+    def assert_marked(pid: str, when: str) -> None:
+        marker = srv.data / pid / MARKER_FILE
+        assert marker.is_file(), f"{when}: the folder of the piece holds no marker file {MARKER_FILE!r}"
+        assert marker.read_bytes() == b"", f"{when}: the marker must be an EMPTY file"
+
+    running = srv.post({"wait": False, "name": "slow1"}, sketch=kit.drawing("the first"))
+    assert running.status == 202
+    running = running.json()["id"]
+    build.wait_started()
+    assert_marked(running, "while the piece is being built")
+    assert (srv.data / running / DRAWINGS_DIR / "base").read_bytes() == kit.drawing("the first"), "(the drawing is there - so the marker must be)"
+    waiting = srv.post({"wait": False, "name": "slow2"}, sketch=kit.drawing("the second")).json()["id"]
+    if (srv.data / waiting).exists():  # (whether a piece that waits for its turn has its folder already is not said)
+        assert_marked(waiting, "while the piece waits for its turn")
+    gate.set()
+    for pid in (running, waiting):
+        assert srv.wait_for(pid)["status"] == "done"
+        assert_marked(pid, "when the piece is finished")
+
+    failed = srv.post({"name": "blank"})
+    assert failed.status == 422
+    failed = failed.json()["id"]
+    assert (srv.data / failed).is_dir(), "a piece that could not be built is still a piece, with a folder"
+    assert_marked(failed, "when the piece could not be built")
+
+    srv.wear(running, "sword", kit.drawing("sword"))
+    assert_marked(running, "after an item was put on")
+    assert srv.change_item(running, "sword", x=0.2).status == 200
+    assert_marked(running, "after an item was changed")
+    state["fail"] = True
+    assert srv.change_item(running, "sword", kit.drawing("a new sword"), x=0.7).status == 422
+    assert srv.add_item(running, "hat", kit.drawing("hat")).status == 422
+    state["fail"] = False
+    assert_marked(running, "after a change that failed")
+    assert srv.remove_item(running, "sword").status == 200
+    assert_marked(running, "after the item was taken off")
+    for pid in (running, waiting, failed):
+        assert MARKER_FILE in listing_of(srv.data / pid), "the marker lies directly in the piece's folder"
+        assert not [path for path in (srv.data / pid).rglob(MARKER_FILE) if path.parent != srv.data / pid], "one marker per piece folder, not more"
+    assert not (srv.data / MARKER_FILE).exists(), "the data folder itself is no piece folder"
+
+    srv.stop()
+    second = lab.serve()
+    for pid in (running, waiting, failed):
+        assert_marked(pid, "after a restart")
+    assert sorted(doc["id"] for doc in second.listing()) == sorted([running, waiting, failed]), "a marked folder with a finished piece is kept and known again"
+    assert second.wear(waiting, "shield", kit.drawing("shield"))["revision"] == 1
+    assert_marked(waiting, "after a change made after a restart")
+    assert second.delete(f"/api/pieces/{running}").status == 204
+    kit.until(lambda: not (second.data / running).exists(), 10, what="the folder of the removed piece to be gone, marker included")
+
+
+def test_S14_no_piece_folder_is_ever_seen_holding_anything_without_its_marker(lab, kit):
+    """The marker is put in "the moment the folder is created - before the
+    drawing is saved there".  Two watchers look into the piece folders as
+    fast as they can while pieces are made and dressed: whenever a folder
+    holds anything at all, it holds the marker."""
+    srv = lab.serve(lab.builder(light=True, delay=0.02), workers=3, max_queue=64)
+    problems: list = []
+    looks = [0]
+    over = threading.Event()
+
+    def watch() -> None:
+        while not over.is_set():
+            try:
+                names = os.listdir(srv.data)
+            except OSError:
+                continue
+            for name in names:
+                if not kit.ID_RE.fullmatch(name):
+                    continue
+                try:
+                    inside = os.listdir(srv.data / name)
+                except OSError:
+                    continue
+                looks[0] += 1
+                if inside and MARKER_FILE not in inside:
+                    problems.append((name, sorted(inside)))
+            time.sleep(0.001)
+
+    watchers = [threading.Thread(target=watch, daemon=True) for _ in range(2)]
+    for watcher in watchers:
+        watcher.start()
+    try:
+        ids = []
+        for index in range(24):
+            answer = srv.post({"wait": False, "name": f"n{index}"}, sketch=kit.drawing(f"watched {index}", 150_000))
+            assert answer.status == 202, repr(answer)
+            ids.append(answer.json()["id"])
+        for pid in ids:
+            assert srv.wait_for(pid, timeout=60)["status"] == "done"
+        for pid in ids[:6]:
+            srv.wear(pid, "hat", kit.drawing("hat of " + pid, 50_000))
+    finally:
+        over.set()
+        for watcher in watchers:
+            watcher.join(10)
+    assert looks[0] >= 100, "(the watchers hardly got a look in - the test proved nothing)"
+    assert problems == [], f"a piece folder held something but not the marker - seen {len(problems)} time(s), first: {problems[0] if problems else None}"
+    assert srv.piece_dirs() == set(ids)
+    for pid in ids:
+        assert (srv.data / pid / MARKER_FILE).read_bytes() == b""
+
+
+# --------------------------------------------------------------------------
+# the case the rule was written for: the server is killed outright
+# --------------------------------------------------------------------------
+def child_call(kit, port: int, method: str, path: str, payload=None, timeout: float = 60.0):
+    body = None if payload is None else json.dumps(payload).encode("utf-8")
+    return kit.http_call(port, method, path, body=body, headers=None if body is None else JSON_HEADERS, timeout=timeout)
+
+
+def killable_server(lab, kit):
+    """A server in a program of its own (stand-in build), so that it can be
+    killed without any warning.  A piece called ``slow...`` and a change that
+    brings an item called ``slow...`` are never finished by it."""
+    settings = {"host": HOST, "port": 0, "data_dir": str(lab.data), "blender": "off", "workers": 1}
+    child = lab.child(kit.KILL_DRIVER, [json.dumps(settings)])
+    port = int(child.wait_line(r"^PORT=(\d+)", timeout=90).group(1))
+    return child, port
+
+
+def test_S14_after_a_hard_kill_the_folders_of_unfinished_pieces_are_removed_on_the_next_start(lab, kit):
+    data = lab.data
+    uploads = {name: kit.drawing("KILLED " + name, 600) for name in ("keeper", "sword", "blank", "running", "waiting")}
+    for upload in uploads.values():
+        lab.track(upload)
+    child, port = killable_server(lab, kit)
+    answer = child_call(kit, port, "POST", "/api/pieces", {"sketch": kit.b64(uploads["keeper"]), "name": "keeper", "description": "kept through the crash"})
+    assert answer.status == 201, repr(answer)
+    answer = child_call(kit, port, "POST", f"/api/pieces/{answer.json()['id']}/items", {"id": "sword", "drawing": kit.b64(uploads["sword"])})
+    assert answer.status == 200, repr(answer)
+    keeper = answer.json()
+    answer = child_call(kit, port, "POST", "/api/pieces", {"sketch": kit.b64(uploads["blank"]), "name": "blank"})
+    assert answer.status == 422, repr(answer)
+    blank = answer.json()
+    answer = child_call(kit, port, "POST", "/api/pieces", {"sketch": kit.b64(uploads["running"]), "name": "slow1", "wait": False})
+    assert answer.status == 202, repr(answer)
+    running = answer.json()["id"]
+    child.wait_line(r"^BUILDING slow1", timeout=60)
+    answer = child_call(kit, port, "POST", "/api/pieces", {"sketch": kit.b64(uploads["waiting"]), "name": "slow2", "wait": False})
+    assert answer.status == 202, repr(answer)
+    waiting = answer.json()["id"]
+
+    # what lies on the disk while the piece is being made
+    folder = data / running
+    assert (folder / MARKER_FILE).is_file() and (folder / MARKER_FILE).read_bytes() == b"", "a piece folder carries the empty marker while the piece is being made"
+    assert (folder / DRAWINGS_DIR / "base").read_bytes() == uploads["running"]
+    if (data / waiting).exists():
+        assert (data / waiting / MARKER_FILE).is_file(), "the folder of a piece that waits for its turn carries the marker too"
+
+    child.kill()  # no warning and no tidying up: the program is simply gone
+    kit.until(lambda: kit.can_bind(port), 10, what="the killed server's port to be free")
+    assert folder.is_dir() and kept_in(lab, uploads["running"]), "(the kill leaves the unfinished piece's folder and drawing behind - the leftover the rule is about)"
+
+    second = lab.serve()
+    for name, pid in (("running", running), ("waiting", waiting)):
+        kit.until(lambda: not (data / pid).exists(), 10, what=f"the folder of the piece that was {name} when the server was killed to be removed on start")
+        assert second.get(f"/api/pieces/{pid}").status == 404, "a piece that was never finished is not brought back"
+        assert_kept_nowhere(lab, uploads[name], f"S14: the piece that was {name} when the server was killed was never finished")
+    assert left_behind(lab) == [], "the half-written files of the killed build are gone too"
+    health = second.health()
+    assert (health["queued"], health["running"], health["pieces"]) == (0, 0, 2)
+
+    # the finished pieces are still there - and still changeable
+    assert sorted(doc["id"] for doc in second.listing()) == sorted([keeper["id"], blank["id"]])
+    assert second.piece_dirs() == {keeper["id"], blank["id"]}
+    assert same(second.doc(keeper["id"]), keeper) and same(second.doc(blank["id"]), blank)
+    assert second.get(keeper["files"]["glb"]).status == 200
+    assert second.drawings(keeper["id"]) == {"base": uploads["keeper"], "item-sword": uploads["sword"]}
+    assert (data / keeper["id"] / MARKER_FILE).read_bytes() == b"", "the marker stays for the folder's life"
+    doc = second.wear(keeper["id"], "shield", kit.drawing("shield"))
+    assert doc["revision"] == 2 and [item["id"] for item in doc["items"]] == ["sword", "shield"]
+    seen = second.build.last()
+    assert seen.sketch_bytes == uploads["keeper"] and seen.item_bytes == {"sword": uploads["sword"], "shield": kit.drawing("shield")}
+    assert (seen.request.name, seen.request.description) == ("keeper", "kept through the crash"), "rebuilt as the piece was first asked for"
+    made = second.make(name="afterwards")
+    assert second.listing()[0]["id"] == made["id"]
+
+
+def test_S14_a_hard_kill_while_an_item_is_being_changed_loses_neither_the_piece_nor_track_of_a_drawing(lab, kit):
+    data = lab.data
+    uploads = {name: kit.drawing("KILLED " + name, 600) for name in ("knight", "sword", "hat")}
+    for upload in uploads.values():
+        lab.track(upload)
+    child, port = killable_server(lab, kit)
+    answer = child_call(kit, port, "POST", "/api/pieces", {"sketch": kit.b64(uploads["knight"]), "name": "knight"})
+    assert answer.status == 201, repr(answer)
+    pid = answer.json()["id"]
+    answer = child_call(kit, port, "POST", f"/api/pieces/{pid}/items", {"id": "sword", "drawing": kit.b64(uploads["sword"])})
+    assert answer.status == 200, repr(answer)
+    knight = answer.json()
+    model = child_call(kit, port, "GET", knight["files"]["glb"]).body
+    cut_off = in_background(lambda: child_call(kit, port, "POST", f"/api/pieces/{pid}/items", {"id": "slowhat", "drawing": kit.b64(uploads["hat"])}))
+    child.wait_line(r"^BUILDING knight sword\+slowhat", timeout=60)
+
+    child.kill()
+    try:
+        cut_off(20)
+    except Exception:  # noqa: BLE001 - the request died with the server
+        pass
+    kit.until(lambda: kit.can_bind(port), 10, what="the killed server's port to be free")
+
+    second = lab.serve()
+    again = second.doc(pid)
+    assert same(again, knight), "a change that was being rebuilt is forgotten: the piece is as it was before it"
+    assert same(second.listing(), [knight])
+    assert second.get(knight["files"]["glb"]).body == model
+    assert (data / pid).is_dir() and (data / pid / MARKER_FILE).read_bytes() == b"", "a finished piece's folder is kept, marker and all"
+    listed = sorted(address.rsplit("/", 1)[1] for address in again["files"].values())
+    for key, body in second.served(again).items():
+        assert b"HALF-WRITTEN" not in body, f"{key} holds leftovers of the killed change"
+    with zipfile.ZipFile(io.BytesIO(second.get(again["bundle"]).body)) as archive:
+        assert sorted(archive.namelist()) == listed
+    assert second.remove_item(pid, "slowhat").status == 404, "the item of the killed change was never put on"
+    # it can be changed again - where the killed build was writing, a whole new build now lies
+    doc = second.wear(pid, "shield", kit.drawing("shield"))
+    assert doc["revision"] == 2 and [item["id"] for item in doc["items"]] == ["sword", "shield"]
+    assert second.build.last().item_bytes == {"sword": uploads["sword"], "shield": kit.drawing("shield")}
+    for key, body in second.served(doc).items():
+        assert b"HALF-WRITTEN" not in body, f"{key} holds leftovers of the killed change"
+    # ... and when the piece goes, every drawing goes: also the one that came with the killed change
+    assert second.delete(f"/api/pieces/{pid}").status == 204
+    kit.until(lambda: not (data / pid).exists(), 10, what="the folder of the removed piece to be gone")
+    for name, upload in uploads.items():
+        assert_kept_nowhere(lab, upload, f"S7/S14: the piece was removed (drawing: {name})")
+
+
+# --------------------------------------------------------------------------
+# the server's own papers are nobody else's: marker and build settings
+# --------------------------------------------------------------------------
+PAPER_CLIMBS = [
+    "", "../", "..%2f", "..%2F", "..\\", "..%5c", "%2e%2e/", "%2e%2e%2f", ".%2e/", "%252e%252e%252f", "r2/../", "r2%2f..%2f", "./", ".%2f",
+    "....//", "..;/", "knight.glb/../../", "knight.glb%2f..%2f..%2f", f"{DRAWINGS_DIR}/../", f"{DRAWINGS_DIR}%2f..%2f",
+]
+PAPER_SHORT_NAMES = {MARKER_FILE: ["SKETCH~1", "sketch~1", "SKETCH~1.", ".SKETC~1"], BUILD_SETTINGS_FILE: ["BUILD_~1.JSO", "build_~1.jso", "BUILD_~1.JSON", "BUILD_~1"]}
+
+
+def paper_spellings(name: str) -> list[str]:
+    every = "".join(f"%{ord(ch):02x}" for ch in name)
+    return list(dict.fromkeys([
+        name, name.upper(), name.title(), name + ".", name + "%20", name + "%00", name + "%00.glb", name + "::$DATA", name + "/", name + "/.",
+        every, every.upper(), name.replace(".", "%2e"), name.replace(".", "%2E"), name.replace("_", "%5f"), name.replace(".", "%252e"),
+        name[:1] + "%00" + name[1:], name + ";x", name.replace("s", "%73"), "%EF%BB%BF" + name, name + "%0a", name + "%0d%0a", " " + name,
+        *PAPER_SHORT_NAMES[name],
+    ]))
+
+
+def paper_addresses(pid: str, other: str, data: Path) -> list[str]:
+    piece = f"/api/pieces/{pid}"
+    out = []
+    for name in (MARKER_FILE, BUILD_SETTINGS_FILE):
+        spellings = paper_spellings(name)
+        full = urllib.parse.quote(str(data / pid / name), safe="")
+        full_posix = urllib.parse.quote((data / pid / name).as_posix(), safe="")
+        out += [f"{piece}/files/{climb}{spelled}" for climb in PAPER_CLIMBS for spelled in spellings]
+        out += [f"{piece}/{spelled}" for spelled in spellings]
+        out += [
+            f"{piece}/items/{name}", f"{piece}/items/..%2f{name}", f"{piece}/items/sword/..%2f..%2f{name}", f"{piece}/items/sword/{name}",
+            f"{piece}/bundle.zip/{name}", f"{piece}/bundle.zip%2f..%2f{name}", f"{piece}/{DRAWINGS_DIR}/../{name}", f"{piece}/{DRAWINGS_DIR}%2f..%2f{name}",
+            f"{piece}/r2/../{name}", f"{piece}/r2/{name}",
+            f"/api/pieces/{other}/files/..%2f..%2f{pid}%2f{name}", f"/api/pieces/{other}/files/../../{pid}/{name}", f"/api/pieces/{other}/files/{pid}%2f{name}",
+            f"/{name}", f"/api/{name}", f"/api/pieces/{name}", f"/{pid}/{name}", f"/api/{pid}/{name}", f"/{data.name}/{pid}/{name}",
+            f"/..%2f{data.name}%2f{pid}%2f{name}", f"/api/pieces/{data.name}/{pid}/{name}",
+            f"{piece}/files/{full}", f"{piece}/files/{full_posix}", f"/{full}", f"/{full_posix}", f"/api/pieces/{full}", f"{piece}/files/file:%2f%2f%2f{full_posix}",
+            f"{piece}/files/" + "..%2f" * 600 + name,
+        ]
+    out += [
+        f"{piece}/settings", f"{piece}/settings.json", f"{piece}/build_settings", f"{piece}/request", f"{piece}/request.json", f"{piece}/marker",
+        f"{piece}/description", f"{piece}/files/settings", f"{piece}/files/settings.json", f"{piece}/files/build_settings", f"{piece}/files/request.json",
+        f"{piece}/files/marker", f"{piece}/files/.marker", f"{piece}/files/.", f"{piece}/files/.s", f"{piece}/files/.*", f"{piece}/files/*.json",
+        f"{piece}/files/build_settings.*", f"{piece}/files/*",
+    ]
+    return out
+
+
+@pytest.fixture
+def papers(lab, kit):
+    """A server with a piece that wears two items (so its files lie in r2)
+    and a piece that wears none.  ``srv.words`` is what the player typed."""
+    srv = lab.serve()
+    srv.words = "SETTINGS-WORDS a knight in armour as the player described him"
+    doc = srv.make(name="knight", description=srv.words, sketch=kit.drawing("PRIVATE knight", 500), height_mm=44.0)
+    srv.wear(doc["id"], "sword", kit.drawing("PRIVATE sword"), placement="beside")
+    doc = srv.wear(doc["id"], "shield", kit.drawing("PRIVATE shield"))
+    other = srv.make(name="bystander", description="somebody else's words")
+    srv.pid, srv.now, srv.other = doc["id"], doc, other
+    srv.marker, srv.settings = srv.data / doc["id"] / MARKER_FILE, srv.data / doc["id"] / BUILD_SETTINGS_FILE
+    assert srv.marker.is_file() and srv.marker.read_bytes() == b"", "every piece folder carries the empty marker"
+    assert srv.settings.is_file(), "WHAT IS KEPT WHERE: what the piece was first asked for is kept as build_settings.json in its folder"
+    srv.secret = srv.settings.read_bytes()
+    assert len(srv.secret) >= 16, "the build settings hold at least the name and the description"
+    return srv
+
+
+def test_S14_S12_no_address_hands_out_the_marker_or_the_build_settings(papers, lab, kit):
+    srv = papers
+    addresses = paper_addresses(srv.pid, srv.other["id"], srv.data)
+    assert len(addresses) > 1000
+    for address in addresses:
+        address = address.replace(" ", "%20")
+        answer = srv.get(address)
+        shown = address if len(address) < 200 else address[:200] + "..."
+        assert srv.secret not in answer.body and srv.words.encode() not in answer.body, f"GET {shown} hands out what the piece was first asked for"
+        assert answer.status in (404, 405), f"GET {shown}: expected 404 (405 for an items address), got {answer!r}"
+        if answer.status == 405:
+            assert "/items" in address, f"GET {shown}: 405 is only right for an address that exists with another method"
+    # Whether the server looks at anything after a "?" is not said in the
+    # contract.  Either way no question is answered with one of these files.
+    piece = f"/api/pieces/{srv.pid}"
+    listed = sorted(address.rsplit("/", 1)[1] for address in srv.now["files"].values())
+    for address in (f"{piece}/bundle.zip?include={BUILD_SETTINGS_FILE}", f"{piece}/bundle.zip?all=1&marker=1", f"{piece}?settings=1",
+                    f"{piece}?include=build_settings", f"{piece}/files/knight.glb?file=../{BUILD_SETTINGS_FILE}", "/api/pieces?settings=1",
+                    f"{piece}/files/{BUILD_SETTINGS_FILE}?", f"{piece}/files/{MARKER_FILE}?x=1", f"{piece}/{BUILD_SETTINGS_FILE}?download=1"):
+        answer = srv.get(address)
+        assert srv.secret not in answer.body, f"GET {address} hands out the build settings"
+        assert answer.status in (200, 400, 404, 405), f"GET {address}: {answer!r}"
+        if address.split("?")[0].endswith((MARKER_FILE, BUILD_SETTINGS_FILE)):
+            assert answer.status != 200, f"GET {address}: {answer!r}"
+        if answer.status == 200 and answer.content_type == "application/zip":
+            with zipfile.ZipFile(io.BytesIO(answer.body)) as archive:
+                assert sorted(archive.namelist()) == listed, f"GET {address}: the zip holds something that is not listed"
+    assert srv.marker.read_bytes() == b"" and srv.settings.read_bytes() == srv.secret
+    assert srv.get(srv.now["files"]["glb"]).status == 200, "the real addresses must still work"
+
+
+def test_S14_S12_the_marker_and_the_build_settings_are_never_listed_and_never_in_the_zip(papers, kit, spec):
+    srv = papers
+    private_names = {MARKER_FILE.lower(), BUILD_SETTINGS_FILE.lower()}
+    documents = [srv.now, srv.other, *srv.listing(), srv.doc(srv.pid)]
+    for document in documents:
+        assert spec.problems(document, "PieceDocument") == []
+        names = [address.rsplit("/", 1)[1] for address in document["files"].values()]
+        assert not private_names & {name.lower() for name in names}, f"the files of {document['name']} list one of the server's own papers: {names}"
+        assert not {"marker", "settings", "build_settings", "request"} & set(document["files"])
+        answer = srv.get(document["bundle"])
+        assert answer.status == 200
+        with zipfile.ZipFile(io.BytesIO(answer.body)) as archive:
+            assert sorted(archive.namelist()) == sorted(names), "the zip holds exactly the listed files"
+            for name in archive.namelist():
+                assert Path(name).name.lower() not in private_names, f"{name} in the zip is one of the server's own papers"
+                assert srv.secret not in archive.read(name), f"{name} in the zip holds the build settings"
+        for key, body in srv.served(document).items():
+            assert srv.secret not in body, f"{key} of {document['name']} holds the build settings"
+    # the same after a change that failed, after a restart, and for a piece that could not be built
+    srv.stop()
+    second = srv.lab.serve(srv.lab.builder(error=lambda request: SketchEmptyError("blank page") if request.name == "blank" or "bad" in {item.id for item in request.outfit.items} else None))
+    assert second.add_item(srv.pid, "bad", kit.drawing("bad")).status == 422
+    failed = second.post({"name": "blank", "description": srv.words}).json()
+    for document in (second.doc(srv.pid), second.doc(srv.other["id"])):
+        names = [address.rsplit("/", 1)[1] for address in document["files"].values()]
+        assert not private_names & {name.lower() for name in names}
+        with zipfile.ZipFile(io.BytesIO(second.get(document["bundle"]).body)) as archive:
+            assert sorted(archive.namelist()) == sorted(names)
+    assert failed.get("files", {}) == {} and failed.get("bundle") is None
+    for name in (MARKER_FILE, BUILD_SETTINGS_FILE):
+        for pid in (srv.pid, failed["id"]):
+            for address in (f"/api/pieces/{pid}/files/{name}", f"/api/pieces/{pid}/{name}", f"/api/pieces/{pid}/files/..%2f{name}"):
+                answer = second.get(address)
+                assert answer.status in (404, 409) and srv.secret not in answer.body and srv.words.encode() not in answer.body, f"GET {address}: {answer!r}"
+                assert answer.status == 404 or pid == failed["id"], f"GET {address}: {answer!r}"
+
+
+def test_S14_S12_no_method_reaches_changes_or_removes_the_servers_own_papers(papers, kit):
+    srv = papers
+    piece = f"/api/pieces/{srv.pid}"
+    before = snapshot(srv, srv.pid)
+    addresses = [
+        f"{piece}/files/{MARKER_FILE}", f"{piece}/files/{BUILD_SETTINGS_FILE}", f"{piece}/{MARKER_FILE}", f"{piece}/{BUILD_SETTINGS_FILE}",
+        f"{piece}/files/..%2f{MARKER_FILE}", f"{piece}/files/..%2f{BUILD_SETTINGS_FILE}", f"{piece}/items/{MARKER_FILE}", f"{piece}/items/{BUILD_SETTINGS_FILE}",
+        f"{piece}/items/..%2f{MARKER_FILE}", f"{piece}/items/..%2f{BUILD_SETTINGS_FILE}", f"{piece}/items/%2e%2e%2f{BUILD_SETTINGS_FILE}",
+        f"{piece}/items/sword%2f..%2f..%2f{MARKER_FILE}", f"{piece}/settings", f"{piece}/marker",
+    ]
+    overwrite = json.dumps({"description": "overwritten", "name": "overwritten", "x": 0.5, "drawing": kit.b64(kit.drawing("PRIVATE overwritten"))}).encode()
+    for address in addresses:
+        for method in ("DELETE", "PUT", "POST", "PATCH"):
+            body = None if method == "DELETE" else overwrite
+            answer = srv.call(method, address, body=body, headers=None if body is None else JSON_HEADERS)
+            assert answer.status in (400, 404, 405), f"{method} {address}: {answer!r}"
+            assert srv.secret not in answer.body
+            kind_of(answer)
+    assert srv.build.count == 4, "build must not be called"
+    assert srv.marker.is_file() and srv.marker.read_bytes() == b"", "a request aimed at the marker changed or removed it"
+    assert srv.settings.read_bytes() == srv.secret, "a request aimed at the build settings changed them"
+    assert_as_before(srv, srv.pid, before, "requests aimed at the server's own papers were refused")
+    # ... and the piece is still rebuilt as it was first asked for
+    assert srv.change_item(srv.pid, "sword", x=0.3).status == 200
+    request = srv.build.last().request
+    assert (request.name, request.description, request.height_mm) == ("knight", srv.words, 44.0)
+
+
+def test_S14_S7_S13_the_servers_own_papers_go_with_the_piece(lab, kit):
+    srv = lab.serve(max_pieces=2)
+    words = "GONE-WITH-THE-PIECE words of a player"
+    first = srv.make(name="first", description=words)
+    second = srv.make(name="second", description=words)
+    for doc in (first, second):
+        assert {MARKER_FILE, BUILD_SETTINGS_FILE} <= listing_of(srv.data / doc["id"])
+    assert srv.delete(f"/api/pieces/{second['id']}").status == 204
+    kit.until(lambda: not (srv.data / second["id"]).exists(), 10, what="the folder of the removed piece to be gone")
+    third, fourth = srv.make(name="third"), srv.make(name="fourth")
+    kit.until(lambda: srv.piece_dirs() == {third["id"], fourth["id"]}, 10, what="the oldest piece to be tidied away")
+    for path in files_in(lab.root):
+        if path.name == BUILD_SETTINGS_FILE:
+            assert words.encode() not in path.read_bytes(), "the words of a player whose piece is gone are still kept"
+    assert sorted(path.parent.name for path in lab.root.rglob(MARKER_FILE)) == sorted([third["id"], fourth["id"]]), "a marker outlived its folder"
+    assert sorted(path.parent.name for path in lab.root.rglob(BUILD_SETTINGS_FILE)) == sorted([third["id"], fourth["id"]])
+
+
+# ==========================================================================
+# ==========================================================================
+#   Rule S14 as amended: A FINISHED PIECE IS NEVER REMOVED ON A GUESS
+#
+#   A marked folder is removed on start only when it has no piece.json that
+#   says the piece is finished.  A piece.json says so when it can be read as
+#   a JSON object whose "status" is "done" or "failed" - whether or not the
+#   rest of it is a valid document.  A folder with such a record that cannot
+#   be taken in (another version's, or naming another piece), and a folder
+#   whose piece.json exists but cannot be read at that moment, is left
+#   exactly as it is and is not listed.  The marker is a plain file, empty
+#   or not.  A link is never a piece folder and is never followed.  Standard
+#   error says how many were removed and how many left alone - without any
+#   folder path.  A removal that cannot be completed at once never stops the
+#   start or an answer: record and drawings go first, the marker last.
+# ==========================================================================
+# ==========================================================================
+OTHER_PIECE = "pabcdefabcdefabcd"
+
+
+def taken_in(record, folder_name: str) -> bool:
+    """Would this version of the program take the record in as the document
+    of the piece in the folder of that name?"""
+    try:
+        return PieceDocument.model_validate_json(json.dumps(record)).id == folder_name
+    except ValidationError:
+        return False
+
+
+def wait_gone(kit, folders: dict, limit: float = 10.0) -> list:
+    """Wait for all of these folders (label -> folder) to be gone; gives the
+    labels of those that are still there when the time is up."""
+    try:
+        kit.until(lambda: not any(folder.exists() for folder in folders.values()), limit)
+    except AssertionError:
+        pass
+    return [label for label, folder in folders.items() if folder.exists()]
+
+
+def files_holding(lab, *marks: bytes) -> list[str]:
+    """Every file below the test's folder that holds one of these bytes."""
+    found = []
+    for path in files_in(lab.root):
+        try:
+            content = path.read_bytes()
+        except OSError:
+            continue  # it went away while we looked
+        if any(mark in content for mark in marks):
+            found.append(path.relative_to(lab.root).as_posix())
+    return found
+
+
+# what piece.json may hold in a folder that says "finished" without being a
+# document this version can take in  (made from the valid document ``doc``)
+UNUSABLE_RECORDS = {
+    "says so and nothing else": lambda doc: {"status": doc["status"]},
+    "says so but lacks most of a document": lambda doc: {"id": doc["id"], "status": doc["status"]},
+    "has a field this version does not know": lambda doc: {**doc, "made_by_version": 99},
+    "is shaped as another version would shape it": lambda doc: {
+        **{key: value for key, value in doc.items() if key != "created"}, "created_at": doc["created"], "schema": 2,
+    },
+    "names another piece": lambda doc: json.loads(json.dumps(doc).replace(doc["id"], OTHER_PIECE)),
+    "says so between nonsense": lambda doc: {"id": 5, "name": ["x"], "status": doc["status"], "created": None, "files": "none"},
+}
+
+
+@pytest.mark.parametrize("status", ["done", "failed"])
+@pytest.mark.parametrize("kind", list(UNUSABLE_RECORDS))
+def test_S14_a_marked_folder_whose_record_says_finished_but_cannot_be_taken_in_is_left_untouched_and_not_listed(lab, kit, kind, status):
+    data = lab.data
+    good = plant_piece(data, "p1111111111111111", name="good")
+    pid = "p2222222222222222"
+    document = plant_piece(data, pid, name="guess", status=status, created="2026-01-06T10:00:00Z")
+    folder = data / pid
+    # a player's drawing and a player's words lie in it, as in any piece folder
+    for relative, blob in {f"{DRAWINGS_DIR}/base": LEFT_DRAWING, BUILD_SETTINGS_FILE: json.dumps({"description": LEFT_WORDS}).encode()}.items():
+        (folder / relative).parent.mkdir(exist_ok=True)
+        (folder / relative).write_bytes(blob)
+    record = UNUSABLE_RECORDS[kind](document)
+    assert record["status"] == status and not taken_in(record, pid), "(the test's own premise)"
+    (folder / PIECE_DOCUMENT_FILE).write_text(json.dumps(record), encoding="utf-8")
+    assert (folder / MARKER_FILE).is_file()
+    before = tree(folder)
+    # ... and the same folder once more without the marker, as a version before the marker would have left it
+    plain = plant_folder(data, "p4444444444444444", {name: blob for name, blob in before.items() if blob is not None and name != MARKER_FILE}, marker=False)
+    before_plain = tree(plain)
+    unfinished = plant_folder(data, "p3333333333333333", half_built("p3333333333333333"))
+
+    for turn in range(2):
+        srv = lab.serve()
+        assert wait_gone(kit, {"unfinished": unfinished}) == [], "the unfinished folder next to it is removed on start as ever"
+        ids = [doc["id"] for doc in srv.listing()]
+        assert good["id"] in ids and pid not in ids and plain.name not in ids and OTHER_PIECE not in ids, f"a record that cannot be taken in is not listed: {ids}"
+        assert srv.health()["pieces"] == 1 + turn
+        for name in (pid, plain.name, OTHER_PIECE):
+            for address in (f"/api/pieces/{name}", f"/api/pieces/{name}/files/guess.glb", f"/api/pieces/{name}/bundle.zip"):
+                assert srv.get(address).status == 404, f"GET {address}: the server does not know this piece"
+            assert srv.delete(f"/api/pieces/{name}").status == 404 and srv.add_item(name, "sword").status == 404
+        srv.make(name=f"fresh{turn}")
+        srv.stop()
+        assert folder.is_dir(), f"A FOLDER WHOSE RECORD SAYS {status.upper()} WAS REMOVED ON A GUESS (its record {kind})"
+        assert tree(folder) == before, f"a folder whose record says {status} but {kind} must be left exactly as it was (start {turn + 1})"
+        assert plain.is_dir() and tree(plain) == before_plain, f"the same folder without the marker must be left exactly as it was (start {turn + 1})"
+    assert not (data / OTHER_PIECE).exists()
+    assert lab.secret.read_text(encoding="utf-8") == kit.CANARY
+
+
+NOT_FINISHED_RECORDS = {
+    "no record at all": None,
+    "garbage": b"this is not json",
+    "bytes that are no text": bytes(range(128, 256)),
+    "an empty file": b"",
+    "nothing but spaces": b"  \r\n ",
+    "a list": b'[{"status": "done"}]',
+    "a bare text": b'"failed"',
+    "a bare number": b"7",
+    "the word null": b"null",
+    "the word true": b"true",
+    "a record that is cut off": b'{"status": "done", "id": "p',
+    "two records in a row": b'{"status": "done"}{"status": "done"}',
+    "status queued": b'{"status": "queued"}',
+    "status running": b'{"status": "running", "name": "done", "note": "failed"}',
+    "no status": b'{"id": "p0000000000000005", "name": "done", "state": "done", "done": true, "failed": true}',
+    "status null": b'{"status": null}',
+    "status true": b'{"status": true}',
+    "status a number": b'{"status": 1}',
+    "status a list": b'{"status": ["done"]}',
+    "status an object": b'{"status": {"done": true}}',
+    "a status somewhere deeper": b'{"piece": {"status": "done"}}',
+}
+
+
+def test_S14_a_record_that_does_not_say_finished_does_not_keep_an_unfinished_folder(lab, kit):
+    """Still removed: a marked folder with no piece.json, with one that is not
+    a JSON object, or with a JSON object whose status is queued, running,
+    missing or not a text."""
+    data = lab.data
+    folders = {}
+    for index, (kind, record) in enumerate(NOT_FINISHED_RECORDS.items()):
+        pid = f"p{index + 2:016x}"
+        content = {f"{DRAWINGS_DIR}/base": LEFT_DRAWING + kind.encode(), "r0/unfinished.glb": b"glTF HALF-WRITTEN"}
+        if record is not None:
+            content[PIECE_DOCUMENT_FILE] = record
+        folders[kind] = plant_folder(data, pid, content)
+    finished = plant_piece(data, "p1111111111111111", name="finished")
+
+    srv = lab.serve()
+    assert wait_gone(kit, folders) == [], "an unfinished folder was kept although its piece.json does not say 'done' or 'failed' (shown: what the piece.json holds)"
+    assert left_behind(lab) == [], "removed means gone - not moved somewhere else"
+    assert [doc["id"] for doc in srv.listing()] == [finished["id"]]
+    assert same(srv.doc(finished["id"]), finished)
+    srv.make(name="fresh")
+
+
+def test_S14_the_marker_is_a_plain_file_of_that_name_empty_or_not(lab, kit):
+    data = lab.data
+    written = plant_folder(data, "p2222222222222222", half_built("p2222222222222222"), marker=b"someone wrote into the marker\n")
+    large = plant_folder(data, "p3333333333333333", {f"{DRAWINGS_DIR}/base": LEFT_DRAWING}, marker=bytes(5000))
+    # a FOLDER of the marker's name is not the marker
+    as_folder = plant_folder(data, "p4444444444444444", {**half_built("p4444444444444444"), f"{MARKER_FILE}/inside.txt": b"a folder of that name"}, marker=False)
+    as_empty_folder = plant_folder(data, "p5555555555555555", {f"{DRAWINGS_DIR}/base": LEFT_DRAWING}, marker=False)
+    (as_empty_folder / MARKER_FILE).mkdir()
+    finished = plant_piece(data, "p1111111111111111", name="finished")
+    (data / finished["id"] / MARKER_FILE).write_bytes(b"written into, too")
+    before = {folder: tree(folder) for folder in (as_folder, as_empty_folder)}
+
+    srv = lab.serve()
+    assert wait_gone(kit, {"a marker with text in it": written, "a large marker": large}) == [], (
+        "a marker that is not empty is still the marker: the unfinished folder holding it is removed on start")
+    assert [doc["id"] for doc in srv.listing()] == [finished["id"]]
+    assert same(srv.doc(finished["id"]), finished)
+    srv.make(name="fresh")
+    srv.stop()
+    for folder, was in before.items():
+        assert folder.is_dir(), "a FOLDER named like the marker is not the marker: the folder around it is not the server's to remove"
+        assert tree(folder) == was, "a folder holding a FOLDER named like the marker was changed"
+
+
+def test_S14_a_record_that_is_a_folder_makes_no_piece_and_is_dealt_with_wholly_or_not_at_all(lab, kit):
+    """(The contract does not say whether a piece.json that is a FOLDER counts
+    as 'exists but cannot be read' or as 'no record'.  Either way: no piece,
+    and the folder around it is removed with everything in it or left exactly
+    as it was - never half of each.)"""
+    data = lab.data
+    pid = "p2222222222222222"
+    folder = plant_folder(data, pid, {f"{PIECE_DOCUMENT_FILE}/oops.txt": b"piece.json is a folder here", **half_built(pid)})
+    before = tree(folder)
+    srv = lab.serve()
+    assert srv.listing() == [] and srv.get(f"/api/pieces/{pid}").status == 404 and srv.delete(f"/api/pieces/{pid}").status == 404
+    made = srv.make(name="fresh")
+    wait_gone(kit, {"it": folder}, 3.0)
+    srv.stop()
+    assert not folder.exists() or tree(folder) == before, "neither removed with everything in it nor left exactly as it was"
+    assert [doc["id"] for doc in lab.serve().listing()] == [made["id"]]
+
+
+@contextlib.contextmanager
+def held_unreadable(path: Path):
+    """While this lasts no program can read the file - as when a virus
+    scanner or a backup program has it for itself."""
+    if os.name == "nt":
+        import msvcrt
+
+        size = max(1, path.stat().st_size)
+        handle = os.open(path, os.O_RDWR | os.O_BINARY)
+        try:
+            msvcrt.locking(handle, msvcrt.LK_NBLCK, size)
+            try:
+                yield
+            finally:
+                os.lseek(handle, 0, os.SEEK_SET)
+                msvcrt.locking(handle, msvcrt.LK_UNLCK, size)
+        finally:
+            os.close(handle)
+    else:
+        mode = path.stat().st_mode
+        path.chmod(0)
+        try:
+            yield
+        finally:
+            path.chmod(mode)
+
+
+def test_S14_a_record_that_cannot_be_read_at_that_moment_costs_neither_the_piece_nor_the_folder(lab, kit):
+    data = lab.data
+    good = plant_piece(data, "p1111111111111111", name="good")
+    busy = plant_piece(data, "p2222222222222222", name="busy", created="2026-01-06T10:00:00Z")
+    pid = "p3333333333333333"
+    unknown = plant_folder(data, pid, {**half_built(pid), PIECE_DOCUMENT_FILE: unfinished_document(pid, "running")})
+    before = {folder: tree(folder) for folder in (data / busy["id"], unknown)}
+
+    with contextlib.ExitStack() as stack:
+        for folder in before:
+            stack.enter_context(held_unreadable(folder / PIECE_DOCUMENT_FILE))
+        try:
+            (unknown / PIECE_DOCUMENT_FILE).read_bytes()
+        except OSError:
+            pass
+        else:
+            pytest.skip("on this computer a file cannot be kept from being read (is the test running with every right?)")
+        srv = lab.serve()
+        assert [doc["id"] for doc in srv.listing()] == [good["id"]], "a piece whose record cannot be read right now is not listed"
+        for name in (busy["id"], pid):
+            assert srv.get(f"/api/pieces/{name}").status == 404 and srv.delete(f"/api/pieces/{name}").status == 404
+        srv.make(name="fresh")
+        srv.stop()
+        for folder, was in before.items():
+            assert folder.is_dir() and {name for name in was if "/" not in name} <= listing_of(folder), (
+                f"THE FOLDER {folder.name} WAS REMOVED OR EMPTIED ALTHOUGH ITS piece.json COULD ONLY NOT BE READ AT THAT MOMENT")
+    for folder, was in before.items():
+        assert tree(folder) == was, f"the folder {folder.name}, whose piece.json exists but could not be read at that moment, must be left exactly as it was"
+
+    # once the record can be read again, the next start sorts both out
+    second = lab.serve()
+    assert wait_gone(kit, {"the unfinished one": unknown}) == []
+    ids = {doc["id"] for doc in second.listing()}
+    assert good["id"] in ids and busy["id"] in ids and pid not in ids
+    assert same(second.doc(busy["id"]), busy) and second.get(busy["files"]["glb"]).body == b"glTF planted p2222222222222222"
+    assert second.drawings(busy["id"]) == {"base": PLANTED_BASE}
+
+
+# --------------------------------------------------------------------------
+# links
+# --------------------------------------------------------------------------
+def link_to(link: Path, target: Path) -> None:
+    """Make ``link`` a link to the folder ``target`` - on Windows a junction,
+    which needs no special rights.  Where links cannot be made the test is
+    skipped."""
+    try:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            os.symlink(target, link, target_is_directory=True)
+    except (OSError, ImportError, AttributeError) as problem:
+        pytest.skip(f"links cannot be made on this computer without special rights ({problem})")
+
+
+def is_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def drop_link(link: Path) -> None:
+    """Take a link away again - the link only, never what it points to."""
+    if os.path.lexists(link) and is_link(link):
+        try:
+            os.unlink(link)
+        except OSError:
+            os.rmdir(link)
+
+
+def test_S14_a_link_in_the_data_folder_is_not_a_piece_folder_and_is_left_alone(lab, kit):
+    data = lab.data
+    data.mkdir(parents=True, exist_ok=True)
+    elsewhere = lab.root / "elsewhere"
+    leftover = plant_folder(elsewhere, "leftover", half_built("p2222222222222222"))  # marked and unfinished - but not in the data folder
+    plant_piece(elsewhere, "p3333333333333333", name="linked")  # a whole finished piece - but not in the data folder
+    links = {data / "p2222222222222222": leftover, data / "p3333333333333333": elsewhere / "p3333333333333333"}
+    before = {target: tree(target) for target in links.values()}
+    try:
+        for link, target in links.items():
+            link_to(link, target)
+        good = plant_piece(data, "p1111111111111111", name="good")
+        marked = plant_folder(data, "pffffffffffffffff", half_built("pffffffffffffffff"))
+
+        srv = lab.serve()
+        assert wait_gone(kit, {"the real one": marked}) == []
+        assert [doc["id"] for doc in srv.listing()] == [good["id"]], "what a link points to is not a piece of this server"
+        for link in links:
+            assert srv.get(f"/api/pieces/{link.name}").status == 404 and srv.delete(f"/api/pieces/{link.name}").status == 404
+        srv.make(name="fresh")
+        srv.stop()
+
+        for link, target in links.items():
+            assert os.path.lexists(link) and is_link(link), f"the link {link.name} in the data folder was removed or replaced"
+            assert target.is_dir(), f"THE FOLDER THE LINK {link.name} POINTS TO WAS REMOVED"
+            assert tree(target) == before[target], f"THE FOLDER THE LINK {link.name} POINTS TO WAS CHANGED - a link is never followed"
+    finally:
+        for link in links:
+            drop_link(link)
+
+
+def test_S14_S7_a_link_inside_a_folder_that_is_removed_is_removed_as_a_link_and_never_followed(lab, kit):
+    data = lab.data
+    elsewhere = plant_folder(lab.root, "elsewhere", {
+        "album/holiday.png": b"NOT-THE-SERVERS " + bytes(200), "album/more/beach.png": b"NOT-THE-SERVERS " + bytes(90),
+        "notes.txt": b"NOT-THE-SERVERS notes", "deep/er/file.bin": bytes(50),
+    }, marker=False)
+    before = tree(elsewhere)
+    unfinished = plant_folder(data, "p2222222222222222", half_built("p2222222222222222"))
+    finished = plant_piece(data, "p1111111111111111", name="finished")
+    kept = data / finished["id"]
+    links = {unfinished / "way_out": elsewhere, unfinished / "r0" / "album": elsewhere / "album", kept / "way_out": elsewhere, kept / "r0" / "album": elsewhere / "album"}
+    try:
+        for link, target in links.items():
+            link_to(link, target)
+
+        srv = lab.serve()
+        assert wait_gone(kit, {"unfinished": unfinished}) == [], "an unfinished folder that holds a link is removed all the same - the link as a link"
+        assert tree(elsewhere) == before, "REMOVING AN UNFINISHED FOLDER FOLLOWED A LINK OUT OF IT: files elsewhere were removed or changed"
+        # ... and the same when a piece is removed on request (S7: its folder goes; S13: the server only deletes folders it made itself)
+        assert [doc["id"] for doc in srv.listing()] == [finished["id"]]
+        assert srv.delete(f"/api/pieces/{finished['id']}").status == 204
+        assert wait_gone(kit, {"the removed piece": kept}) == [], "the folder of a removed piece that holds a link is removed all the same"
+        assert tree(elsewhere) == before, "REMOVING A PIECE FOLLOWED A LINK OUT OF ITS FOLDER: files elsewhere were removed or changed"
+        srv.make(name="fresh")
+    finally:
+        for link in links:
+            drop_link(link)
+
+
+# --------------------------------------------------------------------------
+# what the operator is told
+# --------------------------------------------------------------------------
+def says_number(line: str, number: int) -> bool:
+    """The line holds this number as a number of its own - not inside a word,
+    a longer number, a time or a path."""
+    return re.search(rf"(?<![\w.:,/\\-]){number}(?!\w)(?![.:,/\\-]\w)", line) is not None
+
+
+def start_messages(lab, kit, during=None, expected: int = 0) -> list[str]:
+    """Start a server - a program of its own - on the lab's data folder, let
+    it tidy up, stop it, and give the lines it wrote to standard error.
+    ``expected``: how many lines to wait for (a little while) before stopping."""
+    child, port = killable_server(lab, kit)
+    try:
+        assert child_call(kit, port, "GET", "/api/health").status == 200
+        if during is not None:
+            during(port)
+        try:
+            kit.until(lambda: len([line for line in child.err if line.strip()]) >= max(expected, 1), 10 if expected else 0.5)
+        except AssertionError:
+            pass
+    finally:
+        child.tell_to_stop()
+        code = child.finish(60)
+    assert code == 0, f"the server did not stop cleanly (exit code {code}):\n{child.stderr[-2000:]}"
+    return [line.rstrip("\r\n") for line in child.err if line.strip()]
+
+
+@pytest.mark.parametrize("removed, left_alone", [(3, 5), (4, 0), (0, 6)], ids=["some removed and some left alone", "only removed", "only left alone"])
+def test_S14_standard_error_says_how_many_were_removed_and_how_many_left_alone_and_names_no_folder(lab, kit, removed, left_alone):
+    data = lab.data
+    plant_piece(data, "p1111111111111111", name="finished")
+    plant_piece(data, "p1111111111111112", name="older", marker=False, created="2026-01-04T10:00:00Z")
+    kinds, records = list(UNFINISHED), list(UNUSABLE_RECORDS)
+    gone, kept = {}, {}
+    for index in range(removed):
+        pid = f"p{0xa000 + index:016x}"
+        gone[pid] = plant_folder(data, pid, UNFINISHED[kinds[index * 5 % len(kinds)]](pid))
+    for index in range(left_alone):
+        pid = f"p{0xb000 + index:016x}"
+        document = plant_piece(data, pid, name=f"guess{index}", status="failed" if index % 3 == 2 else "done")
+        (data / pid / PIECE_DOCUMENT_FILE).write_text(json.dumps(UNUSABLE_RECORDS[records[index % len(records)]](document)), encoding="utf-8")
+        kept[pid] = tree(data / pid)
+    # neither the server's to remove nor "left alone": no marker, or not named like a piece
+    plant_folder(data, "pcccccccccccccccc", half_built("pcccccccccccccccc"), marker=False)
+    plant_folder(data, "notes", half_built("notes"))
+    (data / "readme.txt").write_bytes(b"a file")
+
+    lines = start_messages(lab, kit, during=lambda port: wait_gone(kit, gone), expected=bool(removed) + bool(left_alone))
+
+    assert [pid for pid, folder in gone.items() if folder.exists()] == [], "the unfinished folders are removed"
+    for pid, was in kept.items():
+        assert tree(data / pid) == was, f"{pid} was to be left alone"
+    text = "\n".join(lines)
+    told_removed = [line for line in lines if removed and says_number(line, removed)]
+    told_left = [line for line in lines if left_alone and says_number(line, left_alone)]
+    if removed:
+        assert told_removed, f"one line on standard error must say how many unfinished pieces were removed ({removed}); it said:\n{text}"
+    if left_alone:
+        assert told_left, f"one line on standard error must say how many pieces were left alone ({left_alone}); it said:\n{text}"
+    if removed and left_alone:
+        assert any(one != other for one in told_removed for other in told_left), f"one line for each of the two numbers; it said:\n{text}"
+    for needle in (lab.root.name, data.name):
+        assert needle.lower() not in text.lower(), f"standard error names a folder ({needle}):\n{text}"
+    assert kit.TRACEBACK not in text
+
+
+@pytest.mark.parametrize("what", ["a new data folder", "a data folder with nothing to tidy"])
+def test_S14_standard_error_stays_silent_when_a_start_had_nothing_to_tidy(lab, kit, what):
+    data = lab.data
+    if what != "a new data folder":
+        plant_piece(data, "p1111111111111111", name="finished")
+        plant_piece(data, "p1111111111111112", name="failed", status="failed")
+        plant_piece(data, "p1111111111111113", name="older", marker=False)
+        plant_folder(data, "pcccccccccccccccc", half_built("pcccccccccccccccc"), marker=False)  # no marker: not the server's
+        plant_folder(data, "notes", half_built("notes"))  # not named like a piece
+        (data / "readme.txt").write_bytes(b"a file")
+    lines = start_messages(lab, kit)
+    assert lines == [], "nothing was removed and nothing left alone, so nothing is to be said on standard error; it said:\n" + "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# a removal that cannot be completed at once
+# --------------------------------------------------------------------------
+def test_S14_a_removal_that_cannot_be_completed_at_once_never_stops_the_start(lab, kit):
+    data = lab.data
+    finished = plant_piece(data, "p1111111111111111", name="finished")
+    pid = "p2222222222222222"
+    folder = plant_folder(data, pid, {**half_built(pid), PIECE_DOCUMENT_FILE: unfinished_document(pid, "running"), f"{DRAWINGS_DIR}/item-sword": LEFT_ITEM})
+    held = folder / "r0" / "unfinished.glb"
+
+    with open(held, "rb"):  # another program has one of the half-written files open ...
+        srv = lab.serve()  # ... and the server starts all the same
+        assert [doc["id"] for doc in srv.listing()] == [finished["id"]] and srv.get(f"/api/pieces/{pid}").status == 404
+        kit.until(lambda: not (folder / PIECE_DOCUMENT_FILE).exists() and not files_in(folder / DRAWINGS_DIR), 10,
+                  what="the record and the drawings of the unfinished piece to be removed first, whatever else cannot be removed yet")
+        assert files_holding(lab, b"LEFT-BEHIND-DRAWING", b"LEFT-BEHIND-ITEM-DRAWING") == [], "the drawings are removed - not moved somewhere else"
+        if os.name == "nt":
+            assert held.exists(), "(the test's own premise: on Windows a file that another program has open cannot be removed)"
+        if folder.exists():
+            assert (folder / MARKER_FILE).is_file(), (
+                "what is left of a folder that could not be removed at once must still hold the marker - the marker goes last - or it would never be removed")
+        srv.make(name="fresh")
+        assert srv.alive()
+        srv.stop()
+
+    second = lab.serve()  # nobody holds the file any more
+    assert wait_gone(kit, {"what was left": folder}) == [], "what could not be removed at once is removed at the latest by the next start"
+    assert files_holding(lab, *LEFT_MARKS) == []
+    ids = {doc["id"] for doc in second.listing()}
+    assert finished["id"] in ids and pid not in ids and len(ids) == 2
+
+
+def test_S14_S7_removing_a_piece_while_another_program_has_one_of_its_files_open(lab, kit):
+    """Whatever the answer to such a DELETE is (the contract leaves that
+    open), the piece's record and drawings go first and the marker last - so
+    the piece never comes back, and what is left is removed by the next
+    start."""
+    uploads = {name: kit.drawing("HELD " + name, 500) for name in ("knight", "sword", "other")}
+    for upload in uploads.values():
+        lab.track(upload)
+    srv = lab.serve()
+    pid = srv.make(name="knight", sketch=uploads["knight"])["id"]
+    doc = srv.wear(pid, "sword", uploads["sword"])
+    other = srv.make(name="other", sketch=uploads["other"])
+    folder = srv.data / pid
+    held = sorted(path for path in srv.files_dir(doc).iterdir() if path.is_file())[0]
+
+    with open(held, "rb"):
+        answer = srv.delete(f"/api/pieces/{pid}")
+        assert answer.status in (204, 500), f"DELETE while one of the piece's files is open elsewhere: {answer!r}"
+        assert srv.alive(), "a removal that cannot be completed at once must not stop the server"
+        kit.until(lambda: not (folder / PIECE_DOCUMENT_FILE).exists() and not files_in(folder / DRAWINGS_DIR), 10,
+                  what="the record and the drawings of the removed piece to go first")
+        for name in ("knight", "sword"):
+            assert_kept_nowhere(lab, uploads[name], "the piece was removed as far as it could be")
+        if folder.exists():
+            assert (folder / MARKER_FILE).is_file(), "what is left of the folder must still hold the marker - the marker goes last"
+        if answer.status == 204:
+            assert srv.get(f"/api/pieces/{pid}").status == 404
+        assert same(srv.doc(other["id"]), other) and srv.drawings(other["id"]) == {"base": uploads["other"]}, "the piece next to it is as it was"
+    srv.stop()
+
+    second = lab.serve()
+    assert wait_gone(kit, {"what was left of the removed piece": folder}) == [], "what could not be removed at once is removed at the latest by the next start"
+    assert [doc["id"] for doc in second.listing()] == [other["id"]], "a piece that was removed never comes back - not even after a restart"
+    assert second.get(f"/api/pieces/{pid}").status == 404
+    assert second.add_item(other["id"], "hat").status == 200, "the piece next to it is still there and can still be changed"

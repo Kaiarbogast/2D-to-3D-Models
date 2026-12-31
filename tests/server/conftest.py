@@ -13,7 +13,9 @@ Every test gets a private "lab": one throwaway folder holding
 
 When the test ends - passed or failed - every server is stopped, every
 blocked stand-in build is released, every child process is killed and the
-folder is deleted.
+folder is deleted.  (One kind of test kills a child server on purpose, while
+it is still making a piece: contract revision 3.1 says what the next server
+on the same folder must then clear away.)
 
 Every answer that passes through :meth:`Srv.call` is also checked against the
 rules that hold for *every* answer: no server folder in it (S12), no uploaded
@@ -661,6 +663,49 @@ server.stop()
 print("STOPPED", flush=True)
 '''
 
+KILL_DRIVER = r'''
+import json, os, sys, threading, time
+from pathlib import Path
+
+def _guard():                           # whatever happens, this program does not outlive its test by much
+    time.sleep(150)
+    os._exit(95)
+
+threading.Thread(target=_guard, daemon=True).start()
+from contracts.pipeline import BuildReport, RecipeOrigin
+from contracts.recipe import Recipe
+from contracts.server import ServerConfig
+from contracts.shape import ShapeStats
+from contracts.sketch import SketchEmptyError
+from sketch2piece.server import make_server
+
+def build(request):
+    out = Path(request.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    worn = [item.id for item in request.outfit.items]
+    if request.name == "blank":
+        raise SketchEmptyError("Nothing was drawn.")
+    if request.name.startswith("slow") or any(name.startswith("slow") for name in worn):
+        (out / (request.name + ".glb")).write_bytes(b"glTF HALF-WRITTEN by a build that never ended")
+        (out / "half.tmp").write_bytes(b"HALF-WRITTEN " + bytes(2000))
+        print("BUILDING " + request.name + " " + "+".join(worn), flush=True)
+        time.sleep(600)                 # never ends: the test kills this program outright
+    model = out / (request.name + ".glb")
+    model.write_bytes(("glTF stand-in model of %s wearing %s" % (request.name, "+".join(worn))).encode())
+    stats = ShapeStats(vertex_count=8, face_count=12, size_mm=(1.0, 2.0, 3.0), volume_mm3=6.0, components=1,
+                       watertight=True, pixel_mm=0.5, voxel_mm=0.5, parts_built=())
+    return BuildReport(out_dir=out.absolute(), files={"glb": model.absolute()}, recipe=Recipe(),
+                       recipe_origin=RecipeOrigin.BASELINE, stats=stats, timings_s={"total": 0.0}, blender_used=False,
+                       outfit=request.outfit)
+
+server = make_server(ServerConfig(**json.loads(sys.argv[1])), build)
+server.start()
+print("PORT=%d" % server.port, flush=True)
+sys.stdin.readline()
+server.stop()
+print("STOPPED", flush=True)
+'''
+
 
 class Child:
     """A child Python whose output is collected line by line."""
@@ -1196,6 +1241,7 @@ def kit() -> SimpleNamespace:
         ID_RE=ID_RE,
         MAIN_DRIVER=MAIN_DRIVER,
         LOG_DRIVER=LOG_DRIVER,
+        KILL_DRIVER=KILL_DRIVER,
         Answer=Answer,
         StandInBuild=StandInBuild,
         b64=b64,

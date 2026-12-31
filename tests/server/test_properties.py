@@ -10,7 +10,9 @@ of what the server must then hold.  The same for the items a piece can wear
 any way, anything at all in place of an item id, and random sequences of
 putting on / changing / redrawing / taking off checked against a model of the
 outfit - with a constant eye on the drawings the server keeps, which no
-address may ever hand out.
+address may ever hand out.  And (revision 3.1) data folders left behind in
+every state the generator can think of, checked against the rule for what a
+starting server removes, knows again or leaves untouched.
 
 Hypothesis runs derandomised and without an example database, so every run
 tries the same inputs.
@@ -21,6 +23,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import shutil
 import string
 import urllib.parse
 from pathlib import Path
@@ -34,19 +37,25 @@ from contracts.common import RESERVED_NAMES, is_safe_name
 from contracts.export import ExportFormat
 from contracts.interpret import BackendKind, ModelConfig
 from contracts.items import ITEM_FIELDS, MAX_ITEM_ID_CHARS, Item, Outfit, Placement
-from contracts.pipeline import BASE_RECIPE_FILE, BuildRequest
+from contracts.pipeline import BASE_RECIPE_FILE, BuildRequest, RecipeOrigin
 from contracts.recipe import BackMode, BaseShape, Recipe, Style, Thickness
 from contracts.server import (
+    BUILD_SETTINGS_FILE,
     DRAWINGS_DIR,
+    MARKER_FILE,
+    PIECE_DOCUMENT_FILE,
     PIECE_ID_PATTERN,
     ErrorDocument,
     HealthDocument,
     ItemChange,
     ItemRequest,
     PieceDocument,
+    PieceError,
     PieceRequest,
+    PieceStatus,
     ServerConfig,
 )
+from contracts.shape import ShapeStats
 from contracts.sketch import SketchEmptyError, SketchInputError, SketchOptions
 from sketch2piece.server import make_server  # noqa: F401 - the module under test must be importable
 
@@ -1267,3 +1276,164 @@ def test_an_item_id_is_accepted_exactly_when_it_is_a_plain_name_of_at_most_40_ch
             refused()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", text):  # (the yaml cannot spell out the device names; its pattern says the rest)
         assert spec.problems(body, "ItemRequest") and spec.problems(document, "PieceDocument"), text
+
+
+# ==========================================================================
+# S14 (contract revision 3.1): what a starting server removes, and what not
+# ==========================================================================
+TIDY_NAMES = {
+    "a piece id": lambda base: base,
+    "capital P": lambda base: "P" + base[1:],
+    "capital digits": lambda base: "p" + base[1:].upper(),
+    "one short": lambda base: base[:-1],
+    "one long": lambda base: base + "0",
+    "not hexadecimal": lambda base: base[:-1] + "g",
+    "an ending": lambda base: base + ".bak",
+    "a start": lambda base: "x" + base,
+    "another alphabet": lambda base: base[:-1] + "\uff11",
+}
+TIDY_EXTRAS = [f"{DRAWINGS_DIR}/base", f"{DRAWINGS_DIR}/item-hat", "r0/half.glb", "r0/deep/er/x.bin", BASE_RECIPE_FILE, BUILD_SETTINGS_FILE, "notes.txt"]
+TIDY_MARKERS = ["yes", "yes", "yes", "not empty", "no", "a similar name", "deeper in the folder", "a folder of that name"]
+# what piece.json holds: nothing that says "finished" ...
+TIDY_NOT_FINISHED = ["none", "queued", "running", "cut off", "empty", "a list", "a bare text", "no status", "a status that is no text", "another status"]
+# ... a record this server can take in ...
+TIDY_FINISHED = ["done", "failed"]
+# ... or one that says "done"/"failed" but cannot be taken in: never removed on a guess, never listed
+TIDY_SAYS_FINISHED = ["done and nothing else", "failed and little else", "done, with an unknown field", "done, of another piece", "failed, of another piece"]
+tidy_entries = st.fixed_dictionaries({
+    "name": st.sampled_from(sorted(TIDY_NAMES) + ["a piece id"] * 9),
+    "marker": st.sampled_from(TIDY_MARKERS),
+    "document": st.sampled_from(TIDY_NOT_FINISHED + TIDY_FINISHED * 2 + TIDY_SAYS_FINISHED),
+    "extras": st.dictionaries(st.sampled_from(TIDY_EXTRAS), st.binary(max_size=60), max_size=4),
+})
+
+
+def tree(folder: Path) -> dict:
+    """Everything below a folder: relative name -> its bytes (None for a folder)."""
+    return {path.relative_to(folder).as_posix(): (path.read_bytes() if path.is_file() else None) for path in sorted(folder.rglob("*"))}
+
+
+def tidy_document(pid: str, status: str, name: str, created: str) -> PieceDocument:
+    if status == "done":
+        return PieceDocument(
+            id=pid, name=name, status=PieceStatus.DONE, created=created, finished=created, recipe=Recipe(subject=name),
+            recipe_origin=RecipeOrigin.BASELINE, timings_s={"total": 0.5},
+            stats=ShapeStats(vertex_count=8, face_count=12, size_mm=(1.0, 2.0, 3.0), volume_mm3=6.0, components=1,
+                             watertight=True, pixel_mm=0.5, voxel_mm=0.5, parts_built=()),
+            files={"glb": f"/api/pieces/{pid}/files/{name}.glb"}, bundle=f"/api/pieces/{pid}/bundle.zip",
+        )
+    if status == "failed":
+        return PieceDocument(id=pid, name=name, status=PieceStatus.FAILED, created=created, finished=created,
+                             error=PieceError(kind="SketchEmptyError", message="Nothing was drawn."))
+    return PieceDocument(id=pid, name=name, status=PieceStatus(status), created=created)
+
+
+@props(40, shrink=False)
+@given(entries=st.lists(tidy_entries, min_size=1, max_size=8),
+       loose=st.lists(st.sampled_from(["readme.txt", MARKER_FILE, "p0123456789abcdef", PIECE_DOCUMENT_FILE]), unique=True, max_size=3))
+@example(entries=[{"name": "a piece id", "marker": "yes", "document": "none", "extras": {f"{DRAWINGS_DIR}/base": b"a drawing"}}], loose=[])
+@example(entries=[{"name": "a piece id", "marker": "no", "document": "running", "extras": {f"{DRAWINGS_DIR}/base": b"a drawing"}}], loose=[MARKER_FILE])
+@example(entries=[{"name": "a piece id", "marker": "yes", "document": "failed", "extras": {f"{DRAWINGS_DIR}/base": b"a drawing"}},
+                  {"name": "capital P", "marker": "yes", "document": "running", "extras": {}},
+                  {"name": "a piece id", "marker": "deeper in the folder", "document": "queued", "extras": {"r0/half.glb": b"half"}},
+                  {"name": "a piece id", "marker": "no", "document": "done", "extras": {}}], loose=["readme.txt"])
+@example(entries=[{"name": "a piece id", "marker": "yes", "document": "done and nothing else", "extras": {f"{DRAWINGS_DIR}/base": b"a drawing"}},
+                  {"name": "a piece id", "marker": "yes", "document": "done, of another piece", "extras": {}},
+                  {"name": "a piece id", "marker": "not empty", "document": "a status that is no text", "extras": {f"{DRAWINGS_DIR}/base": b"a drawing"}},
+                  {"name": "a piece id", "marker": "a folder of that name", "document": "none", "extras": {"notes.txt": b"mine"}},
+                  {"name": "a piece id", "marker": "yes", "document": "done, with an unknown field", "extras": {}},
+                  {"name": "a piece id", "marker": "yes", "document": "a bare text", "extras": {}}], loose=[])
+@example(entries=[{"name": name, "marker": "yes", "document": ["none", "running", "queued", "cut off"][index % 4], "extras": {f"{DRAWINGS_DIR}/base": b"a drawing"}}
+                  for index, name in enumerate(sorted(set(TIDY_NAMES) - {"a piece id"}))], loose=[MARKER_FILE, "p0123456789abcdef"])
+def test_any_data_folder_is_tidied_on_start_exactly_as_the_rule_says(world, kit, entries, loose):
+    """S14 for generated data folders.  A folder directly in the data folder
+    whose name is a piece id is KNOWN AGAIN when it holds a valid piece.json
+    of its own saying done or failed; it is LEFT EXACTLY AS IT WAS (and not
+    listed) when its piece.json says done or failed but cannot be taken in;
+    else it is REMOVED when it holds the marker - a plain file, empty or not;
+    and everything else - any other folder, any file - is left as it was."""
+    lab = world.lab
+    world.tidied = getattr(world, "tidied", 0) + 1
+    data = lab.root / f"s2pdata_tidy_{world.tidied}"
+    data.mkdir()
+    fate, documents, before = {}, {}, {}
+    for index, entry in enumerate(entries):
+        base = f"p{index:x}abcdef" + f"{index:x}" * 9
+        name = TIDY_NAMES[entry["name"]](base)
+        folder = data / name
+        folder.mkdir()
+        if entry["marker"] in ("yes", "not empty"):
+            (folder / MARKER_FILE).write_bytes(b"" if entry["marker"] == "yes" else b"someone wrote into the marker\n")
+        elif entry["marker"] == "a folder of that name":
+            (folder / MARKER_FILE).mkdir()
+            (folder / MARKER_FILE / "inside.txt").write_bytes(b"a folder is not the marker")
+        elif entry["marker"] == "a similar name":
+            (folder / (MARKER_FILE + ".txt")).write_bytes(b"")
+        elif entry["marker"] == "deeper in the folder":
+            (folder / DRAWINGS_DIR).mkdir()
+            (folder / DRAWINGS_DIR / MARKER_FILE).write_bytes(b"")
+        for relative, blob in entry["extras"].items():
+            path = folder / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(blob)
+        kind = entry["document"]
+        created = f"2026-03-01T10:{index:02d}:00Z"
+        if kind in ("queued", "running", "done", "failed"):
+            document = tidy_document(base, kind, f"n{index}", created)
+            if kind == "done":
+                (folder / "r0").mkdir(exist_ok=True)
+                (folder / "r0" / f"n{index}.glb").write_bytes(b"glTF tidy " + base.encode())
+            (folder / PIECE_DOCUMENT_FILE).write_text(document.model_dump_json(), encoding="utf-8")
+        elif kind != "none":
+            other = "pffffffffffffff" + f"{index:02x}"
+            (folder / PIECE_DOCUMENT_FILE).write_bytes({
+                "cut off": lambda: ('{"id": "%s", "name": "cut", "status": "done", "created": "2026-01-05T10:00:00Z", "fil' % base).encode(),
+                "empty": lambda: b"",
+                "a list": lambda: b'["done"]',
+                "a bare text": lambda: b'"done"',
+                "no status": lambda: json.dumps({"id": base, "name": "n", "created": created}).encode(),
+                "a status that is no text": lambda: json.dumps({"id": base, "name": "n", "created": created, "status": ["done"]}).encode(),
+                "another status": lambda: json.dumps({"id": base, "name": "n", "created": created, "status": "finished"}).encode(),
+                "done and nothing else": lambda: b'{"status": "done"}',
+                "failed and little else": lambda: json.dumps({"status": "failed", "id": base}).encode(),
+                "done, with an unknown field": lambda: json.dumps({**tidy_document(base, "done", "n", created).model_dump(mode="json"), "made_by_version": 99}).encode(),
+                "done, of another piece": lambda: tidy_document(other, "done", "n", created).model_dump_json().encode(),
+                "failed, of another piece": lambda: tidy_document(other, "failed", "n", created).model_dump_json().encode(),
+            }[kind]())
+        if entry["name"] == "a piece id" and kind in TIDY_FINISHED:
+            fate[name], documents[name] = "known again", document.model_dump(mode="json")
+        elif entry["name"] == "a piece id" and kind not in TIDY_SAYS_FINISHED and entry["marker"] in ("yes", "not empty"):
+            fate[name] = "removed"
+        else:
+            fate[name] = "left untouched"
+        before[name] = tree(folder)
+    for name in loose:
+        (data / name).write_bytes(b"loose " + name.encode())
+    shown = {name: (entry["marker"], entry["document"], fate[name]) for name, entry in zip(fate, entries)}
+
+    srv = lab.serve(data=data)
+    try:
+        listing = srv.listing()
+        assert {document["id"] for document in listing} == {name for name in fate if fate[name] == "known again"}, f"{shown}"
+        for document in listing:
+            assert same(document, documents[document["id"]])
+        for name in fate:
+            if fate[name] == "removed":
+                kit.until(lambda: not (data / name).exists(), 10, what=f"the unfinished folder {name} to be removed on start - {shown}")
+                assert srv.get(f"/api/pieces/{name}").status == 404
+        assert srv.build.count == 0, "tidying up builds nothing"
+        srv.make(name="fresh")
+    finally:
+        srv.stop()
+    for name in fate:
+        folder = data / name
+        if fate[name] == "removed":
+            assert not folder.exists(), f"{name} came back - {shown}"
+        elif fate[name] == "left untouched":
+            assert folder.is_dir(), f"{name!r} was removed, though it is not the server's to remove - {shown}"
+            assert tree(folder) == before[name], f"{name!r} was changed, though it is not the server's to touch - {shown}"
+        else:
+            assert folder.is_dir(), f"the folder of the finished piece {name} was removed - {shown}"
+    for name in loose:
+        assert (data / name).read_bytes() == b"loose " + name.encode(), f"the file {name!r} in the data folder was changed or removed"
+    shutil.rmtree(data, ignore_errors=True)

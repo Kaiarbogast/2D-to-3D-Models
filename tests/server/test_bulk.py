@@ -37,6 +37,7 @@ from contracts.pipeline import BASE_RECIPE_FILE, RecipeOrigin
 from contracts.recipe import BackMode, BaseShape, Recipe, Style, Thickness
 from contracts.server import (
     DRAWINGS_DIR,
+    MARKER_FILE,
     PIECE_DOCUMENT_FILE,
     ErrorDocument,
     HealthDocument,
@@ -411,12 +412,20 @@ def planted_drawing(pid: str, what: str = "base") -> bytes:
     return b"\x89PNG\r\n\x1a\nITEM-DRAWING:planted:" + f"{pid}/{what}".encode()
 
 
-def plant(data: Path, pid: str, name: str, created: str, status: str, content: bytes, items: tuple = ()) -> dict:
+def plant(data: Path, pid: str, name: str, created: str, status: str, content: bytes, items: tuple = (), marker: bool = True) -> dict:
     """Write one piece folder the way an earlier run would have left it (the
     layout in contracts/server.py: piece.json, r<revision>/ with the files,
-    drawings/ with the kept pictures, base_recipe.json)."""
+    drawings/ with the kept pictures, base_recipe.json, the empty marker).
+    ``marker=False``: a folder that does not carry the server's marker;
+    bytes: a marker somebody wrote into.  A piece that was not finished has
+    its drawing and nothing built yet."""
     folder = data / pid
     folder.mkdir(parents=True)
+    if marker is not False:
+        (folder / MARKER_FILE).write_bytes(b"" if marker is True else marker)
+    if status in ("queued", "running"):
+        (folder / DRAWINGS_DIR).mkdir()
+        (folder / DRAWINGS_DIR / "base").write_bytes(planted_drawing(pid))
     if status == "done":
         revision = 2 * len(items)
         (folder / f"r{revision}").mkdir()
@@ -462,6 +471,8 @@ def test_bulk_restart_finds_a_full_data_folder_again_and_leaves_the_rest_alone(l
     start = datetime(2025, 3, 1, 18, 0, 0, tzinfo=timezone.utc)
     minutes = rng.sample(range(100_000), 130)
     planted, lost, contents = {}, [], {}
+    cleared, spared = [], []  # unfinished folders: with the server's marker (to be removed on start) and without (not to be touched)
+    guessed = []  # marked folders whose record says "finished" but cannot be used (not to be touched either)
     for index in range(130):
         pid = "p" + fake.unique.hexify("^" * 16)
         name = "".join(ch for ch in fake.user_name() if ch.isalnum())[:40]
@@ -472,12 +483,17 @@ def test_bulk_restart_finds_a_full_data_folder_again_and_leaves_the_rest_alone(l
         worn = ()
         if index % 4 == 1:  # every fourth piece of the earlier run wears something
             worn = (Item(id="hat", y=0.1), Item(id=f"cape{index}", placement=Placement.BEHIND, hidden=bool(index % 8 == 1)))[: 1 + index % 3 % 2]
-        document = plant(data, pid, name, created, status, content, worn)
+        # most folders carry the marker; some - as if made before there was one - do not
+        marked = index % 5 != 3 if status in ("done", "failed") else index % 2 == 0
+        if marked and status in ("queued", "running") and index % 4 == 0:
+            marked = b"written into by somebody\n"  # the marker is a plain file of that name, empty or not
+        document = plant(data, pid, name, created, status, content, worn, marker=marked)
         if status in ("done", "failed"):
             planted[pid] = document
             contents[pid] = content
         else:
             lost.append(pid)
+            (cleared if marked else spared).append(pid)
 
     # things that are not pieces: loose files, other folders, look-alikes
     junk_names = []
@@ -496,9 +512,22 @@ def test_bulk_restart_finds_a_full_data_folder_again_and_leaves_the_rest_alone(l
             if index % 2:
                 (entry / PIECE_DOCUMENT_FILE).write_text(rng.choice(["", "{", "[]", "null", '{"id": 5}', fake.sentence()]), encoding="utf-8")
             (entry / "stray.glb").write_bytes(kit.CANARY.encode())
-            (entry / DRAWINGS_DIR / "base").write_bytes(kit.CANARY.encode())
+            (entry / DRAWINGS_DIR / "base").write_bytes(planted_drawing(entry.name))
+            if (index // 3) % 4 == 0:  # the server's own leftovers: its marker, and no record that says "finished"
+                (entry / MARKER_FILE).write_bytes(b"")
+                cleared.append(entry.name)
+                continue
+            if (index // 3) % 4 == 1:  # its marker and a record that says "finished" but cannot be used: never removed on a guess
+                (entry / MARKER_FILE).write_bytes(b"")
+                (entry / PIECE_DOCUMENT_FILE).write_text(
+                    ['{"status": "done"}', '{"status": "failed", "written_by": "another version"}',
+                     json.dumps(next(iter(planted.values()))).replace(next(iter(planted)), "p" + "e" * 16)][index // 12],  # the last: a whole record - of another piece
+                    encoding="utf-8")
+                guessed.append(entry.name)
         junk_names.append(entry.name)
-    before = {name: snapshot(data / name) if (data / name).is_dir() else (data / name).read_bytes() for name in junk_names}
+    assert (len(cleared), len(spared), len(guessed), len(junk_names)) == (11, 8, 3, 33)
+    before = {name: snapshot(data / name) if (data / name).is_dir() else (data / name).read_bytes() for name in junk_names + spared}
+    left_marks = [f"planted:{pid}/".encode() for pid in cleared]  # what the drawings of the folders to be removed hold
 
     srv = lab.serve(max_pieces=1000)
     listing = srv.listing()
@@ -511,6 +540,17 @@ def test_bulk_restart_finds_a_full_data_folder_again_and_leaves_the_rest_alone(l
     assert srv.build.count == 0, "nothing is built again on a restart"
     for pid in lost:
         assert srv.get(f"/api/pieces/{pid}").status == 404, "a piece that was not finished is not brought back"
+    # S14, revision 3.1: the server's own unfinished folders - those with its marker - are removed on start, drawing and all
+    kit.until(lambda: not [pid for pid in cleared if (data / pid).exists()], 10,
+              what="the marked folders of pieces that were never finished to be removed on start")
+    still_kept = [path.relative_to(lab.root).as_posix() for path in lab.root.rglob("*")
+                  if path.is_file() and any(mark in path.read_bytes() for mark in left_marks)]
+    assert still_kept == [], "the drawing of a piece that was never finished is still on the server"
+    for pid in cleared + guessed + ["p" + "e" * 16]:
+        assert srv.get(f"/api/pieces/{pid}").status == 404 and srv.delete(f"/api/pieces/{pid}").status == 404
+    assert srv.piece_dirs() == set(planted) | set(spared) | {name for name in junk_names if kit.ID_RE.fullmatch(name)}
+    for pid in planted:
+        assert (data / pid).is_dir(), "a finished piece's folder is kept - with or without the marker"
     for name in junk_names:
         if kit.ID_RE.fullmatch(name):
             assert srv.get(f"/api/pieces/{name}").status == 404
@@ -564,8 +604,9 @@ def test_bulk_restart_finds_a_full_data_folder_again_and_leaves_the_rest_alone(l
         assert srv.delete(f"/api/pieces/{gone}").status == 204
         kit.until(lambda: not (data / gone).exists(), 10, what="the folder of a removed piece (its drawings included) to be gone")
     srv.stop()
-    after = {name: snapshot(data / name) if (data / name).is_dir() else (data / name).read_bytes() for name in junk_names}
-    assert after == before, "what is not a piece must be left exactly as it was"
+    after = {name: snapshot(data / name) if (data / name).is_dir() else (data / name).read_bytes() for name in junk_names + spared}
+    assert after == before, "what is not a piece - and what does not carry the server's marker - must be left exactly as it was"
+    assert not [pid for pid in cleared if (data / pid).exists()], "a removed folder came back"
 
 
 # ==========================================================================
@@ -831,6 +872,8 @@ def test_bulk_an_evening_of_dressing_up(lab, kit):
     rebuild = lab.builder(light=True)
     again = lab.serve(rebuild, max_pieces=1000)
     assert {document["id"] for document in again.listing()} == set(order), "every piece is known again after the restart"
+    for pid in order:
+        assert (again.data / pid / MARKER_FILE).read_bytes() == b"", "every piece folder carries the empty marker - also after many changes and a restart"
     for pid, guest in guests.items():
         document, handed_out = check(again, pid, guest)
         assert as_model(document) == as_model(before[pid][0]) and handed_out == before[pid][1], f"{guest.name} changed over the restart"
@@ -864,6 +907,7 @@ def test_bulk_an_evening_of_dressing_up(lab, kit):
     assert holders(lab.root, gone + dropped) == [], "drawings of removed pieces are still on the server"
     for pid in order[:5]:
         check(again, pid, guests[pid])
+    assert sorted(path.parent.name for path in lab.root.rglob(MARKER_FILE)) == sorted(order[:5]), "one marker per piece that is still there, none for one that is gone"
 
 
 def test_bulk_many_players_dress_their_own_pieces_at_once(lab, kit):

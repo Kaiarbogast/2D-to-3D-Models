@@ -309,7 +309,9 @@ def make_server(config: ServerConfig | None = None, build: BuildFunction | None 
         document, and - privately, never handed out by any address - the
         drawings it was sent for the piece and for each of its items, which
         it needs to rebuild the piece when its items change.  All of it is
-        removed with the piece.
+        removed with the piece.  Each folder also holds an empty marker file
+        (``.sketch2piece``), put there before anything else, by which the
+        server knows the folder as its own.
 
     What happens here, before anything is answered
         * The shared password is read from the environment variable named by
@@ -321,7 +323,26 @@ def make_server(config: ServerConfig | None = None, build: BuildFunction | None 
           items (S14); if there are more than ``config.max_pieces`` the
           oldest are removed (S13).  What a change of items left behind that
           was cut short when the server last stopped is cleared out of those
-          pieces' folders.  Everything else in the data folder is left alone.
+          pieces' folders.
+        * NO DRAWING OUTLIVES ITS PIECE (S14): a folder named like a piece id
+          that carries the server's marker but holds no ``piece.json`` that
+          says the piece is finished - what a piece that was still being
+          made left behind when the server was stopped or killed - is
+          removed with everything in it, its drawing included.  If a file in
+          it is in use the server starts all the same and tries again later.
+          A line on standard error says how many were removed.
+        * A FINISHED PIECE IS NEVER REMOVED ON A GUESS (S14): a ``piece.json``
+          says the piece is finished when it reads as a JSON object whose
+          ``"status"`` is ``"done"`` or ``"failed"``, whatever else is in
+          it.  A marked folder with such a record that this version cannot
+          take in (another version's record, another piece id), or whose
+          record cannot be read at that moment, is left untouched and is not
+          listed.  A line on standard error says how many were left alone.
+          Neither line holds a folder path; neither appears for a count of
+          zero.
+        * Everything else in the data folder - a folder without the marker,
+          a folder whose name is not a piece id, a link, a file - is left
+          alone.
 
     Errors
         ServerInputError  ``config`` is neither None nor a ServerConfig, or

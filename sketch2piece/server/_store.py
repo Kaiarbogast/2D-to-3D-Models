@@ -13,6 +13,7 @@ What is kept where (one folder per piece, ``<data folder>/<piece id>``)
     drawings/item-<id>    one drawing per item the piece wears
     base_recipe.json      the piece's own recipe, reused when items change
     build_settings.json   how the piece was asked for (description, size ...)
+    .sketch2piece         an empty marker: "the server made this folder"
 
 Rules of the house
     * A piece's folder is always ``<data folder>/<piece id>`` - an id the
@@ -31,6 +32,27 @@ Rules of the house
       has passed the contract's rule for item ids.
     * A recipe sent with a request lives in a temporary folder outside the
       data folder and is removed as soon as the build ends.
+    * NO DRAWING OUTLIVES ITS PIECE (S14).  The marker goes into a piece's
+      folder the moment the folder is created, before the drawing, and is
+      the last thing to leave it.  On start, a folder named like a piece id
+      that carries the marker but holds no record that says the piece is
+      finished - what a piece that was still being made leaves behind when
+      the server is stopped or killed - is removed with everything in it.  A
+      folder WITHOUT the marker is never removed on start, whatever is in it.
+    * A FINISHED PIECE IS NEVER REMOVED ON A GUESS (S14).  A ``piece.json``
+      that reads as a JSON object whose ``"status"`` is ``"done"`` or
+      ``"failed"`` says the piece is finished, whether or not the rest of it
+      is a document this version can use.  A marked folder with such a
+      record that cannot be taken in, or with a record that cannot be read
+      at that moment, is left exactly as it is and is not listed.
+    * A folder is always taken apart in the same order: the piece's record
+      first, then the drawings and the settings (the player's own picture
+      and words), then the rest, the marker last.  Whatever
+      interrupts that - a file some other program holds open, the power
+      going - leaves a folder that still carries the marker and holds no
+      finished piece, so the next try or the next start finishes the job.
+      A link inside a folder is removed as a link; what it points at is
+      never touched.
 
 One place per piece
     Everything about a piece hangs on its ``_Piece`` record: the document,
@@ -73,6 +95,7 @@ A rebuild that outlives its server
 from __future__ import annotations
 
 import collections
+import json
 import math
 import os
 import secrets
@@ -123,6 +146,7 @@ from ._common import (
     CHUNK,
     ITEM_BACKUP_RE,
     ITEM_FILE_RE,
+    MARKER,
     MAX_DOCUMENT_BYTES,
     NEVER_SERVED_NAMES,
     PIECE_ID_RE,
@@ -155,6 +179,20 @@ _NOT_CHANGEABLE = (
     "Make the piece again."
 )
 _FINISHED = (PieceStatus.DONE, PieceStatus.FAILED)
+_FINISHED_WORDS = frozenset(status.value for status in _FINISHED)
+"""What the ``"status"`` of a ``piece.json`` reads when the piece is finished."""
+# What a folder named like a piece id, found in the data folder, turns out to
+# be when it is not a piece this server can take in (S14):
+_UNFINISHED = "unfinished"
+"""Carries the marker and has no record that says the piece is finished: what
+a piece still being made left behind.  The only kind that is ever removed."""
+_SAYS_FINISHED = "says finished"
+"""Carries the marker and its record says the piece is finished: left alone."""
+_UNREADABLE = "unreadable"
+"""Carries the marker but what its record says could not be found out just
+now: left alone."""
+_NOT_OURS = "not ours"
+"""No marker, or not a real folder: ignored."""
 _SWEEP_SECONDS = 1.0
 """How often an idle worker tries again to remove an old revision's folder
 that could not be removed when it was replaced (a file in it was in use)."""
@@ -346,8 +384,11 @@ def _remove_quietly(path: str | None) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def _force_remove(function, path, _exc) -> None:
-    """Second try for a file that is marked read-only."""
+def _force_remove(function, path, problem) -> None:
+    """Second try for a file that is marked read-only.  Never for a link:
+    changing a link's permissions would change what it points at."""
+    if _is_link(os.fspath(path)):
+        raise problem if isinstance(problem, BaseException) else problem[1]
     os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
     function(path)
 
@@ -379,6 +420,151 @@ def _is_plain_file(path: object) -> bool:
         return not _is_link(text) and stat.S_ISREG(os.lstat(text).st_mode)
     except (OSError, ValueError):
         return False
+
+
+def _says_finished(raw: object) -> bool | None:
+    """Does this content of a ``piece.json`` say that the piece is finished
+    (S14: "a finished piece is never removed on a guess")?
+
+    Input: the bytes (or text) of the file.
+
+    True   it reads as a JSON object whose ``"status"`` is ``"done"`` or
+           ``"failed"`` - whatever else is or is not in it, and whether or
+           not it is a piece document this version of the program can use
+    False  it is empty, is not JSON, is JSON but not an object (a list, a
+           text, a number ...), or is an object whose ``"status"`` is
+           missing, is not a text, or is any other text (``"queued"``,
+           ``"running"``, another spelling)
+    None   it could not be found out (not bytes or text at all, or something
+           this program cannot take apart, such as a value nested thousands
+           deep): the caller must leave the folder alone
+
+    When a name is given twice in the object, the last one counts, as
+    everywhere else a ``piece.json`` is read.  Never raises.
+    """
+    if not isinstance(raw, (bytes, bytearray, str)):
+        return None
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    except Exception:
+        return None
+    if not isinstance(value, dict):
+        return False
+    status = value.get("status")
+    return isinstance(status, str) and status in _FINISHED_WORDS
+
+
+def _remove_entry(path: str) -> None:
+    """Remove one file, folder or link - whatever ``path`` is.  A link (or a
+    Windows junction) is removed as a link: what it points at is never
+    looked into and never touched.  Nothing there is not an error.
+
+    Errors: OSError when it cannot be removed (for example a file in it is
+    held open by another program).
+    """
+    if _is_link(path):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            return
+        except OSError:
+            os.rmdir(path)  # a link to a folder, or a junction, on Windows
+        return
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(mode):
+        _rmtree(path)
+        return
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)  # a file marked read-only
+        os.remove(path)
+
+
+def _put_marker(folder: object) -> None:
+    """Put the server's empty marker file into ``folder`` (S14).  Does
+    nothing when it is already there.  Errors: OSError."""
+    path = os.path.join(os.fspath(folder), MARKER)  # type: ignore[arg-type]
+    try:
+        with open(path, "xb"):
+            pass
+    except FileExistsError:
+        pass
+
+
+def _wipe_folder(path: object, *, mark: bool) -> bool:
+    """Remove a piece's folder with everything in it.  True when it is gone
+    afterwards; False when something in it could not be removed yet (the
+    caller tries again later).  Never raises on account of the disk.
+
+    The order is what makes an interruption harmless: the piece's record
+    first, then what is the player's own - the drawings and the settings
+    with the player's description - then everything else, and the marker
+    last, only once nothing else is left.  So a folder that could only be
+    removed in part still carries the marker and holds no finished piece,
+    and is removed by the next try or the next start (S14).
+
+    ``mark`` True puts the marker in first when the folder has none - for a
+    folder the server has itself decided to remove (a piece that is deleted
+    or tidied away).  With ``mark`` False a missing marker is never added.
+
+    ``path`` must be a real folder: a link or junction is never followed and
+    never removed (False).
+    """
+    folder = os.fspath(path)  # type: ignore[arg-type]
+    if not os.path.lexists(folder):
+        return True
+    if not _is_plain_dir(folder):
+        return False
+    marker = os.path.join(folder, MARKER)
+    if mark and not os.path.lexists(marker):
+        try:
+            _put_marker(folder)
+        except OSError:
+            pass  # removing still goes ahead; only the safety net is missing
+    own = os.path.normcase(MARKER)
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    first = [PIECE_DOCUMENT_FILE, PIECE_DOCUMENT_FILE + ".tmp", DRAWINGS_DIR, SETTINGS_FILE, SETTINGS_FILE + ".tmp"]
+    wanted = {os.path.normcase(name): position for position, name in enumerate(first)}
+    rest = [name for name in names if os.path.normcase(name) != own]
+    rest.sort(key=lambda name: (wanted.get(os.path.normcase(name), len(first)), name))
+    complete = True
+    for name in rest:
+        try:
+            _remove_entry(os.path.join(folder, name))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            complete = False
+    if not complete:
+        return False
+    try:
+        if any(os.path.normcase(name) != own for name in os.listdir(folder)):
+            return False  # something was written into it meanwhile: next time
+        _remove_entry(marker)
+        os.rmdir(folder)
+        return True
+    except FileNotFoundError:
+        return not os.path.lexists(folder)
+    except (OSError, ValueError):
+        if os.path.lexists(folder) and not os.path.lexists(marker):
+            try:
+                _put_marker(folder)  # still the server's folder: keep it recognisable
+            except OSError:
+                pass
+        return not os.path.lexists(folder)
 
 
 def _write_whole(path: object, text: str) -> None:
@@ -455,6 +641,14 @@ class PieceStore:
         yet; idle workers try again every little while."""
         self._recording = 0
         """How many builds have ended and are being written down right now."""
+        self._doomed: dict[str, bool] = {}
+        """Folders (by piece id) that are to be removed but could not be yet
+        because something in them was in use; idle workers try again every
+        little while.  The value says where the decision came from: True =
+        found on start as what an unfinished piece left behind - such a
+        folder is only ever touched while it still carries the marker and
+        holds no finished piece; False = a piece this server itself removed
+        (deleted, tidied away or given up)."""
         self._key = _folder_key(data_dir)
         self._token = object()
 
@@ -541,12 +735,36 @@ class PieceStore:
         DONE or FAILED and file addresses of the shape the contract describes
         (``/api/pieces/<id>/files/<plain name>``).  Its files are looked for
         in ``r<revision>`` and nowhere else.  Everything else in the data
-        folder is left alone and ignored.
+        folder is left alone and ignored - with the one exception described
+        below.
 
         Afterwards the oldest pieces beyond ``max_pieces`` are removed (S13),
         and each remaining piece's folder is made to agree with its document:
         what a change left behind that was cut short by the server stopping
         is cleared away, so the piece is as it was before that change.
+
+        NO DRAWING OUTLIVES ITS PIECE (S14): a folder that sits directly in
+        the data folder, is a real folder, is named like a piece id, carries
+        the server's marker and holds no ``piece.json`` that says the piece
+        is finished is what a piece that was still being made left behind
+        when the server was stopped or killed.  It is removed with everything
+        in it, its drawing included.  If something in it cannot be removed
+        yet, the server starts all the same and tries again later.  A folder
+        without the marker is never removed here.
+
+        A FINISHED PIECE IS NEVER REMOVED ON A GUESS (S14): a ``piece.json``
+        says the piece is finished when it reads as a JSON object whose
+        ``"status"`` is ``"done"`` or ``"failed"`` - whether or not the rest
+        is a document this version can use (see ``_says_finished``).  A
+        marked folder with such a record that cannot be taken in (written by
+        another version, naming another piece id ...) is left exactly as it
+        is and is not listed; so is a marked folder whose ``piece.json`` is
+        there but cannot be read just now.
+
+        The person running the server is told on standard error, in one line
+        each and without any folder path, how many unfinished pieces were
+        removed and how many pieces were left alone.  Nothing is said about a
+        count of zero.
 
         From here on this store is the one that looks after the data folder
         (see ``_KEEPERS``).
@@ -564,10 +782,22 @@ class PieceStore:
                 "The folder for the pieces cannot be read (%s)." % type(exc).__name__
             ) from None
         found: list[tuple[int, int, _Piece]] = []
+        unfinished: list[str] = []
+        left_alone = 0
         for entry in entries:
             piece = self._adopt_one(entry)
             if piece is not None:
                 found.append((piece.created_key[0], piece.finish_key[0], piece))
+            elif PIECE_ID_RE.fullmatch(entry.name) is not None:
+                try:
+                    verdict = self._what_is_left(entry.path)
+                except Exception:
+                    verdict = _UNREADABLE  # cannot tell: never removed
+                if verdict == _UNFINISHED:
+                    unfinished.append(entry.name)
+                elif verdict in (_SAYS_FINISHED, _UNREADABLE):
+                    left_alone += 1
+        self._clear_unfinished(unfinished, left_alone)
         found.sort(key=lambda item: (item[0], item[2].id))
         with self._cond:
             for created, finished, piece in found:
@@ -578,7 +808,8 @@ class PieceStore:
                 self._pieces[piece.id] = piece
             victims = self._take_victims_locked()
         for victim in victims:
-            self._remove_folder(victim)
+            if not self._remove_folder(victim):
+                self._keep_trying(victim)
         for _, _, piece in found:
             if not piece.removed:
                 try:
@@ -588,6 +819,100 @@ class PieceStore:
                         "the folder of piece %s could not be tidied (%s)"
                         % (piece.id, printable(type(exc).__name__, 60))
                     )
+
+    def _what_is_left(self, path: object) -> str:
+        """What is the folder at ``path``, which the caller found directly in
+        the data folder, named like a piece id (S14)?  It is only asked about
+        folders that are not a piece this server has taken in.
+
+        ``_UNFINISHED``     a real folder (not a link) that carries the marker
+                            (a real file of that name, empty or not, not a
+                            link) and has no ``piece.json`` that says the
+                            piece is finished: there is none, what has that
+                            name is a folder or a link, or it can be read and
+                            is not a JSON object whose ``"status"`` is
+                            ``"done"`` or ``"failed"``.  Only this is removed.
+        ``_SAYS_FINISHED``  it carries the marker and its ``piece.json`` says
+                            the piece is finished (``_says_finished``) -
+                            whatever else is wrong with it: left alone
+        ``_UNREADABLE``     it carries the marker but its ``piece.json``
+                            could not be read just now (another program holds
+                            it), is far too large to be one, or could not be
+                            taken apart: left alone - nothing is ever removed
+                            on a guess
+        ``_NOT_OURS``       it has no marker or is not a real folder: ignored
+
+        Never raises on account of the disk.
+        """
+        folder = os.fspath(path)  # type: ignore[arg-type]
+        if not _is_plain_dir(folder) or not _is_plain_file(os.path.join(folder, MARKER)):
+            return _NOT_OURS
+        doc_path = os.path.join(folder, PIECE_DOCUMENT_FILE)
+        for attempt in range(3):
+            # Only "it is not there" counts as not there: any other trouble
+            # with looking at the record means "cannot tell".
+            try:
+                info = os.lstat(doc_path)
+                if _is_link(doc_path) or not stat.S_ISREG(info.st_mode):
+                    return _UNFINISHED  # a folder or a link of that name is no record
+                if info.st_size > MAX_DOCUMENT_BYTES:
+                    return _UNREADABLE
+                with open(doc_path, "rb") as handle:
+                    raw = handle.read(MAX_DOCUMENT_BYTES + 1)
+            except FileNotFoundError:
+                return _UNFINISHED
+            except (OSError, ValueError):
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            said = _says_finished(raw)
+            if said is None:
+                return _UNREADABLE
+            return _SAYS_FINISHED if said else _UNFINISHED
+        return _UNREADABLE
+
+    def _clear_unfinished(self, names: list[str], left_alone: int) -> None:
+        """Remove the folders unfinished pieces left behind (S14) and tell
+        the person running the server: one line for how many were removed,
+        one for how many pieces were left alone (``left_alone``: marked
+        folders whose record says finished but could not be taken in, or
+        could not be read) - neither with a folder path, neither when its
+        count is zero.  A folder that cannot be removed yet is remembered and
+        tried again by idle workers; it is not counted as removed, and a
+        third line (again without a path) says how many are waiting.  The
+        three lines share no key word, so each can be told from the others.
+        Never raises."""
+        removed = 0
+        waiting = 0
+        for name in names:
+            try:
+                gone = _wipe_folder(self.data_dir / name, mark=False)
+                if not gone:
+                    time.sleep(0.05)
+                    gone = _wipe_folder(self.data_dir / name, mark=False)
+            except Exception:
+                gone = False
+            if gone:
+                removed += 1
+            else:
+                waiting += 1
+                with self._cond:
+                    self._doomed[name] = True
+        if removed:
+            self._note(
+                "removed %d unfinished piece%s from an earlier run (drawing included)"
+                % (removed, "" if removed == 1 else "s")
+            )
+        if waiting:
+            self._note(
+                "%d piece%s still being made when an earlier run ended cannot be cleared away yet "
+                "(a file is in use); the server keeps trying" % (waiting, "" if waiting == 1 else "s")
+            )
+        if left_alone:
+            self._note(
+                "left %d piece%s alone: the record says finished but cannot be used by this version, "
+                "or cannot be read just now (not listed, nothing deleted)"
+                % (left_alone, "" if left_alone == 1 else "s")
+            )
 
     def _adopt_one(self, entry: os.DirEntry) -> _Piece | None:
         name = entry.name
@@ -675,13 +1000,14 @@ class PieceStore:
                                 id=piece.id, name=piece.name, status=PieceStatus.RUNNING, created=piece.doc.created
                             )
                         break
-                    if not self._leftovers:
+                    if not self._leftovers and not self._doomed:
                         self._cond.wait()
                     elif not self._cond.wait(_SWEEP_SECONDS):
                         sweep = list(self._leftovers)  # nothing to build for a while: tidy
                         break
             if job is None:
                 self._sweep(sweep)
+                self._sweep_doomed()
             elif job.change is None:
                 self._run(job)
             else:
@@ -708,6 +1034,32 @@ class PieceStore:
                         self._leftovers.discard(piece)
             except Exception:
                 pass
+
+    def _sweep_doomed(self) -> None:
+        """Try again to remove the folders in ``_doomed``.  One that was found
+        on start is only touched while it still carries the marker and holds
+        no record that says the piece is finished; if that is no longer so it
+        is left alone for good.  Never raises."""
+        with self._cond:
+            waiting = dict(self._doomed)
+        for name, found_on_start in waiting.items():
+            try:
+                if PIECE_ID_RE.fullmatch(name) is None:
+                    gone = True
+                else:
+                    path = self.data_dir / name
+                    verdict = self._what_is_left(path) if found_on_start else _UNFINISHED
+                    if verdict == _UNREADABLE:
+                        continue  # cannot tell right now: later
+                    if verdict != _UNFINISHED:
+                        gone = True  # not (or no longer) the server's to remove
+                    else:
+                        gone = _wipe_folder(path, mark=not found_on_start)
+            except Exception:
+                gone = False
+            if gone:
+                with self._cond:
+                    self._doomed.pop(name, None)
 
     def _optional_fields(self, settings: _Settings) -> dict:
         """The BuildRequest fields that are only given when the request that
@@ -916,7 +1268,10 @@ class PieceStore:
     def _remove_victims(self, victims: list[_Piece]) -> None:
         for victim in victims:
             if not self._remove_folder(victim):
-                self._note("the folder of the old piece %s could not be removed" % victim.id)
+                self._note(
+                    "the folder of the old piece %s could not be removed yet; the server keeps trying" % victim.id
+                )
+                self._keep_trying(victim)
 
     def _done_document(
         self,
@@ -1049,8 +1404,9 @@ class PieceStore:
 
     def _remove_folder(self, piece: _Piece) -> bool:
         """Remove the folder the server made for ``piece`` - files, drawings
-        and all.  True when it is gone afterwards.  Only ever touches
-        ``<data folder>/<piece id>``, and never follows a link."""
+        and all - in the order ``_wipe_folder`` describes (record first,
+        drawings next, marker last).  True when it is gone afterwards.  Only
+        ever touches ``<data folder>/<piece id>``, and never follows a link."""
         if not self._own_folder(piece):
             return False
         path = os.fspath(piece.folder)
@@ -1060,15 +1416,20 @@ class PieceStore:
             with piece.io_lock:
                 if _is_link(path):
                     return False
-                try:
-                    _rmtree(path)
+                if _wipe_folder(path, mark=True):
                     return True
-                except FileNotFoundError:
-                    return True
-                except OSError:
-                    pass
             time.sleep(0.05 * (attempt + 1))
         return not os.path.lexists(path)
+
+    def _keep_trying(self, piece: _Piece) -> None:
+        """Remember the folder of a piece this server has removed from its
+        table but could not remove from the disk yet; idle workers try
+        again.  (If the server ends first, the next start finishes the job:
+        the folder carries the marker and its record went first.)"""
+        if self._own_folder(piece):
+            with self._cond:
+                if not self._stopping:
+                    self._doomed[piece.id] = False
 
     def _revision_numbers(self, piece: _Piece) -> list[int]:
         """The numbers N of the ``r<N>`` entries in the piece's folder."""
@@ -1311,6 +1672,16 @@ class PieceStore:
                 continue
             except OSError:
                 raise StoreFailure() from None
+            try:
+                # S14: the marker goes in the moment the folder exists, before
+                # the drawing or anything else is written there.
+                _put_marker(folder)
+            except OSError:
+                try:
+                    os.rmdir(folder)
+                except OSError:
+                    pass
+                raise StoreFailure() from None
             stamp = self._next_stamp_locked()
             doc = PieceDocument(id=piece_id, name=name, status=PieceStatus.QUEUED, created=micros_to_text(stamp))
             return _Piece(piece_id, name, folder, doc, (stamp, self._next_sequence_locked()))
@@ -1318,7 +1689,8 @@ class PieceStore:
 
     def _undo_admission(self, piece: _Piece, tmp_dir: str | None) -> None:
         _remove_quietly(tmp_dir)
-        self._remove_folder(piece)  # only ever the folder made a moment ago - the drawing goes with it
+        if not self._remove_folder(piece):  # only ever the folder made a moment ago - the drawing goes with it
+            self._keep_trying(piece)
         with self._cond:
             if self._pieces.get(piece.id) is piece:
                 del self._pieces[piece.id]
@@ -2011,3 +2383,4 @@ class PieceStore:
             if thread is not threading.current_thread():
                 thread.join(timeout=0.5)
         self._sweep(leftovers)
+        self._sweep_doomed()

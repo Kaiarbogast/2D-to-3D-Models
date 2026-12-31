@@ -25,7 +25,7 @@ from urllib.parse import quote
 from contracts.common import is_safe_name
 from contracts.items import MAX_ITEM_ID_CHARS
 from contracts.pipeline import BASE_RECIPE_FILE, REPORT_FILE
-from contracts.server import PIECE_DOCUMENT_FILE, PIECE_ID_PATTERN
+from contracts.server import BUILD_SETTINGS_FILE, MARKER_FILE, PIECE_DOCUMENT_FILE, PIECE_ID_PATTERN
 
 # --------------------------------------------------------------------------
 # Limits (seconds / bytes).  None of them is a setting of the contract; they
@@ -77,16 +77,27 @@ FILE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,199}")
 fits.  No slash, backslash, colon, blank or control character can appear, so
 such a name is always one plain address segment."""
 
-SETTINGS_FILE = "build_settings.json"
-"""Kept privately in each piece's folder: the settings of the request that
-made the piece (description, name, height, mesh step, formats, sprites, work
-size), so that the piece can be rebuilt the same way when its items change.
-Never handed out, never part of an answer."""
+SETTINGS_FILE = BUILD_SETTINGS_FILE
+"""``build_settings.json``, kept privately in each piece's folder: the
+settings of the request that made the piece (description, name, height, mesh
+step, formats, sprites, work size), so that the piece can be rebuilt the same
+way when its items change.  Never handed out, never part of an answer."""
 
-NEVER_SERVED_NAMES = frozenset({PIECE_DOCUMENT_FILE.lower(), REPORT_FILE.lower(), SETTINGS_FILE.lower()})
+MARKER = MARKER_FILE
+"""``.sketch2piece``: the empty file the server puts into a piece's folder
+the moment it creates the folder, before anything else is written there, and
+which stays for the folder's life.  It says "this folder was made by the
+server": on start, a folder that carries it but holds no finished piece is
+what a piece that was still being made left behind, and is removed (S14).  A
+folder without it is never removed on start."""
+
+NEVER_SERVED_NAMES = frozenset(
+    {PIECE_DOCUMENT_FILE.lower(), REPORT_FILE.lower(), SETTINGS_FILE.lower(), MARKER.lower()}
+)
 """``report.json`` holds the server's own folder names, ``piece.json`` is the
-server's own record and ``build_settings.json`` its private note of how the
-piece was asked for; none of them is ever listed or handed out as a file."""
+server's own record, ``build_settings.json`` its private note of how the
+piece was asked for and ``.sketch2piece`` its marker; none of them is ever
+listed or handed out as a file."""
 
 # --------------------------------------------------------------------------
 # What is kept where inside a piece's folder (see the top of the contract)

@@ -40,9 +40,11 @@ from PIL import Image, ImageDraw
 
 from contracts.blender import BLENDER_ENV_VAR, BlenderOptions, BlenderResult
 from contracts.export import ExportFormat, ExportOptions, ExportResult
-from contracts.interpret import InterpretResult, PromptBundle, RecipeSource
+from contracts.interpret import InterpretResult, PromptBundle, Questions, RecipeSource
+from contracts.items import OUTFIT_FILE, DressResult, Item, Outfit, Placement
 from contracts.mesh import Mesh
 from contracts.pipeline import (
+    BASE_RECIPE_FILE,
     PROMPT_FILE,
     RECIPE_FILE,
     REGIONS_FILE,
@@ -58,9 +60,10 @@ from contracts.pipeline import (
 )
 from contracts.recipe import BackMode, BaseShape, Build, Layer, Part, Recipe, Style, Thickness, Tuning
 from contracts.shape import ShapeResult, ShapeStats
-from contracts.sketch import RegionKind, SketchAnalysis
+from contracts.sketch import RegionKind, SketchAnalysis, SketchLayer
 
-STAGES = ("sketch", "interpret", "shape", "export", "blender")
+STAGES = ("sketch", "interpret", "items", "shape", "export", "blender")
+"""The words a warning may start with, in the order BuildReport lists them."""
 
 SYSTEM_TEXT = (
     "SYSTEM-TEXT You turn a drawing into a recipe.\n"
@@ -145,6 +148,99 @@ def make_analysis(warnings=("SKETCH-WARN-1 the paper is grey", "SKETCH-WARN-2 ve
     return SketchAnalysis.from_labels(
         labels, [(200, 30, 30), (20, 20, 20)], [RegionKind.FILL, RegionKind.DETAIL], warnings=warnings
     )
+
+
+def make_stacked_analysis(
+    warnings=("STACK-WARN-1 item 2 has nothing to show", "STACK-WARN-2 the sword is very small"),
+) -> SketchAnalysis:
+    """What the stand-in ``analyze_layers`` answers: the piece of
+    ``make_analysis`` on a wider raster with two item drawings next to it.  It
+    differs from ``make_analysis()`` in every respect that matters, so a
+    pipeline that hands the wrong one of the two to a later step is noticed."""
+    labels = np.zeros((20, 24), dtype=np.uint8)
+    labels[4:16, 3:13] = 1
+    labels[7:10, 6:9] = 2
+    labels[2:18, 15:18] = 3
+    labels[10:14, 19:22] = 4
+    return SketchAnalysis.from_labels(
+        labels,
+        [(200, 30, 30), (20, 20, 20), (150, 150, 160), (240, 200, 40)],
+        [RegionKind.FILL, RegionKind.DETAIL, RegionKind.FILL, RegionKind.FILL],
+        warnings=warnings,
+        layers=[0, 0, 1, 2],
+        layer_boxes=[(3, 4, 12, 15), (15, 2, 17, 17), (19, 10, 21, 13)],
+        base_ids=[1, 2],
+    )
+
+
+def standin_layers() -> tuple[SketchLayer, ...]:
+    """What the stand-in ``item_layers`` answers.  Deliberately NOT what the
+    real function would make of any outfit: whoever hands something else on to
+    ``analyze_layers`` is noticed."""
+    return (
+        SketchLayer(source="STANDIN-LAYER-A.png", x=0.25, y=0.75, scale=0.7, rotate_deg=15.0),
+        SketchLayer(source=b"STANDIN-LAYER-B", under=True, flip=True),
+        SketchLayer(source="STANDIN-LAYER-C.png", erase=True, scale=0.3),
+    )
+
+
+def standin_dressed(recipe: Recipe) -> Recipe:
+    """What the stand-in ``dress`` makes of the recipe it is given: one more
+    part and a taller piece (everything else kept), so the dressed recipe is
+    never equal to the base recipe and still follows from it."""
+    data = recipe.model_dump()
+    data["parts"] = list(data["parts"])[:31] + [
+        {"name": "standin_sword", "regions": [3], "build": "inflate", "thickness": "thin", "layer": "middle"}
+    ]
+    data["tuning"]["height_mm"] = min(500.0, recipe.tuning.height_mm * 1.5)
+    return Recipe.model_validate(data)
+
+
+def make_outfit(*ids: str, **settings) -> Outfit:
+    """``make_outfit('sword', 'cape')`` -> an outfit of those items (all with
+    the same extra settings, if any)."""
+    return Outfit(revision=len(ids), items=tuple(Item(id=item_id, **settings) for item_id in ids))
+
+
+def standin_outfit() -> Outfit:
+    """Three items worn in three different ways, one of them put away."""
+    return Outfit(
+        revision=7,
+        items=(
+            Item(id="sword", placement=Placement.BESIDE, x=0.85, y=0.45, scale=0.5, rotate_deg=30.0),
+            Item(id="old-hat", placement=Placement.FRONT, hidden=True),
+            Item(id="cape_2", placement=Placement.BEHIND, flip=True, thickness=Thickness.FLAT),
+        ),
+    )
+
+
+def draw_item(path: Path, kind: str = "sword", size: int = 96) -> Path:
+    """A small item drawing on a see-through canvas (a PNG).
+
+    sword   a grey blade with a brown grip, upright, right of the middle
+    hat     a wide yellow hat at the top
+    cape    a big purple cloth, wider than the figure of ``draw_sketch``
+    pole    a very tall thin green pole reaching from top to bottom
+    blank   nothing at all
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(image)
+    s = size / 96.0
+    if kind == "sword":
+        pen.rectangle([76 * s, 20 * s, 82 * s, 62 * s], fill=(150, 150, 160, 255))
+        pen.rectangle([72 * s, 62 * s, 86 * s, 70 * s], fill=(120, 70, 20, 255))
+    elif kind == "hat":
+        pen.rectangle([20 * s, 4 * s, 76 * s, 14 * s], fill=(240, 200, 40, 255))
+    elif kind == "cape":
+        pen.rectangle([14 * s, 40 * s, 82 * s, 84 * s], fill=(120, 40, 160, 255))
+    elif kind == "pole":
+        pen.rectangle([84 * s, 2 * s, 90 * s, 93 * s], fill=(30, 140, 60, 255))
+    elif kind != "blank":
+        raise ValueError(kind)
+    image.save(path)
+    return path
 
 
 def plain_mesh() -> Mesh:
@@ -242,6 +338,17 @@ class World:
         self.delay_in: dict[str, float] = {}
         """Stage name -> seconds that stand-in takes."""
         self.prompts: list[PromptBundle] = []
+        # --- only used when the piece wears items (L9)
+        self.extras: tuple[SketchLayer, ...] = standin_layers()
+        """What the stand-in ``item_layers`` answers."""
+        self.stacked_analysis = make_stacked_analysis()
+        """What the stand-in ``analyze_layers`` answers."""
+        self.dress_warnings: tuple[str, ...] = ("ITEMS-WARN-1 nothing of 'cape_2' is visible",)
+        self.dress_result: DressResult | None = None
+        """Set it to make the stand-in ``dress`` answer exactly this; None =
+        ``standin_dressed`` of whatever recipe it is given."""
+        self.dressed: DressResult | None = None
+        """What the stand-in ``dress`` answered the last time it ran."""
 
     def use_mesh(self, mesh: Mesh) -> None:
         """Make the stand-in shape builder hand out this mesh from now on."""
@@ -267,23 +374,45 @@ class World:
         assert len(matching) == 1, f"{name} was called {len(matching)} times, expected exactly once"
         return matching[0]
 
-    # ---- the seven stand-ins (same parameter names as the contracts) -------
+    # ---- the ten stand-ins (same parameter names as the contracts) ---------
     def _analyze(self, source, options=None):
         self._enter("analyze", source=source, options=options)
         return self.analysis
 
-    def _build_prompt(self, description, analysis, include_image=True):
-        self._enter("build_prompt", description=description, analysis=analysis, include_image=include_image)
-        bundle = PromptBundle(
-            system=SYSTEM_TEXT,
-            user=(
-                f"USER-TEXT The user typed: [{description}]\n"
-                "1: red, in the middle, large, fill\n"
-                "2: black, in the middle, small, detail"
-            ),
-            json_schema=self.schema,
-            image_png=self.png if include_image is True else None,
+    def _build_prompt(self, description, analysis, include_image=True, *more, **named):
+        # ``more`` / ``named`` catch a fourth argument however it is handed
+        # over (L1: there is one exactly when the model's ``questions`` is not
+        # FULL); ``questions_given`` and ``questions`` say what arrived.
+        unknown = sorted(set(named) - {"questions"})
+        given = len(more) + len(named)
+        questions = more[0] if more else named.get("questions", Questions.FULL)
+        self._enter(
+            "build_prompt",
+            description=description,
+            analysis=analysis,
+            include_image=include_image,
+            questions_given=given > 0,
+            questions=questions,
+            surplus=(len(more) > 1 or bool(unknown) or given > 1),
         )
+        if questions in (Questions.BASIC, "basic"):
+            bundle = PromptBundle(
+                system="SYSTEM-TEXT-BASIC Answer three questions with JSON only.",
+                user=f"USER-TEXT-BASIC The user typed: [{description}]\nThe drawing is taller than wide.",
+                json_schema={"type": "object", "properties": {"style": {"enum": ["figure", "pawn", "token"]}}, "x-basic": True},
+                image_png=self.png if include_image is True else None,
+            )
+        else:
+            bundle = PromptBundle(
+                system=SYSTEM_TEXT,
+                user=(
+                    f"USER-TEXT The user typed: [{description}]\n"
+                    "1: red, in the middle, large, fill\n"
+                    "2: black, in the middle, small, detail"
+                ),
+                json_schema=self.schema,
+                image_png=self.png if include_image is True else None,
+            )
         self.prompts.append(bundle)
         return bundle
 
@@ -351,8 +480,27 @@ class World:
             log_tail="stand-in Blender finished",
         )
 
-    def deps(self) -> Deps:
-        return Deps(
+    def _item_layers(self, outfit, pictures):
+        self._enter("item_layers", outfit=outfit, pictures=pictures)
+        return self.extras
+
+    def _analyze_layers(self, base, extras=(), options=None):
+        self._enter("analyze_layers", base=base, extras=extras, options=options)
+        return self.stacked_analysis
+
+    def _dress(self, recipe, outfit, analysis):
+        self._enter("dress", recipe=recipe, outfit=outfit, analysis=analysis)
+        if self.dress_result is not None:
+            self.dressed = self.dress_result
+        else:
+            self.dressed = DressResult(recipe=standin_dressed(recipe), warnings=self.dress_warnings)
+        return self.dressed
+
+    def deps(self, item_functions: bool = True) -> Deps:
+        """Stand-ins for all ten functions - or, with ``item_functions`` False,
+        for the seven of a piece without items only (the three item functions
+        are then left at None, which means the real ones)."""
+        seven = dict(
             analyze=self._analyze,
             build_prompt=self._build_prompt,
             interpret=self._interpret,
@@ -360,6 +508,11 @@ class World:
             export=self._export,
             find_blender=self._find_blender,
             finish_in_blender=self._finish_in_blender,
+        )
+        if not item_functions:
+            return Deps(**seven)
+        return Deps(
+            **seven, analyze_layers=self._analyze_layers, item_layers=self._item_layers, dress=self._dress
         )
 
 
@@ -373,6 +526,8 @@ def same_analysis(a, b) -> bool:
         and np.array_equal(a.labels, b.labels)
         and a.regions == b.regions
         and a.warnings == b.warnings
+        and a.layer_boxes == b.layer_boxes
+        and a.base_ids == b.base_ids
     )
 
 
@@ -401,31 +556,78 @@ def check_prompt_files(out_dir: Path, prompt: PromptBundle) -> None:
     assert json.loads(read_text(out_dir / SCHEMA_FILE)) == prompt.json_schema
 
 
+def wears_items(request: BuildRequest) -> bool:
+    """L9: the piece "has items" as soon as its outfit lists one, put away or
+    not."""
+    return len(request.outfit.items) > 0
+
+
 def check_warnings(report: BuildReport, world: World) -> None:
-    """L7: every warning carries its stage prefix; stage order; nothing lost."""
+    """L7 / L9: every warning carries its stage prefix; nothing is lost; the
+    warnings come in the order the steps ran.
+
+    Without items that is the plain stage order.  With items the stacked
+    drawing's warnings are 'sketch:' warnings that come AFTER the piece's own
+    'sketch:' warnings and BEFORE the 'items:' warnings of ``dress``; whether
+    they stand before or after the 'interpret:' warnings is not judged (the
+    contract can be read both ways)."""
+    stacked = world.ran("analyze_layers")
+    late_sketch = [text for text in world.stacked_analysis.warnings] if stacked else []
     order = []
     for warning in report.warnings:
         assert isinstance(warning, str)
         stage = next((s for s in STAGES if warning.startswith(s + ":")), None)
         assert stage is not None, f"warning without a stage prefix: {warning!r}"
+        if stage == "sketch" and any(text in warning for text in late_sketch):
+            continue  # judged separately below
         order.append(STAGES.index(stage))
     assert order == sorted(order), f"warnings are not in stage order: {report.warnings!r}"
+
     expected = [("sketch", text) for text in world.analysis.warnings]
     if world.ran("interpret"):
         expected += [("interpret", text) for text in world.interpret_result.warnings]
+    if stacked:
+        expected += [("sketch", text) for text in world.stacked_analysis.warnings]
+    if world.ran("dress") and world.dressed is not None:
+        expected += [("items", text) for text in world.dressed.warnings]
     expected += [("shape", text) for text in world.shape_result.warnings]
     expected += [("export", text) for text in world.export_warnings]
     for stage, text in expected:
         assert any(w.startswith(stage + ":") and text in w for w in report.warnings), (
             f"the {stage} warning {text!r} is missing from {report.warnings!r}"
         )
+    if not world.ran("dress"):
+        assert not any(w.startswith("items:") for w in report.warnings), "an 'items:' warning without any items"
+
+    if stacked:
+        def places(stage: str, texts) -> list[int]:
+            return [
+                index
+                for index, warning in enumerate(report.warnings)
+                if warning.startswith(stage + ":") and any(text in warning for text in texts)
+            ]
+
+        own = places("sketch", world.analysis.warnings)
+        late = places("sketch", late_sketch)
+        after = [
+            index
+            for index, warning in enumerate(report.warnings)
+            if warning.startswith(("items:", "shape:", "export:", "blender:"))
+        ]
+        assert late == sorted(late)
+        if own and late:
+            assert max(own) < min(late), "the stacked drawing's warnings must follow the piece's own"
+        if late and after:
+            assert max(late) < min(after), "the stacked drawing's warnings must come before those of the later steps"
 
 
 def check_timings(report: BuildReport, world: World, blender_ran: bool) -> None:
-    """L8: a non-negative number for every stage that ran, and 'total'."""
+    """L8 / L9: a non-negative number for every stage that ran, and 'total'."""
     required = {"sketch", "shape", "export", "total"}
     if world.ran("interpret"):
         required.add("interpret")
+    if world.ran("dress"):
+        required.add("items")
     if blender_ran:
         required.add("blender")
     assert required <= set(report.timings_s), f"timings_s lacks {required - set(report.timings_s)}"
@@ -437,8 +639,8 @@ def check_timings(report: BuildReport, world: World, blender_ran: bool) -> None:
 def check_report(
     report, request: BuildRequest, world: World, *, blender_ran: bool = False, blender_failed: bool = False
 ) -> None:
-    """Everything L2-L8 promise about a successful ``build_piece`` call that
-    used the stand-ins of ``world``.
+    """Everything L2-L9 promise about a successful ``build_piece`` call that
+    used the stand-ins of ``world`` (all ten of them).
 
     blender_ran     the stand-in Blender was run and succeeded
     blender_failed  it was run and raised (allowed in AUTO mode); the contract
@@ -450,6 +652,16 @@ def check_report(
     assert same_path(report.out_dir, out_dir)
     from_file = request.recipe_file is not None
     reply = None if from_file else world.interpret_result.raw_response
+    outfitted = wears_items(request)
+
+    # L9 - which of the functions ran, and how often
+    for name in ("analyze", "build_prompt", "build_shape", "export"):
+        world.call(name)
+    for name in ("item_layers", "analyze_layers", "dress"):
+        if outfitted:
+            world.call(name)
+        else:
+            assert not world.ran(name), f"{name} was called although the piece wears nothing"
 
     # L4 - what export was asked for
     export_options = world.call("export").args["options"]
@@ -467,6 +679,8 @@ def check_report(
     expected |= {"recipe", "regions", "prompt", "schema", "report"}
     if reply is not None:
         expected.add("response")
+    if outfitted:
+        expected |= {"base_recipe", "outfit"}
     if blender_ran:
         expected |= {"blend", "render"}
     assert set(report.files) == expected, (
@@ -487,6 +701,9 @@ def check_report(
         ("report", REPORT_FILE),
     ):
         assert same_path(report.files[key], out_dir / name)
+    if outfitted:
+        assert same_path(report.files["base_recipe"], out_dir / BASE_RECIPE_FILE)
+        assert same_path(report.files["outfit"], out_dir / OUTFIT_FILE)
     if reply is not None:
         assert same_path(report.files["response"], out_dir / RESPONSE_FILE)
         assert same_text(read_text(out_dir / RESPONSE_FILE), reply), "response.txt must hold the raw reply"
@@ -502,10 +719,27 @@ def check_report(
     assert isinstance(built_from, Recipe)
     assert report.recipe == built_from, "the reported recipe must be the one the shape was built from"
     assert Recipe.model_validate_json((out_dir / RECIPE_FILE).read_bytes()) == report.recipe
+    if outfitted:
+        # L9 - the piece's own recipe is what dress was given and what
+        # base_recipe.json holds; the piece is built from what dress answered
+        base_recipe = world.call("dress").args["recipe"]
+        assert isinstance(base_recipe, Recipe)
+        assert report.recipe == world.dressed.recipe, "the reported recipe must be the dressed recipe"
+        assert Recipe.model_validate_json((out_dir / BASE_RECIPE_FILE).read_bytes()) == base_recipe
+        assert same_analysis(world.call("build_shape").args["analysis"], world.stacked_analysis)
+        assert same_analysis(world.call("dress").args["analysis"], world.stacked_analysis)
+        assert world.call("dress").args["outfit"] == request.outfit
+        assert Outfit.model_validate_json((out_dir / OUTFIT_FILE).read_bytes()) == request.outfit
+        assert report.outfit == request.outfit
+    else:
+        base_recipe = report.recipe
+        assert same_analysis(world.call("build_shape").args["analysis"], world.analysis)
+        assert report.outfit.items == ()
+    # L3 - the overrides are applied to the piece's own recipe
     if request.height_mm is not None:
-        assert report.recipe.tuning.height_mm == request.height_mm
+        assert base_recipe.tuning.height_mm == request.height_mm
     if request.mesh_step is not None:
-        assert report.recipe.tuning.mesh_step == request.mesh_step
+        assert base_recipe.tuning.mesh_step == request.mesh_step
 
     # L6 - the prompt files
     check_prompt_files(out_dir, world.prompts[-1])
@@ -528,6 +762,8 @@ def check_report(
     assert data["blender_used"] == report.blender_used
     assert data.get("blender_version") == report.blender_version
     assert isinstance(data["timings_s"], dict) and "total" in data["timings_s"]
+    if outfitted or "outfit" in data:
+        assert Outfit.model_validate(data["outfit"]) == report.outfit
 
     assert report.stats == world.shape_result.stats
     if blender_ran:
@@ -752,6 +988,13 @@ def kit():
         tiny_png=tiny_png,
         closed_port=closed_port,
         make_analysis=make_analysis,
+        make_stacked_analysis=make_stacked_analysis,
+        standin_layers=standin_layers,
+        standin_dressed=standin_dressed,
+        make_outfit=make_outfit,
+        standin_outfit=standin_outfit,
+        draw_item=draw_item,
+        wears_items=wears_items,
         tetra_mesh=tetra_mesh,
         plain_mesh=plain_mesh,
         honest_stats=honest_stats,
@@ -826,5 +1069,31 @@ def make_request(tmp_path, sketch_file):
         )
         settings.update(overrides)
         return BuildRequest(**settings)
+
+    return make
+
+
+@pytest.fixture
+def item_files(tmp_path) -> dict[str, Path]:
+    """One small real item drawing (a PNG with a see-through canvas) for each
+    item of ``standin_outfit`` - the stand-ins never open them, the real
+    modules do."""
+    folder = tmp_path / "inputs" / "item pictures"
+    return {
+        "sword": draw_item(folder / "sword.png", "sword"),
+        "old-hat": draw_item(folder / "old hat.png", "hat"),
+        "cape_2": draw_item(folder / "cape (2).png", "cape"),
+    }
+
+
+@pytest.fixture
+def make_dressed_request(make_request, item_files):
+    """``make_dressed_request(height_mm=60)`` -> a valid BuildRequest for a
+    piece that wears the three items of ``standin_outfit``."""
+
+    def make(**overrides) -> BuildRequest:
+        settings = dict(outfit=standin_outfit(), item_pictures=dict(item_files))
+        settings.update(overrides)
+        return make_request(**settings)
 
     return make

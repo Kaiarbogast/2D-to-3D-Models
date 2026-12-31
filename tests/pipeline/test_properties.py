@@ -2,8 +2,9 @@
 
 Central properties:
 
-* ``build_piece`` / ``write_prompt``: for ANY input the call either returns a
-  report that satisfies L1-L8 or raises one of the documented errors
+* ``build_piece`` / ``write_prompt``: for ANY input - a piece with or without
+  items, asked the full or the short question - the call either returns a
+  report that satisfies L1-L9 or raises one of the documented errors
   (``PipelineInputError``, or a stage's own error passed through unchanged) -
   never anything else.
 * ``main``: whatever argument list it is given (random text, option soup,
@@ -33,10 +34,14 @@ from contracts.export import ExportFormat, ExportInputError, ExportIOError
 from contracts.interpret import (
     InterpretInputError,
     InterpretResult,
+    ModelConfig,
     ModelUnavailableError,
+    Questions,
     RecipeSource,
 )
+from contracts.items import OUTFIT_FILE, Item, ItemsInputError, Outfit, Placement
 from contracts.pipeline import (
+    BASE_RECIPE_FILE,
     REPORT_FILE,
     BlenderMode,
     BuildReport,
@@ -116,6 +121,31 @@ recipes = st.builds(
 
 format_tuples = st.lists(st.sampled_from(ExportFormat), unique=True, max_size=4).map(tuple)
 
+item_ids = st.builds(
+    lambda first, rest: first + rest,
+    st.sampled_from(_NAME_FIRST),
+    st.text(alphabet=_NAME_FIRST + "-_", max_size=12),
+)
+items = st.builds(
+    Item,
+    id=item_ids,
+    placement=st.sampled_from(Placement),
+    x=st.floats(-1.0, 2.0),
+    y=st.floats(-1.0, 2.0),
+    scale=st.floats(0.05, 4.0),
+    rotate_deg=st.floats(-360.0, 360.0),
+    flip=st.booleans(),
+    thickness=st.one_of(st.none(), st.sampled_from(Thickness)),
+    hidden=st.booleans(),
+)
+outfits = st.builds(
+    Outfit,
+    revision=st.integers(0, 500),
+    items=st.lists(items, max_size=12, unique_by=lambda item: item.id).map(tuple),
+)
+"""Anything a piece may wear: nothing at all, items that are all put away,
+up to the twelve a piece can carry."""
+
 junk = st.one_of(
     st.none(),
     st.integers(),
@@ -134,12 +164,32 @@ STAGE_ERRORS = [
     ("build_prompt", InterpretInputError),
     ("interpret", ModelUnavailableError),
     ("interpret", InterpretInputError),
+    ("item_layers", ItemsInputError),
+    ("analyze_layers", SketchInputError),
+    ("analyze_layers", SketchEmptyError),
+    ("dress", ItemsInputError),
     ("build_shape", ShapeEmptyError),
     ("build_shape", ShapeInputError),
     ("export", ExportIOError),
     ("export", ExportInputError),
 ]
-ORDER = ["analyze", "build_prompt", "interpret", "build_shape", "export", "find_blender", "finish_in_blender"]
+ITEM_STEPS = ["item_layers", "analyze_layers", "dress"]
+
+
+def route(from_file: bool, worn: bool) -> list[str]:
+    """The functions ``build_piece`` calls up to and including export, in
+    order (L1, L2, L9)."""
+    return (
+        ["analyze", "build_prompt"]
+        + ([] if from_file else ["interpret"])
+        + (ITEM_STEPS if worn else [])
+        + ["build_shape", "export"]
+    )
+
+
+def pictures_for(folder: Path, outfit: Outfit) -> dict[str, Path]:
+    """One picture path per item (the stand-ins never open them)."""
+    return {item.id: folder / f"item {index}.png" for index, item in enumerate(outfit.items)}
 
 
 def fresh(tmp_path: Path) -> Path:
@@ -182,26 +232,33 @@ def overridden(recipe: Recipe, height, mesh_step) -> Recipe:
     from_file=st.booleans(),
     source=st.sampled_from(RecipeSource),
     reply=st.one_of(st.none(), st.text(max_size=300).filter(lambda s: s.strip() != "")),
-    stage_warnings=st.lists(one_line, min_size=4, max_size=8, unique=True),
+    stage_warnings=st.lists(one_line, min_size=7, max_size=10, unique=True),
     mode=st.sampled_from(BlenderMode),
     found=st.booleans(),
     blender_error=st.one_of(st.none(), st.sampled_from([BlenderRunError, BlenderNotFoundError, BlenderInputError, BlenderError])),
     version=st.one_of(st.none(), st.just("4.5.3"), st.just("5.0.1")),
+    outfit=st.one_of(st.just(Outfit()), outfits),
+    questions=st.sampled_from(Questions),
 )
 def test_property_build_piece_report_or_documented_error(
     kit, sketch_file, tmp_path, description, name, formats, height, mesh_step, sprite_frames, textured, recipe,
-    from_file, source, reply, stage_warnings, mode, found, blender_error, version,
+    from_file, source, reply, stage_warnings, mode, found, blender_error, version, outfit, questions,
 ):
     case = fresh(tmp_path)
     world = kit.World()
     if not textured:
         world.use_mesh(kit.plain_mesh())
+    # (numbered, so that no warning's words can be mistaken for another's)
+    stage_warnings = [f"<{index}> {text}" for index, text in enumerate(stage_warnings)]
     world.analysis = kit.make_analysis(warnings=tuple(stage_warnings[:2]))
     world.interpret_result = InterpretResult(
         recipe=recipe, source=source, warnings=tuple(stage_warnings[2:3]), raw_response=reply
     )
     world.shape_result = world.shape_result.model_copy(update={"warnings": tuple(stage_warnings[3:4])})
-    world.export_warnings = tuple(stage_warnings[4:])
+    world.stacked_analysis = kit.make_stacked_analysis(warnings=tuple(stage_warnings[4:5]))
+    world.dress_warnings = tuple(stage_warnings[5:6])
+    world.export_warnings = tuple(stage_warnings[6:])
+    worn = len(outfit.items) > 0
     world.blender_found = case / "blender-program" if found else None
     world.blender_version = version
     trouble = blender_error("STANDIN-BLENDER-TROUBLE") if blender_error is not None else None
@@ -211,6 +268,7 @@ def test_property_build_piece_report_or_documented_error(
     settings_ = dict(
         sketch=sketch_file, out_dir=case / "the piece", description=description, name=name,
         formats=formats, height_mm=height, mesh_step=mesh_step, sprite_frames=sprite_frames, blender=mode,
+        outfit=outfit, item_pictures=pictures_for(case, outfit), model=ModelConfig(questions=questions),
     )
     if from_file:
         recipe_file = case / "recipe to use.json"
@@ -218,7 +276,7 @@ def test_property_build_piece_report_or_documented_error(
         settings_["recipe_file"] = recipe_file
     request = BuildRequest(**settings_)
 
-    expected_calls = ["analyze", "build_prompt"] + ([] if from_file else ["interpret"]) + ["build_shape", "export"]
+    expected_calls = route(from_file, worn)
     blender_runs = mode is not BlenderMode.OFF and found
     if mode is not BlenderMode.OFF:
         expected_calls.append("find_blender")
@@ -247,11 +305,23 @@ def test_property_build_piece_report_or_documented_error(
     assert not (mode is BlenderMode.REQUIRE and (not found or trouble is not None)), "REQUIRE must fail without Blender"
     assert world.names() == expected_calls
 
-    # L2 / L3: the recipe that was used
-    wanted = overridden(recipe, height, mesh_step)
+    # L2 / L3 / L9: the recipe that was used
+    base = overridden(recipe, height, mesh_step)
+    wanted = kit.standin_dressed(base) if worn else base
     assert report.recipe == wanted
     assert world.call("build_shape").args["recipe"] == wanted
     assert report.recipe_origin.value == ("file" if from_file else source.value)
+    if worn:
+        assert world.call("dress").args["recipe"] == base
+        assert Recipe.model_validate_json((request.out_dir / BASE_RECIPE_FILE).read_bytes()) == base
+        assert Outfit.model_validate_json((request.out_dir / OUTFIT_FILE).read_bytes()) == outfit
+        assert tuple(world.call("analyze_layers").args["extras"]) == world.extras
+    assert ("outfit" in report.files) is worn and ("base_recipe" in report.files) is worn
+
+    # L1: the fourth argument, exactly when the short question is asked
+    prompt_call = world.call("build_prompt")
+    assert prompt_call.args["questions_given"] is (questions is not Questions.FULL)
+    assert prompt_call.args["questions"] == questions
 
     # L4
     options = world.call("export").args["options"]
@@ -301,26 +371,31 @@ def test_property_build_piece_anything_but_deps_raises_input_error(kit, make_req
         write_prompt(make_request(), not_deps)
 
 
-@SOME
-@given(pick=st.sampled_from(STAGE_ERRORS), message=st.text(max_size=80), from_file=st.booleans())
-def test_property_stage_errors_always_pass_through_unchanged(kit, make_request, tmp_path, pick, message, from_file):
+@MANY
+@given(pick=st.sampled_from(STAGE_ERRORS), message=st.text(max_size=80), from_file=st.booleans(),
+       outfit=st.one_of(st.just(Outfit()), outfits))
+def test_property_stage_errors_always_pass_through_unchanged(kit, make_request, tmp_path, pick, message, from_file, outfit):
     stage, error_type = pick
     world = kit.World()
     trouble = error_type(message)
     world.raise_in[stage] = trouble
-    settings_ = {}
+    case = fresh(tmp_path)
+    settings_ = dict(outfit=outfit, item_pictures=pictures_for(case, outfit))
     if from_file:
-        recipe_file = fresh(tmp_path) / "saved.json"
+        recipe_file = case / "saved.json"
         recipe_file.write_text(kit.standin_recipe().model_dump_json(), encoding="utf-8")
         settings_["recipe_file"] = recipe_file
-    if from_file and stage == "interpret":
-        # interpret is not called at all on this route, so nothing can fail there
-        assert isinstance(build_piece(make_request(**settings_), world.deps()), BuildReport)
+    order = route(from_file, worn=len(outfit.items) > 0)
+    if stage not in order:
+        # that function is not called at all on this route, so nothing can fail there
+        report = build_piece(make_request(**settings_), world.deps())
+        assert isinstance(report, BuildReport)
+        assert world.names() == order
         return
     with pytest.raises(Sketch2PieceError) as caught:
         build_piece(make_request(**settings_), world.deps())
     assert caught.value is trouble
-    assert world.names() == [name for name in ORDER[: ORDER.index(stage) + 1] if not (from_file and name == "interpret")]
+    assert world.names() == order[: order.index(stage) + 1]
 
 
 # --------------------------------------------------------------------------
@@ -428,17 +503,55 @@ def test_property_any_recipe_file_content_gives_a_report_or_input_error(kit, mak
 # write_prompt
 # --------------------------------------------------------------------------
 @SOME
-@given(description=st.text(max_size=300), name=safe_names, mode=st.sampled_from(BlenderMode))
-def test_property_write_prompt_any_description(kit, sketch_file, tmp_path, description, name, mode):
+@given(description=st.text(max_size=300), name=safe_names, mode=st.sampled_from(BlenderMode),
+       outfit=st.one_of(st.just(Outfit()), outfits), questions=st.sampled_from(Questions), item_functions=st.booleans())
+def test_property_write_prompt_any_description(
+    kit, sketch_file, tmp_path, description, name, mode, outfit, questions, item_functions
+):
     world = kit.World()
+    case = fresh(tmp_path)
     request = BuildRequest(
-        sketch=sketch_file, out_dir=fresh(tmp_path) / "question", description=description, name=name, blender=mode
+        sketch=sketch_file, out_dir=case / "question", description=description, name=name, blender=mode,
+        outfit=outfit, item_pictures=pictures_for(case, outfit), model=ModelConfig(questions=questions),
     )
-    report = write_prompt(request, world.deps())
+    report = write_prompt(request, world.deps(item_functions=item_functions))
     assert isinstance(report, PromptReport)
-    assert world.names() == ["analyze", "build_prompt"]
-    assert world.call("build_prompt").args["description"] == description
+    assert world.names() == ["analyze", "build_prompt"], "an outfit is ignored: only the piece's own drawing is read"
+    call = world.call("build_prompt")
+    assert call.args["description"] == description
+    assert call.args["questions_given"] is (questions is not Questions.FULL)
+    assert call.args["questions"] == questions
     kit.check_prompt_report(report, request, world)
+    assert not (request.out_dir / OUTFIT_FILE).exists() and not (request.out_dir / BASE_RECIPE_FILE).exists()
+
+
+# --------------------------------------------------------------------------
+# what a request may wear
+# --------------------------------------------------------------------------
+@MANY
+@given(outfit=outfits, drop=st.integers(0, 11), extra=st.one_of(st.none(), item_ids), as_text=st.booleans())
+def test_property_a_request_takes_exactly_one_picture_per_item(tmp_path, outfit, drop, extra, as_text):
+    """BuildRequest: ``item_pictures`` must name exactly the items of the
+    outfit - hidden ones included, no others."""
+    pictures = pictures_for(tmp_path, outfit)
+    if as_text:
+        pictures = {item_id: str(path) for item_id, path in pictures.items()}
+    good = BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path / "out", outfit=outfit, item_pictures=pictures)
+    assert good.outfit == outfit
+    assert set(good.item_pictures) == {item.id for item in outfit.items}
+    assert all(isinstance(path, Path) for path in good.item_pictures.values())
+
+    if outfit.items:
+        left_out = outfit.items[drop % len(outfit.items)].id
+        fewer = {item_id: path for item_id, path in pictures.items() if item_id != left_out}
+        with pytest.raises(ValidationError) as caught:
+            BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path / "out", outfit=outfit, item_pictures=fewer)
+        assert left_out in str(caught.value)
+    if extra is not None and extra not in pictures:
+        more = {**pictures, extra: tmp_path / "one too many.png"}
+        with pytest.raises(ValidationError) as caught:
+            BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path / "out", outfit=outfit, item_pictures=more)
+        assert extra in str(caught.value)
 
 
 # --------------------------------------------------------------------------
@@ -449,6 +562,7 @@ OPTIONS = [
     "--response", "--no-image", "--api-key-env", "--strict-model", "--think", "--recipe", "--height", "--work-size",
     "--mesh-step", "--sprites", "--formats", "--blender", "--blender-path", "--help", "-h", "--version", "--", "-",
     "--sketch=", "--height=1e999", "--mesh-step=0", "--sprites=-1", "--think=yes",
+    "--questions", "--item", "--questions=maybe", "--item=", "--item=,x=1",
 ]
 COMMANDS = ["build", "prompt", "check", "Build", "", "help", "--help"]
 # values that never name a real drawing and never point outside the (temporary) current folder
@@ -459,7 +573,9 @@ _values = st.one_of(
     _relative_garbage,
     st.sampled_from(["", " ", "0", "-1", "1e999", "nan", "inf", "9" * 400, "none", "file", "ollama", "openai",
                      "auto", "off", "require", "glb", "glb,stl", "glb,,", ",", "x" * 5000, "\u30c9\u30e9\u30b4\u30f3",
-                     "no such file.png", "http://", "http://127.0.0.1:1", "piece", "..", "."]),
+                     "no such file.png", "http://", "http://127.0.0.1:1", "piece", "..", ".",
+                     "full", "basic", "no such item.png,placement=beside,x=0.85", "a.png,x=1e999", ",,,", "=,=",
+                     "a.png,id=", "a.png,flip=maybe,hidden=", "x=1"]),
     st.integers(-10**12, 10**12).map(str),
     st.floats(allow_nan=True, allow_infinity=True).map(str),
 )
@@ -547,6 +663,13 @@ _harmless = st.one_of(
     st.tuples(st.just("--sprites"), st.sampled_from(["0", "1", "2", "3", "-1", "65", "1e3", "lots", ""])),
     st.tuples(st.just("--name"), st.sampled_from(["CON", "nul", "com1", "LPT9", "piece\n", "con_1"])),
     st.tuples(st.just("--recipe"), st.just("no such recipe.json")),
+    st.tuples(st.just("--questions"), st.sampled_from(["full", "basic", "maybe", ""])),
+    # "@sword" stands for a real item picture (see the test)
+    st.tuples(st.just("--item"), st.sampled_from([
+        "@sword", "@sword,placement=beside,x=0.8,y=0.4,scale=0.6,rotate=20", "@sword,hidden=true", "@sword,id=blade,flip=true",
+        "@sword,placement=above", "@sword,x=far", "@sword,scale=0", "@sword,colour=red", "@sword,id=has space",
+        "no such item.png", "no such item.png,placement=beside", ",x=1", "",
+    ])),
 )
 
 
@@ -559,12 +682,17 @@ INVALID_VALUES = {
     "--work-size": ("15", "0", "-8", "abc", "513", "99999"),
     "--formats": ("fbx",),
     "--model": ("banana", ""),
+    "--questions": ("maybe", ""),
+    "--item": (
+        "@sword,placement=above", "@sword,x=far", "@sword,scale=0", "@sword,colour=red", "@sword,id=has space",
+        "no such item.png", "no such item.png,placement=beside", ",x=1", "",
+    ),
 }
 
 
 @REAL_RUNS
 @given(extras=st.lists(_harmless, max_size=4))
-def test_property_main_real_sketch_with_any_options_returns_0_1_or_2(kit, sketch_file, tmp_path, extras):
+def test_property_main_real_sketch_with_any_options_returns_0_1_or_2(kit, sketch_file, item_files, tmp_path, extras):
     """With a real drawing: every combination of option values either builds
     the piece (0, and then the report is there) or is refused (1 or 2)."""
     out = fresh(tmp_path) / "piece"
@@ -572,7 +700,7 @@ def test_property_main_real_sketch_with_any_options_returns_0_1_or_2(kit, sketch
     if not any(extra[0] == "--sprites" for extra in extras):
         argv += ["--sprites", "0"]  # no sprite sheet unless an example asks for one: keeps the real runs quick
     for extra in extras:
-        argv.extend(extra)
+        argv.extend(part.replace("@sword", str(item_files["sword"])) for part in extra)
     # last word wins: Blender stays off and the files stay in the temporary folder
     argv += ["--out", str(out), "--blender", "off"]
     run = call_main(kit, argv)
@@ -596,8 +724,17 @@ def test_property_main_real_sketch_with_any_options_returns_0_1_or_2(kit, sketch
         if "--sprites" in given:
             assert ("sprites" in report["files"]) is (given["--sprites"] != "0")
             assert ("sprites_meta" in report["files"]) is (given["--sprites"] != "0")
-        if "--height" in given:
+        if "--height" in given and "--item" not in counts:
+            # (with an item the piece may be built taller than asked: the item is extra)
             assert report["recipe"]["tuning"]["height_mm"] == float(given["--height"])
+        # a piece has an outfit and a recipe of its own exactly when it wears something
+        assert ("outfit" in report["files"]) is ("--item" in counts), argv
+        assert ("base_recipe" in report["files"]) is ("--item" in counts), argv
+        if "--item" in given:
+            worn = Outfit.model_validate_json((out / OUTFIT_FILE).read_bytes())
+            assert len(worn.items) == 1
+            assert worn.items[0].id == ("blade" if "id=blade" in given["--item"] else "sword")
+            assert worn.items[0].hidden is ("hidden=true" in given["--item"])
     else:
         assert run.err.strip(), "a refused command must say why on standard error"
         if invalid:

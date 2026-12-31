@@ -6,8 +6,9 @@ Private implementation behind ``sketch2piece.pipeline.build_piece`` and
 This file does no image work, no AI work and no geometry.  It calls the other
 modules - only through the functions their contracts name - checks what comes
 back, writes the pipeline's own small files (recipe.json, regions.png,
-prompt.txt, reply_schema.json, response.txt, report.json) and collects
-warnings and timings.
+prompt.txt, reply_schema.json, response.txt, report.json - and, for a piece
+that wears items, base_recipe.json and outfit.json) and collects warnings and
+timings.
 """
 
 from __future__ import annotations
@@ -24,8 +25,10 @@ from pydantic import ValidationError
 
 from contracts.blender import BlenderError, BlenderNotFoundError, BlenderOptions, BlenderResult
 from contracts.export import ExportOptions, ExportResult
-from contracts.interpret import InterpretResult, PromptBundle
+from contracts.interpret import InterpretResult, PromptBundle, Questions
+from contracts.items import OUTFIT_FILE, DressResult
 from contracts.pipeline import (
+    BASE_RECIPE_FILE,
     PROMPT_FILE,
     RECIPE_FILE,
     REGIONS_FILE,
@@ -43,7 +46,7 @@ from contracts.pipeline import (
 )
 from contracts.recipe import Recipe
 from contracts.shape import ShapeResult
-from contracts.sketch import SketchAnalysis
+from contracts.sketch import SketchAnalysis, SketchLayer
 
 from ._explain import explain_validation, one_line
 
@@ -85,7 +88,10 @@ def default_deps() -> Deps:
     """The real modules as a Deps, wired through their public entry points.
 
     Inputs: none.  Output: a Deps whose functions import the real module the
-    first time they are called (nothing is imported here).  Never raises.
+    first time they are called (nothing is imported here).  The three
+    functions that only a piece with items needs are left at None, which
+    means "the real one"; they are looked up by ``_item_stage`` only when a
+    request has items.  Never raises.
     """
     return Deps(
         analyze=_real("sketch2piece.sketch", "analyze"),
@@ -120,6 +126,42 @@ def _stage(deps: Deps, name: str) -> Callable[..., Any]:
     if not callable(function):
         raise PipelineInputError(f"deps.{name} must be a function, but it is a {type(function).__name__}.")
     return function
+
+
+# The functions only a piece with items needs, and where the real ones live.
+_ITEM_FUNCTIONS = {
+    "analyze_layers": ("sketch2piece.sketch", "analyze_layers"),
+    "item_layers": ("sketch2piece.items", "item_layers"),
+    "dress": ("sketch2piece.items", "dress"),
+}
+
+
+def _item_stage(deps: Deps, name: str) -> Callable[..., Any]:
+    """One of the three item functions: ``deps.<name>``, or the real one when
+    that is None.  Called only for a request that has items, so the real
+    module is never loaded for a plain piece.  Anything else that is not
+    callable raises PipelineInputError."""
+    function = getattr(deps, name, None)
+    if function is None:
+        return _real(*_ITEM_FUNCTIONS[name])
+    if not callable(function):
+        raise PipelineInputError(
+            f"deps.{name} must be a function or None, but it is a {type(function).__name__}."
+        )
+    return function
+
+
+def _ask_for_prompt(deps: Deps, request: BuildRequest, analysis: SketchAnalysis) -> PromptBundle:
+    """Call ``build_prompt`` the way rule L1 says: with three arguments for
+    the full question, and with the model's ``questions`` as a fourth one
+    when a shorter question is asked."""
+    build_prompt = _stage(deps, "build_prompt")
+    questions = request.model.questions
+    if questions == Questions.FULL:
+        made = build_prompt(request.description, analysis, True)
+    else:
+        made = build_prompt(request.description, analysis, True, questions)
+    return _expect(made, PromptBundle, "interpret")
 
 
 def _expect(value: Any, kind: type, stage: str) -> Any:
@@ -376,15 +418,14 @@ def write_prompt(request: BuildRequest, deps: Deps | None = None) -> PromptRepor
     Inputs: a BuildRequest and None or a Deps.  Output: a PromptReport.
     Errors: PipelineInputError for a wrong request / deps / output folder;
     stage errors pass through unchanged; PipelineError if a file cannot be
-    written.
+    written.  An outfit in the request is ignored: the question is always
+    about the piece on its own.
     """
     request, deps = _check_arguments(request, deps)
     out_dir = _plan_out_dir(request.out_dir)
 
     analysis = _expect(_stage(deps, "analyze")(request.sketch, request.sketch_options), SketchAnalysis, "sketch")
-    prompt = _expect(
-        _stage(deps, "build_prompt")(request.description, analysis, True), PromptBundle, "interpret"
-    )
+    prompt = _ask_for_prompt(deps, request, analysis)
 
     _create_out_dir(out_dir)
     files = _write_prompt_files(out_dir, prompt)
@@ -398,6 +439,10 @@ def build_piece(request: BuildRequest, deps: Deps | None = None) -> BuildReport:
     Errors: PipelineInputError for a wrong request / deps / recipe file /
     output folder / override; stage errors pass through unchanged;
     PipelineError if one of the pipeline's own files cannot be written.
+
+    A request whose outfit has no items runs exactly the five usual steps.
+    One whose outfit has items (hidden ones count) takes the extra step 3b
+    below, and only then are the three item functions looked up and called.
     """
     request, deps = _check_arguments(request, deps)
     started = time.perf_counter()
@@ -419,9 +464,7 @@ def build_piece(request: BuildRequest, deps: Deps | None = None) -> BuildReport:
 
     # 2. the question a model is (or would be) asked - saved for every build
     clock = time.perf_counter()
-    prompt = _expect(
-        _stage(deps, "build_prompt")(request.description, analysis, True), PromptBundle, "interpret"
-    )
+    prompt = _ask_for_prompt(deps, request, analysis)
     prompt_seconds = _since(clock)
     _create_out_dir(out_dir)
     prompt_files = _write_prompt_files(out_dir, prompt)
@@ -443,10 +486,41 @@ def build_piece(request: BuildRequest, deps: Deps | None = None) -> BuildReport:
         warnings += _prefixed("interpret", interpreted.warnings)
         recipe = _with_overrides(recipe, request)
 
-    recipe_path = _write(out_dir / RECIPE_FILE, _model_json(recipe))
+    # A plain piece: this recipe is the one that is built.  A piece that wears
+    # items: it is the piece's OWN recipe, kept as base_recipe.json so the
+    # piece can be built again with other items without asking a model.
+    wears_items = len(request.outfit.items) > 0
+    item_files: dict[str, Path] = {}
+    if wears_items:
+        item_files["base_recipe"] = _write(out_dir / BASE_RECIPE_FILE, _model_json(recipe))
+    else:
+        recipe_path = _write(out_dir / RECIPE_FILE, _model_json(recipe))
     response_path = None
     if raw_response is not None:
         response_path = _write(out_dir / RESPONSE_FILE, _utf8(raw_response))
+
+    # 3b. items (only for a piece that wears some) - stack the item drawings
+    #     on the piece's drawing and extend the recipe to build them
+    if wears_items:
+        clock = time.perf_counter()
+        extras = _item_stage(deps, "item_layers")(request.outfit, request.item_pictures)
+        if not isinstance(extras, (tuple, list)) or not all(isinstance(layer, SketchLayer) for layer in extras):
+            raise PipelineError(
+                f"The items step returned a {type(extras).__name__} instead of the list of drawings to stack. "
+                "This is a fault inside the tool, not in your sketch."
+            )
+        analysis = _expect(
+            _item_stage(deps, "analyze_layers")(request.sketch, extras, request.sketch_options),
+            SketchAnalysis,
+            "sketch",
+        )
+        warnings += _prefixed("sketch", analysis.warnings)
+        dressed = _expect(_item_stage(deps, "dress")(recipe, request.outfit, analysis), DressResult, "items")
+        timings["items"] = _since(clock)
+        warnings += _prefixed("items", dressed.warnings)
+        recipe = dressed.recipe
+        recipe_path = _write(out_dir / RECIPE_FILE, _model_json(recipe))
+        item_files["outfit"] = _write(out_dir / OUTFIT_FILE, _model_json(request.outfit))
 
     # 4. shape - build the 3D model
     clock = time.perf_counter()
@@ -528,12 +602,14 @@ def build_piece(request: BuildRequest, deps: Deps | None = None) -> BuildReport:
     if response_path is not None:
         files["response"] = response_path
     files.update(blender_files)
+    files.update(item_files)
 
     timings["total"] = _since(started)
     report = BuildReport(
         out_dir=out_dir,
         files=files,
         recipe=recipe,
+        outfit=request.outfit,
         recipe_origin=origin,
         stats=shaped.stats,
         warnings=tuple(warnings),

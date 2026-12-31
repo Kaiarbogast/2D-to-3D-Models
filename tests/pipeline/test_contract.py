@@ -3,7 +3,7 @@
 Black box: only ``build_piece``, ``write_prompt`` and ``main`` are used.
 
 * ``build_piece`` / ``write_prompt`` are driven with the stand-in ``Deps`` from
-  conftest.py (``world``), so each numbered rule L1-L8 can be checked on its
+  conftest.py (``world``), so each numbered rule L1-L9 can be checked on its
   own.  Test names carry the rule.
 * ``main`` has no way to inject stand-ins: those tests are real, small runs
   of the whole tool (a tiny sketch, ``--work-size 32``, ``--blender off`` and,
@@ -16,6 +16,7 @@ import json
 import math
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,9 +40,12 @@ from contracts.interpret import (
     InterpretResult,
     ModelConfig,
     ModelUnavailableError,
+    Questions,
     RecipeSource,
 )
+from contracts.items import OUTFIT_FILE, DressResult, Item, ItemsInputError, Outfit, Placement
 from contracts.pipeline import (
+    BASE_RECIPE_FILE,
     PROMPT_FILE,
     RECIPE_FILE,
     REGIONS_FILE,
@@ -56,9 +60,9 @@ from contracts.pipeline import (
     PromptReport,
     RecipeOrigin,
 )
-from contracts.recipe import Recipe, Style, Tuning
+from contracts.recipe import BaseShape, Build, Layer, Part, Recipe, Style, Thickness, Tuning
 from contracts.shape import ShapeEmptyError, ShapeInputError
-from contracts.sketch import SketchEmptyError, SketchInputError, SketchOptions
+from contracts.sketch import SketchAnalysis, SketchEmptyError, SketchInputError, SketchOptions
 from sketch2piece.pipeline import build_piece, main, write_prompt
 
 TRACEBACK = "Traceback (most recent call last)"
@@ -1081,6 +1085,606 @@ class TestWritePrompt:
 
 
 # ==========================================================================
+# BuildRequest - what the piece wears (revision 3)
+# ==========================================================================
+def pictures_for(folder: Path, *ids: str) -> dict[str, Path]:
+    return {item_id: folder / f"{item_id}.png" for item_id in ids}
+
+
+class TestBuildRequestOutfit:
+    def test_request_wears_nothing_by_default(self, tmp_path):
+        request = BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path / "out")
+        assert request.outfit == Outfit()
+        assert request.outfit.items == ()
+        assert request.item_pictures == {}
+
+    def test_request_accepts_an_outfit_with_one_picture_per_item(self, tmp_path, kit):
+        outfit = kit.standin_outfit()
+        pictures = pictures_for(tmp_path, "sword", "old-hat", "cape_2")
+        request = BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path / "out", outfit=outfit, item_pictures=pictures)
+        assert request.outfit == outfit
+        assert request.item_pictures == pictures
+        assert all(isinstance(path, Path) for path in request.item_pictures.values())
+
+    def test_request_accepts_the_outfit_as_plain_data_and_the_pictures_as_text(self, tmp_path, kit):
+        outfit = kit.standin_outfit()
+        pictures = pictures_for(tmp_path, "sword", "old-hat", "cape_2")
+        request = BuildRequest(
+            sketch=tmp_path / "s.png",
+            out_dir=tmp_path / "out",
+            outfit=json.loads(outfit.model_dump_json()),
+            item_pictures={item_id: str(path) for item_id, path in pictures.items()},
+        )
+        assert request.outfit == outfit
+        assert request.item_pictures == pictures
+
+    @pytest.mark.parametrize("left_out", ["sword", "old-hat", "cape_2"])
+    def test_request_needs_a_picture_for_every_item_hidden_ones_included(self, tmp_path, kit, left_out):
+        outfit = kit.standin_outfit()  # "old-hat" is put away (hidden)
+        pictures = pictures_for(tmp_path, *(item.id for item in outfit.items if item.id != left_out))
+        with pytest.raises(ValidationError) as caught:
+            BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path / "out", outfit=outfit, item_pictures=pictures)
+        assert left_out in str(caught.value), "the message must say which item has no picture"
+
+    def test_request_refuses_a_picture_for_an_item_the_outfit_does_not_have(self, tmp_path, kit):
+        outfit = kit.standin_outfit()
+        pictures = pictures_for(tmp_path, "sword", "old-hat", "cape_2", "shield")
+        with pytest.raises(ValidationError) as caught:
+            BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path / "out", outfit=outfit, item_pictures=pictures)
+        assert "shield" in str(caught.value)
+
+    def test_request_refuses_pictures_without_an_outfit(self, tmp_path):
+        with pytest.raises(ValidationError):
+            BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path / "out", item_pictures=pictures_for(tmp_path, "sword"))
+
+    def test_request_refuses_an_outfit_without_pictures(self, tmp_path, kit):
+        with pytest.raises(ValidationError):
+            BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path / "out", outfit=kit.make_outfit("sword"))
+
+    def test_request_matches_item_ids_letter_for_letter(self, tmp_path, kit):
+        with pytest.raises(ValidationError):
+            BuildRequest(
+                sketch=tmp_path / "s.png", out_dir=tmp_path / "out",
+                outfit=kit.make_outfit("sword"), item_pictures=pictures_for(tmp_path, "Sword"),
+            )
+
+    def test_request_an_emptied_outfit_needs_no_pictures(self, tmp_path):
+        request = BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path / "out", outfit=Outfit(revision=6))
+        assert request.outfit.items == () and request.item_pictures == {}
+
+    @pytest.mark.parametrize(
+        "not_an_outfit",
+        [None, "sword", 7, ["sword"], {"items": [{"id": "sword"}, {"id": "sword"}]}, {"items": [{"id": "has space"}]},
+         {"items": [{"id": f"item{k}"} for k in range(13)]}, {"itmes": []}],
+        ids=["none", "text", "number", "list", "same-id-twice", "unusable-id", "13-items", "misspelt-field"],
+    )
+    def test_request_refuses_what_is_not_an_outfit(self, tmp_path, not_an_outfit):
+        ids = []
+        if isinstance(not_an_outfit, dict):
+            ids = list(dict.fromkeys(item["id"] for item in not_an_outfit.get("items", [])))
+        with pytest.raises(ValidationError):
+            BuildRequest(
+                sketch=tmp_path / "s.png", out_dir=tmp_path / "out",
+                outfit=not_an_outfit, item_pictures=pictures_for(tmp_path, *ids),
+            )
+
+    @pytest.mark.parametrize("not_pictures", [None, "sword.png", ["sword.png"], 7], ids=["none", "text", "list", "number"])
+    def test_request_refuses_item_pictures_that_are_not_a_table(self, tmp_path, kit, not_pictures):
+        with pytest.raises(ValidationError):
+            BuildRequest(
+                sketch=tmp_path / "s.png", out_dir=tmp_path / "out",
+                outfit=kit.make_outfit("sword"), item_pictures=not_pictures,
+            )
+
+
+# ==========================================================================
+# build_piece - L9 a piece that wears items
+# ==========================================================================
+ITEM_STEPS = ["item_layers", "analyze_layers", "dress"]
+ITEM_ROUTE = ["analyze", "build_prompt", "interpret", *ITEM_STEPS, "build_shape", "export"]
+
+
+class TestItemsOrder:
+    def test_L9_order_of_all_ten_functions_each_called_once(self, world, make_dressed_request, tmp_path):
+        world.blender_found = tmp_path / "blender-program"
+        report = build_piece(make_dressed_request(blender=BlenderMode.AUTO), world.deps())
+        assert isinstance(report, BuildReport)
+        assert world.names() == [*ITEM_ROUTE, "find_blender", "finish_in_blender"]
+
+    def test_L9_order_without_blender(self, world, make_dressed_request):
+        build_piece(make_dressed_request(blender=BlenderMode.OFF), world.deps())
+        assert world.names() == ITEM_ROUTE
+
+    def test_L9_order_with_a_recipe_file_skips_interpret_only(self, world, make_dressed_request, tmp_path, kit):
+        recipe_file = write_recipe(tmp_path / "saved.json", kit.standin_recipe())
+        build_piece(make_dressed_request(recipe_file=recipe_file), world.deps())
+        assert world.names() == [name for name in ITEM_ROUTE if name != "interpret"]
+
+    def test_L9_the_piece_is_read_and_interpreted_on_its_own_first(self, world, make_dressed_request, kit):
+        options = SketchOptions(work_size=48, max_colors=5, close_gaps_px=1)
+        request = make_dressed_request(description="a knight in a hurry", sketch_options=options)
+        build_piece(request, world.deps())
+        call = world.call("analyze")
+        assert Path(os.fspath(call.args["source"])) == request.sketch
+        assert call.args["options"] == options
+        # the question and the recipe are about the piece's OWN drawing, not the stacked one
+        for name in ("build_prompt", "interpret"):
+            assert kit.same_analysis(world.call(name).args["analysis"], world.analysis), name
+            assert world.call(name).args["description"] == "a knight in a hurry"
+        assert world.call("build_prompt").args["include_image"] is True
+        assert world.call("interpret").args["model"] == request.model
+
+    def test_L9_item_layers_gets_the_outfit_and_the_pictures(self, world, make_dressed_request):
+        request = make_dressed_request()
+        build_piece(request, world.deps())
+        call = world.call("item_layers")
+        assert call.args["outfit"] == request.outfit
+        pictures = call.args["pictures"]
+        assert isinstance(pictures, Mapping)
+        assert {item_id: Path(os.fspath(path)) for item_id, path in pictures.items()} == request.item_pictures
+
+    def test_L9_analyze_layers_gets_the_sketch_what_item_layers_answered_and_the_options(self, world, make_dressed_request):
+        options = SketchOptions(work_size=48, max_colors=5, close_gaps_px=1)
+        request = make_dressed_request(sketch_options=options)
+        build_piece(request, world.deps())
+        call = world.call("analyze_layers")
+        assert Path(os.fspath(call.args["base"])) == request.sketch
+        assert isinstance(call.args["extras"], (list, tuple))
+        assert tuple(call.args["extras"]) == world.extras, "analyze_layers must get exactly what item_layers answered"
+        assert call.args["options"] == options
+
+    def test_L9_analyze_layers_gets_the_default_sketch_options(self, world, make_dressed_request):
+        request = make_dressed_request()
+        build_piece(request, world.deps())
+        assert world.call("analyze_layers").args["options"] == request.sketch_options == SketchOptions()
+
+    def test_L9_dress_gets_the_base_recipe_the_outfit_and_the_stacked_drawing(self, world, make_dressed_request, kit):
+        request = make_dressed_request()
+        build_piece(request, world.deps())
+        call = world.call("dress")
+        assert call.args["recipe"] == world.recipe, "dress must get the piece's own recipe"
+        assert call.args["outfit"] == request.outfit
+        assert kit.same_analysis(call.args["analysis"], world.stacked_analysis)
+        assert not kit.same_analysis(call.args["analysis"], world.analysis)
+
+    def test_L9_build_shape_gets_the_stacked_drawing_and_the_dressed_recipe(self, world, make_dressed_request, kit):
+        report = build_piece(make_dressed_request(), world.deps())
+        call = world.call("build_shape")
+        assert kit.same_analysis(call.args["analysis"], world.stacked_analysis)
+        assert not kit.same_analysis(call.args["analysis"], world.analysis)
+        assert call.args["recipe"] == world.dressed.recipe == kit.standin_dressed(world.recipe)
+        assert call.args["recipe"] != world.recipe
+        assert report.recipe == call.args["recipe"]
+
+    def test_L9_the_overrides_go_into_the_base_recipe_before_it_is_dressed(self, world, make_dressed_request, kit):
+        request = make_dressed_request(height_mm=64.0, mesh_step=5)
+        report = build_piece(request, world.deps())
+        base = world.call("dress").args["recipe"]
+        assert base == with_tuning(world.recipe, height_mm=64.0, mesh_step=5)
+        # ... and what dress makes of it is used as it is (the stand-in makes the piece
+        # half as tall again, as the real one does for a piece that carries something tall)
+        assert report.recipe == kit.standin_dressed(base)
+        assert report.recipe.tuning.height_mm == 96.0
+        assert report.recipe.tuning.mesh_step == 5
+        kit.check_report(report, request, world)
+
+    def test_L9_a_recipe_file_is_the_pieces_own_recipe(self, world, make_dressed_request, tmp_path, kit):
+        saved = with_tuning(kit.standin_recipe().model_copy(update={"subject": "saved by hand"}), height_mm=77.0)
+        request = make_dressed_request(recipe_file=write_recipe(tmp_path / "base_recipe.json", saved))
+        report = build_piece(request, world.deps())
+        assert not world.ran("interpret")
+        assert world.call("dress").args["recipe"] == saved
+        assert report.recipe_origin is RecipeOrigin.FILE
+        assert report.recipe == kit.standin_dressed(saved)
+        kit.check_report(report, request, world)
+
+    def test_L9_export_and_blender_get_the_dressed_piece(self, world, make_dressed_request, tmp_path, kit):
+        world.blender_found = tmp_path / "blender-program"
+        request = make_dressed_request(blender=BlenderMode.AUTO)
+        report = build_piece(request, world.deps())
+        assert kit.same_mesh(world.call("export").args["mesh"], world.mesh)
+        assert kit.same_mesh(world.call("finish_in_blender").args["mesh"], world.mesh)
+        assert world.call("export").args["options"].title == "stand-in dragon"
+        kit.check_report(report, request, world, blender_ran=True)
+
+    def test_L9_an_outfit_whose_items_are_all_put_away_still_takes_the_item_steps(self, world, make_request, tmp_path, kit):
+        outfit = Outfit(revision=3, items=(Item(id="sword", hidden=True), Item(id="hat", hidden=True)))
+        request = make_request(outfit=outfit, item_pictures=pictures_for(tmp_path, "sword", "hat"))
+        report = build_piece(request, world.deps())
+        assert world.names() == ITEM_ROUTE
+        kit.check_report(report, request, world)
+        assert Outfit.model_validate_json((request.out_dir / OUTFIT_FILE).read_bytes()) == outfit
+
+
+class TestItemsFiles:
+    def test_L9_the_two_file_names(self):
+        assert BASE_RECIPE_FILE == "base_recipe.json"
+        assert OUTFIT_FILE == "outfit.json"
+
+    def test_L9_recipe_json_holds_the_dressed_recipe_and_base_recipe_json_the_pieces_own(self, world, make_dressed_request, kit):
+        request = make_dressed_request()
+        report = build_piece(request, world.deps())
+        dressed = Recipe.model_validate_json((request.out_dir / RECIPE_FILE).read_bytes())
+        base = Recipe.model_validate_json((request.out_dir / BASE_RECIPE_FILE).read_bytes())
+        assert dressed == report.recipe == kit.standin_dressed(world.recipe)
+        assert base == world.recipe
+        assert base != dressed
+
+    def test_L9_outfit_json_reads_back_to_an_equal_outfit(self, world, make_dressed_request, kit):
+        request = make_dressed_request()
+        build_piece(request, world.deps())
+        read_back = Outfit.model_validate_json(kit.read_text(request.out_dir / OUTFIT_FILE))
+        assert read_back == request.outfit == kit.standin_outfit()
+        assert [item.id for item in read_back.items] == ["sword", "old-hat", "cape_2"]
+        assert read_back.item("old-hat").hidden is True, "an item that is put away stays in the outfit"
+        assert read_back.revision == 7
+
+    def test_L9_files_lists_base_recipe_and_outfit(self, world, make_dressed_request, kit):
+        request = make_dressed_request()
+        report = build_piece(request, world.deps())
+        assert kit.same_path(report.files["base_recipe"], request.out_dir / BASE_RECIPE_FILE)
+        assert kit.same_path(report.files["outfit"], request.out_dir / OUTFIT_FILE)
+        for key in ("base_recipe", "outfit", "recipe"):
+            assert Path(report.files[key]).is_absolute() and Path(report.files[key]).is_file(), key
+        assert set(report.files) == set(world.exported) | OWN_KEYS | {"response", "base_recipe", "outfit"}
+
+    def test_L9_the_report_carries_the_requests_outfit(self, world, make_dressed_request, kit):
+        request = make_dressed_request()
+        report = build_piece(request, world.deps())
+        assert report.outfit == request.outfit
+        data = json.loads(kit.read_text(request.out_dir / REPORT_FILE))
+        assert Outfit.model_validate(data["outfit"]) == request.outfit
+        assert Recipe.model_validate(data["recipe"]) == report.recipe
+        assert {"base_recipe", "outfit"} <= set(data["files"])
+
+    @pytest.mark.parametrize("route", ["interpreted", "recipe-file", "overrides", "blender", "blender-missing", "plain-mesh"])
+    def test_L9_everything_the_report_promises_for_a_dressed_piece(self, world, make_dressed_request, tmp_path, kit, route):
+        settings = {}
+        blender_ran = False
+        if route == "recipe-file":
+            settings["recipe_file"] = write_recipe(tmp_path / "saved.json", kit.standin_recipe())
+        elif route == "overrides":
+            settings.update(height_mm=120.0, mesh_step=1, sprite_frames=0, formats=("stl",))
+        elif route == "blender":
+            world.blender_found = tmp_path / "blender-program"
+            settings["blender"] = BlenderMode.REQUIRE
+            blender_ran = True
+        elif route == "blender-missing":
+            settings["blender"] = BlenderMode.AUTO
+        elif route == "plain-mesh":
+            world.use_mesh(kit.plain_mesh())
+        request = make_dressed_request(**settings)
+        report = build_piece(request, world.deps())
+        kit.check_report(report, request, world, blender_ran=blender_ran)
+
+    def test_L9_whatever_dress_answers_is_what_is_built_saved_and_reported(self, world, make_dressed_request, kit):
+        other = Recipe(
+            subject="dressed by the stand-in", style=Style.TOKEN, thickness=Thickness.ROUND, base=BaseShape.NONE,
+            parts=(Part(name="cape_2", regions=(4,), build=Build.INFLATE, thickness=Thickness.FLAT, layer=Layer.BACK),),
+            tuning=Tuning(height_mm=123.5, mesh_step=7),
+        )
+        world.dress_result = DressResult(recipe=other, warnings=("ITEMS-WARN-9 the hat covers the head",))
+        request = make_dressed_request(height_mm=64.0)
+        report = build_piece(request, world.deps())
+        assert world.call("build_shape").args["recipe"] == other
+        assert report.recipe == other
+        assert Recipe.model_validate_json((request.out_dir / RECIPE_FILE).read_bytes()) == other
+        base = Recipe.model_validate_json((request.out_dir / BASE_RECIPE_FILE).read_bytes())
+        assert base == with_tuning(world.recipe, height_mm=64.0)
+        assert any(w.startswith("items:") and "ITEMS-WARN-9 the hat covers the head" in w for w in report.warnings)
+
+    def test_L9_nothing_is_written_outside_out_dir_and_the_pictures_are_left_alone(
+        self, world, make_dressed_request, item_files, tmp_path, kit, monkeypatch
+    ):
+        (tmp_path / "current").mkdir()
+        monkeypatch.chdir(tmp_path / "current")
+        request = make_dressed_request()
+        originals = {item_id: path.read_bytes() for item_id, path in item_files.items()}
+        before = kit.tree(tmp_path, skip=request.out_dir)
+        build_piece(request, world.deps())
+        assert kit.tree(tmp_path, skip=request.out_dir) == before
+        assert {item_id: path.read_bytes() for item_id, path in item_files.items()} == originals
+
+    def test_L9_base_recipe_json_builds_the_same_piece_again_with_other_items_without_a_model(
+        self, world, make_request, make_dressed_request, item_files, kit
+    ):
+        first = make_dressed_request(height_mm=64.0)
+        build_piece(first, world.deps())
+        base = world.call("dress").args["recipe"]
+        saved = first.out_dir / BASE_RECIPE_FILE
+
+        # the same piece with something else on ...
+        second_world = kit.World()
+        second = make_request(
+            recipe_file=saved, outfit=kit.make_outfit("shield"), item_pictures={"shield": item_files["sword"]}
+        )
+        report = build_piece(second, second_world.deps())
+        assert not second_world.ran("interpret"), "no model may be asked when the piece's own recipe is given"
+        assert second_world.call("dress").args["recipe"] == base
+        assert report.recipe_origin is RecipeOrigin.FILE
+        assert Recipe.model_validate_json((second.out_dir / BASE_RECIPE_FILE).read_bytes()) == base
+        kit.check_report(report, second, second_world)
+
+        # ... and with nothing on: the plain piece
+        third_world = kit.World()
+        third = make_request(recipe_file=saved)
+        plain = build_piece(third, third_world.deps())
+        assert plain.recipe == base
+        assert third_world.names() == ["analyze", "build_prompt", "build_shape", "export"]
+        kit.check_report(plain, third, third_world)
+
+
+class TestItemsWarningsAndTimings:
+    def test_L9_the_stacked_drawings_warnings_are_sketch_warnings_and_those_of_dress_items_warnings(
+        self, world, make_dressed_request
+    ):
+        report = build_piece(make_dressed_request(), world.deps())
+        for stage, text in [
+            ("sketch", "SKETCH-WARN-1 the paper is grey"),
+            ("sketch", "SKETCH-WARN-2 very small picture"),
+            ("interpret", "INTERPRET-WARN-1 the field 'base' was not usable"),
+            ("sketch", "STACK-WARN-1 item 2 has nothing to show"),
+            ("sketch", "STACK-WARN-2 the sword is very small"),
+            ("items", "ITEMS-WARN-1 nothing of 'cape_2' is visible"),
+            ("shape", "SHAPE-WARN-1 a part was too thin"),
+            ("export", "EXPORT-WARN-1 the preview is small"),
+        ]:
+            assert any(w.startswith(stage + ":") and text in w for w in report.warnings), (stage, text, report.warnings)
+        assert all(w.startswith("items:") for w in report.warnings if "ITEMS-WARN" in w)
+        assert all(w.startswith("sketch:") for w in report.warnings if "STACK-WARN" in w)
+
+    def test_L9_warnings_come_in_the_order_the_steps_ran(self, world, make_dressed_request, kit):
+        world.blender_found = None
+        request = make_dressed_request(blender=BlenderMode.AUTO)
+        report = build_piece(request, world.deps())
+        kit.check_warnings(report, world)
+
+        def place(text: str) -> int:
+            found = [index for index, warning in enumerate(report.warnings) if text in warning]
+            assert len(found) == 1, f"{text!r} is reported {len(found)} times"
+            return found[0]
+
+        steps = [place(text) for text in ("SKETCH-WARN-2", "STACK-WARN-1", "ITEMS-WARN-1", "SHAPE-WARN-1", "EXPORT-WARN-1")]
+        assert steps == sorted(steps), report.warnings
+        assert place("INTERPRET-WARN-1") < place("ITEMS-WARN-1")
+        assert place("SKETCH-WARN-1") < place("INTERPRET-WARN-1")
+        assert report.warnings[-1].startswith("blender:")
+
+    def test_L9_every_warning_of_dress_is_passed_on(self, world, make_dressed_request):
+        world.dress_warnings = ("ITEMS-WARN-A the sword is hidden behind the shield", "ITEMS-WARN-B", "ITEMS-WARN-C a part was dropped")
+        report = build_piece(make_dressed_request(), world.deps())
+        for text in world.dress_warnings:
+            assert any(w.startswith("items:") and text in w for w in report.warnings), text
+
+    def test_L9_timings_has_items(self, world, make_dressed_request, kit):
+        report = build_piece(make_dressed_request(), world.deps())
+        assert {"sketch", "interpret", "items", "shape", "export", "total"} <= set(report.timings_s)
+        kit.check_timings(report, world, blender_ran=False)
+
+    def test_L9_the_time_of_the_item_steps_is_booked_as_items(self, world, make_dressed_request):
+        world.delay_in["analyze_layers"] = 0.35
+        world.delay_in["dress"] = 0.35
+        report = build_piece(make_dressed_request(), world.deps())
+        assert report.timings_s["items"] >= 0.6
+        assert report.timings_s["total"] >= 0.6
+        assert report.timings_s["shape"] < 0.5, "the pause in the item steps was booked on the shape stage"
+        assert report.timings_s["interpret"] < 0.5, "the pause in the item steps was booked on the interpret stage"
+        assert report.timings_s["total"] < 30.0
+
+
+class TestItemsErrors:
+    @pytest.mark.parametrize(
+        "stage, error_type",
+        [
+            ("item_layers", ItemsInputError),
+            ("analyze_layers", SketchInputError),
+            ("analyze_layers", SketchEmptyError),
+            ("dress", ItemsInputError),
+            ("build_shape", ShapeEmptyError),
+        ],
+        ids=lambda value: value if isinstance(value, str) else value.__name__,
+    )
+    def test_L9_errors_of_the_item_steps_pass_through_unchanged(self, world, make_dressed_request, stage, error_type):
+        trouble = error_type(f"STANDIN-TROUBLE in {stage}")
+        world.raise_in[stage] = trouble
+        with pytest.raises(error_type) as caught:
+            build_piece(make_dressed_request(), world.deps())
+        assert caught.value is trouble
+        assert type(caught.value) is error_type
+        assert isinstance(caught.value, Sketch2PieceError)
+        assert world.names() == ITEM_ROUTE[: ITEM_ROUTE.index(stage) + 1], "no later step may run after a step failed"
+
+    def test_L9_an_override_that_does_not_fit_the_recipe_is_refused(self, world, make_dressed_request):
+        # the stand-in recipe has a 3 mm stand: a 5 mm piece cannot carry it
+        with pytest.raises(PipelineInputError):
+            build_piece(make_dressed_request(height_mm=5.0), world.deps())
+        assert not world.ran("build_shape")
+
+    def test_L9_a_bad_recipe_file_is_refused(self, world, make_dressed_request, tmp_path):
+        recipe_file = tmp_path / "broken.json"
+        recipe_file.write_text('{"style": "balloon"}', encoding="utf-8")
+        with pytest.raises(PipelineInputError) as caught:
+            build_piece(make_dressed_request(recipe_file=recipe_file), world.deps())
+        assert "style" in str(caught.value)
+        assert not world.ran("dress") and not world.ran("build_shape")
+
+
+class TestNoItems:
+    @pytest.mark.parametrize("route", ["interpreted", "recipe-file", "blender"])
+    def test_L9_without_items_the_three_item_functions_are_never_called(self, world, make_request, tmp_path, kit, route):
+        settings = {}
+        expected = ["analyze", "build_prompt", "interpret", "build_shape", "export"]
+        if route == "recipe-file":
+            settings["recipe_file"] = write_recipe(tmp_path / "saved.json", kit.standin_recipe())
+            expected.remove("interpret")
+        elif route == "blender":
+            world.blender_found = tmp_path / "blender-program"
+            settings["blender"] = BlenderMode.AUTO
+            expected += ["find_blender", "finish_in_blender"]
+        request = make_request(**settings)
+        report = build_piece(request, world.deps())
+        assert world.names() == expected
+        for name in ITEM_STEPS:
+            assert not world.ran(name), name
+        kit.check_report(report, request, world, blender_ran=route == "blender")
+
+    def test_L9_without_items_nothing_differs_from_before(self, world, make_request, kit):
+        request = make_request()
+        report = build_piece(request, world.deps())
+        assert set(report.files) == set(world.exported) | OWN_KEYS | {"response"}
+        assert "base_recipe" not in report.files and "outfit" not in report.files
+        assert not (request.out_dir / BASE_RECIPE_FILE).exists(), "base_recipe.json is only for a piece with items"
+        assert not (request.out_dir / OUTFIT_FILE).exists(), "outfit.json is only for a piece with items"
+        assert report.outfit.items == ()
+        assert not any(w.startswith("items:") for w in report.warnings)
+        assert report.recipe == world.recipe
+        assert kit.same_analysis(world.call("build_shape").args["analysis"], world.analysis)
+
+    def test_L9_an_outfit_that_was_emptied_again_is_a_plain_piece(self, world, make_request, kit):
+        request = make_request(outfit=Outfit(revision=4))
+        report = build_piece(request, world.deps())
+        assert world.names() == ["analyze", "build_prompt", "interpret", "build_shape", "export"]
+        assert report.outfit.items == ()
+        kit.check_report(report, request, world)
+
+    def test_deps_the_three_item_functions_default_to_none(self, world):
+        seven = world.deps(item_functions=False)
+        assert seven.analyze_layers is None and seven.item_layers is None and seven.dress is None
+        ten = world.deps()
+        assert callable(ten.analyze_layers) and callable(ten.item_layers) and callable(ten.dress)
+
+    def test_L9_without_items_seven_functions_are_enough(self, world, make_request, kit):
+        request = make_request()
+        report = build_piece(request, world.deps(item_functions=False))
+        assert world.names() == ["analyze", "build_prompt", "interpret", "build_shape", "export"]
+        kit.check_report(report, request, world)
+
+    def test_L9_item_functions_left_at_none_are_the_real_ones(self, world, make_request, item_files):
+        """Deps: "None = the real function".  The seven other functions are
+        stand-ins; the item drawings are read by the real sketch module and
+        the recipe is dressed by the real items module."""
+        outfit = Outfit(items=(Item(id="sword", placement=Placement.BESIDE), Item(id="old-hat", hidden=True)))
+        request = make_request(
+            outfit=outfit,
+            item_pictures={"sword": item_files["sword"], "old-hat": item_files["old-hat"]},
+            sketch_options=SketchOptions(work_size=64),
+        )
+        report = build_piece(request, world.deps(item_functions=False))
+        assert world.names() == ["analyze", "build_prompt", "interpret", "build_shape", "export"]
+        call = world.call("build_shape")
+        stacked = call.args["analysis"]
+        assert isinstance(stacked, SketchAnalysis)
+        assert len(stacked.layer_boxes) == 2, "the stacked drawing is the piece and the one item that is shown"
+        of_the_sword = {region.id for region in stacked.regions if region.layer == 1}
+        assert of_the_sword, "nothing of the sword is in the stacked drawing"
+        sword = [part for part in call.args["recipe"].parts if part.name == "sword"]
+        assert len(sword) == 1, "the real dress adds one part for the sword"
+        assert sword[0].layer is Layer.MIDDLE and set(sword[0].regions) == of_the_sword
+        assert report.recipe == call.args["recipe"]
+        assert Recipe.model_validate_json((request.out_dir / BASE_RECIPE_FILE).read_bytes()) == world.recipe
+        assert Outfit.model_validate_json((request.out_dir / OUTFIT_FILE).read_bytes()) == outfit
+        assert report.outfit == outfit
+
+
+# ==========================================================================
+# build_piece / write_prompt - L1 how much the model is asked
+# ==========================================================================
+def asking(questions) -> ModelConfig:
+    return ModelConfig(questions=questions)
+
+
+class TestQuestions:
+    @pytest.mark.parametrize("function", [build_piece, write_prompt], ids=["build_piece", "write_prompt"])
+    @pytest.mark.parametrize("model", [None, "full", Questions.FULL], ids=["default", "text", "member"])
+    def test_L1_with_full_questions_build_prompt_gets_exactly_three_arguments(self, world, make_request, function, model):
+        settings = {} if model is None else {"model": asking(model)}
+        function(make_request(description="a tiny blue robot", **settings), world.deps())
+        call = world.call("build_prompt")
+        assert call.args["questions_given"] is False, "no fourth argument when the questions are FULL"
+        assert call.args["description"] == "a tiny blue robot"
+        assert call.args["include_image"] is True
+
+    @pytest.mark.parametrize("function", [build_piece, write_prompt], ids=["build_piece", "write_prompt"])
+    @pytest.mark.parametrize("model", ["basic", Questions.BASIC], ids=["text", "member"])
+    def test_L1_basic_questions_are_handed_to_build_prompt_as_a_fourth_argument(
+        self, world, make_request, kit, function, model
+    ):
+        function(make_request(description="a tiny blue robot", model=asking(model)), world.deps())
+        call = world.call("build_prompt")
+        assert call.args["questions_given"] is True, "the model's questions must be handed to build_prompt"
+        assert call.args["questions"] == Questions.BASIC
+        assert call.args["surplus"] is False, "build_prompt takes four arguments at most"
+        assert call.args["description"] == "a tiny blue robot"
+        assert kit.same_analysis(call.args["analysis"], world.analysis)
+        assert call.args["include_image"] is True
+
+    def test_L1_prompt_txt_shows_the_question_that_is_really_asked(self, world, make_request, kit):
+        request = make_request(description="a tiny blue robot", model=asking("basic"))
+        report = build_piece(request, world.deps())
+        assert kit.contains_text(request.out_dir / PROMPT_FILE, "SYSTEM-TEXT-BASIC Answer three questions with JSON only.")
+        assert kit.contains_text(request.out_dir / PROMPT_FILE, "USER-TEXT-BASIC The user typed: [a tiny blue robot]")
+        assert not kit.contains_text(request.out_dir / PROMPT_FILE, "1: red, in the middle, large, fill")
+        assert json.loads(kit.read_text(request.out_dir / SCHEMA_FILE)).get("x-basic") is True
+        kit.check_report(report, request, world)
+
+    def test_L1_write_prompt_writes_the_short_question(self, world, make_request, kit):
+        request = make_request(description="a tiny blue robot", model=asking("basic"))
+        report = write_prompt(request, world.deps())
+        assert world.names() == ["analyze", "build_prompt"]
+        kit.check_prompt_report(report, request, world)
+        assert report.prompt.user.startswith("USER-TEXT-BASIC")
+
+    def test_L1_interpret_gets_the_whole_model_setting_questions_included(self, world, make_request, tmp_path):
+        reply = tmp_path / "reply.txt"
+        reply.write_text('{"style": "token"}', encoding="utf-8")
+        model = ModelConfig(kind="file", response_file=reply, questions="basic")
+        build_piece(make_request(model=model), world.deps())
+        assert world.call("interpret").args["model"] == model
+        assert world.call("interpret").args["model"].questions is Questions.BASIC
+        assert world.call("build_prompt").args["questions"] == Questions.BASIC
+
+    def test_L1_basic_questions_for_a_piece_with_items(self, world, make_dressed_request, kit):
+        request = make_dressed_request(model=asking("basic"))
+        report = build_piece(request, world.deps())
+        call = world.call("build_prompt")
+        assert call.args["questions_given"] is True and call.args["questions"] == Questions.BASIC
+        assert kit.same_analysis(call.args["analysis"], world.analysis)
+        kit.check_report(report, request, world)
+
+    def test_L1_no_fourth_argument_when_a_recipe_file_is_used_with_full_questions(self, world, make_request, tmp_path, kit):
+        request = make_request(recipe_file=write_recipe(tmp_path / "saved.json", kit.standin_recipe()))
+        build_piece(request, world.deps())
+        assert world.call("build_prompt").args["questions_given"] is False
+
+
+class TestWritePromptWithItems:
+    def test_write_prompt_ignores_an_outfit(self, world, make_dressed_request, kit):
+        request = make_dressed_request(description="a knight in a hurry")
+        report = write_prompt(request, world.deps())
+        assert world.names() == ["analyze", "build_prompt"]
+        for name in ITEM_STEPS:
+            assert not world.ran(name), name
+        assert kit.same_analysis(world.call("build_prompt").args["analysis"], world.analysis)
+        kit.check_prompt_report(report, request, world)
+        names = [path.name for path in request.out_dir.iterdir()]
+        assert OUTFIT_FILE not in names and BASE_RECIPE_FILE not in names and RECIPE_FILE not in names, names
+
+    def test_write_prompt_with_an_outfit_writes_what_it_writes_without_one(self, world, make_request, make_dressed_request, kit):
+        dressed = make_dressed_request(description="the same words")
+        plain = make_request(description="the same words")
+        write_prompt(dressed, world.deps())
+        write_prompt(plain, kit.World().deps())
+        for name in (PROMPT_FILE, REGIONS_FILE, SCHEMA_FILE):
+            assert (dressed.out_dir / name).read_bytes() == (plain.out_dir / name).read_bytes(), name
+
+    def test_write_prompt_needs_no_item_functions(self, world, make_dressed_request, kit):
+        request = make_dressed_request()
+        report = write_prompt(request, world.deps(item_functions=False))
+        assert world.names() == ["analyze", "build_prompt"]
+        kit.check_prompt_report(report, request, world)
+
+
+# ==========================================================================
 # main - the command line (real runs, kept small)
 # ==========================================================================
 def finished(run, code: int) -> None:
@@ -1830,3 +2434,412 @@ class TestMainBlender:
         report = kit.load_report(out)
         assert report["blender_used"] is False
         assert any(w.startswith("blender:") for w in report["warnings"]), report["warnings"]
+
+
+# ==========================================================================
+# main - items on the command line (revision 3; real runs, kept small)
+# ==========================================================================
+def item_spec(picture, **settings) -> str:
+    """``sword.png,placement=beside,x=0.85`` - one value for ``--item``."""
+    return ",".join([str(picture), *(f"{key}={value}" for key, value in settings.items())])
+
+
+def item_build(sketch, out, *specs, extra=()) -> list[str]:
+    """The argument list of a small, quick build of a piece with items."""
+    argv = build(sketch, out, "--blender", "off", "--formats", "glb", *extra, work_size="48")
+    for spec in specs:
+        argv += ["--item", spec]
+    return argv
+
+
+def load_outfit(out) -> Outfit:
+    return Outfit.model_validate_json((Path(out) / OUTFIT_FILE).read_bytes())
+
+
+def load_recipe(path) -> Recipe:
+    return Recipe.model_validate_json(Path(path).read_bytes())
+
+
+ITEM_BUILD_KEYS = {"glb", "preview", "viewer", "recipe", "regions", "prompt", "schema", "report", "base_recipe", "outfit"}
+
+
+class TestMainItems:
+    def test_main_build_help_names_item_and_questions(self, kit):
+        run = kit.run_cli(["build", "--help"])
+        finished(run, 0)
+        text = run.out + run.err
+        for option in ("--item", "--questions"):
+            assert option in text, f"{option} is missing from the help of 'build'"
+
+    def test_main_item_puts_the_item_on_the_piece(self, kit, sketch_file, item_files, tmp_path):
+        out = tmp_path / "o"
+        run = kit.run_cli(item_build(sketch_file, out, str(item_files["sword"])))
+        finished(run, 0)
+        report = kit.load_report(out)
+        assert set(report["files"]) == ITEM_BUILD_KEYS
+        for key, name in (("base_recipe", BASE_RECIPE_FILE), ("outfit", OUTFIT_FILE)):
+            assert kit.same_path(report["files"][key], out / name)
+            assert (out / name).stat().st_size > 0, name
+        # what it wears: one item, named after its file, every setting at its default
+        outfit = load_outfit(out)
+        assert outfit.items == (Item(id="sword"),)
+        assert Outfit.model_validate(report["outfit"]) == outfit
+        # recipe.json builds the piece with the sword, base_recipe.json the piece on its own
+        dressed, base = load_recipe(out / RECIPE_FILE), load_recipe(out / BASE_RECIPE_FILE)
+        assert Recipe.model_validate(report["recipe"]) == dressed
+        assert [part.name for part in dressed.parts].count("sword") == 1, "the sword must be built as a part of its own"
+        assert all(part.name != "sword" for part in base.parts)
+        assert "items" in report["timings_s"]
+        assert report["stats"]["watertight"] is True
+        assert (out / "little_figure.glb").stat().st_size > 0
+
+    def test_main_item_settings_reach_the_outfit(self, kit, sketch_file, item_files, tmp_path):
+        out = tmp_path / "o"
+        spec = item_spec(item_files["sword"], placement="beside", x="0.85", y="0.45", scale="0.5", rotate="30")
+        finished(kit.run_cli(item_build(sketch_file, out, spec)), 0)
+        assert load_outfit(out).items == (
+            Item(id="sword", placement=Placement.BESIDE, x=0.85, y=0.45, scale=0.5, rotate_deg=30.0),
+        )
+
+    @pytest.mark.parametrize(
+        "settings, expected",
+        [
+            ({"id": "blade"}, Item(id="blade")),
+            ({"id": "Blade-2_b"}, Item(id="Blade-2_b")),
+            ({"placement": "front"}, Item(id="sword", placement=Placement.FRONT)),
+            ({"placement": "behind"}, Item(id="sword", placement=Placement.BEHIND)),
+            ({"placement": "painted"}, Item(id="sword", placement=Placement.PAINTED)),
+            ({"placement": "erase"}, Item(id="sword", placement=Placement.ERASE)),
+            ({"flip": "true"}, Item(id="sword", flip=True)),
+            ({"flip": "false"}, Item(id="sword", flip=False)),
+            ({"hidden": "true"}, Item(id="sword", hidden=True)),
+            ({"hidden": "false"}, Item(id="sword", hidden=False)),
+            ({"thickness": "round"}, Item(id="sword", thickness=Thickness.ROUND)),
+            ({"thickness": "flat"}, Item(id="sword", thickness=Thickness.FLAT)),
+            ({"rotate": "-90"}, Item(id="sword", rotate_deg=-90.0)),
+            ({"x": "0.25", "y": "0.75", "scale": "0.3"}, Item(id="sword", x=0.25, y=0.75, scale=0.3)),
+            (
+                {"id": "all-of-it", "placement": "beside", "x": "0.6", "y": "0.4", "scale": "0.8", "rotate": "12.5",
+                 "flip": "true", "thickness": "normal", "hidden": "false"},
+                Item(id="all-of-it", placement=Placement.BESIDE, x=0.6, y=0.4, scale=0.8, rotate_deg=12.5, flip=True,
+                     thickness=Thickness.NORMAL, hidden=False),
+            ),
+        ],
+        ids=lambda value: ",".join(f"{k}={v}" for k, v in value.items()) if isinstance(value, dict) else "item",
+    )
+    def test_main_item_each_setting(self, kit, sketch_file, item_files, tmp_path, settings, expected):
+        out = tmp_path / "o"
+        run = kit.run_cli(item_build(sketch_file, out, item_spec(item_files["sword"], **settings)))
+        finished(run, 0)
+        assert load_outfit(out).items == (expected,)
+
+    @pytest.mark.parametrize(
+        "settings, expected",
+        [
+            ({"x": "2", "y": "-1", "scale": "0.05", "rotate": "360"}, dict(x=2.0, y=-1.0, scale=0.05, rotate_deg=360.0)),
+            ({"x": "-1", "y": "2", "scale": "4", "rotate": "-360"}, dict(x=-1.0, y=2.0, scale=4.0, rotate_deg=-360.0)),
+        ],
+        ids=["one-end", "other-end"],
+    )
+    def test_main_item_settings_at_their_limits_are_accepted(self, kit, sketch_file, item_files, tmp_path, settings, expected):
+        # (the item is put away, so that only the reading of the numbers is judged
+        # here and not what a drawing that far off the canvas does to the piece)
+        out = tmp_path / "o"
+        spec = item_spec(item_files["sword"], hidden="true", **settings)
+        finished(kit.run_cli(item_build(sketch_file, out, spec)), 0)
+        assert load_outfit(out).items == (Item(id="sword", hidden=True, **expected),)
+
+    def test_main_several_items_are_worn_in_the_order_given(self, kit, sketch_file, item_files, tmp_path):
+        out = tmp_path / "o"
+        run = kit.run_cli(item_build(
+            sketch_file, out,
+            item_spec(item_files["cape_2"], placement="behind"),
+            str(item_files["sword"]),
+            item_spec(item_files["old-hat"], placement="beside"),
+        ))
+        finished(run, 0)
+        outfit = load_outfit(out)
+        # the default ids are the file names "cape (2)", "sword" and "old hat", cleaned like --name
+        assert [item.id for item in outfit.items] == ["cape__2_", "sword", "old_hat"]
+        assert [item.placement for item in outfit.items] == [Placement.BEHIND, Placement.FRONT, Placement.BESIDE]
+        dressed = load_recipe(out / RECIPE_FILE)
+        names = [part.name for part in dressed.parts]
+        for item_id, layer in (("cape__2_", Layer.BACK), ("sword", Layer.FRONT), ("old_hat", Layer.MIDDLE)):
+            assert names.count(item_id) == 1, f"{item_id}: {names}"
+            assert dressed.parts[names.index(item_id)].layer is layer, item_id
+        assert names.index("cape__2_") < names.index("sword") < names.index("old_hat")
+        assert set(kit.load_report(out)["files"]) == ITEM_BUILD_KEYS
+
+    def test_main_item_default_id_is_the_cleaned_file_name_cut_to_40_characters(self, kit, sketch_file, item_files, tmp_path):
+        stem = "longsword of the northern king (a very long name) no 7"
+        picture = tmp_path / "inputs" / f"{stem}.png"
+        picture.write_bytes(item_files["sword"].read_bytes())
+        cleaned = "".join(ch if (ch.isascii() and ch.isalnum()) or ch in "-_" else "_" for ch in stem)
+        assert len(cleaned) > 40
+        out = tmp_path / "o"
+        finished(kit.run_cli(item_build(sketch_file, out, str(picture))), 0)
+        ids = [item.id for item in load_outfit(out).items]
+        assert ids == [cleaned[:40]]
+        assert len(ids[0]) == 40
+
+    def test_main_item_an_id_of_its_own_lets_one_picture_be_worn_twice(self, kit, sketch_file, item_files, tmp_path):
+        out = tmp_path / "o"
+        run = kit.run_cli(item_build(
+            sketch_file, out,
+            item_spec(item_files["sword"], id="left"),
+            item_spec(item_files["sword"], id="right", flip="true", placement="beside"),
+        ))
+        finished(run, 0)
+        assert load_outfit(out).items == (Item(id="left"), Item(id="right", flip=True, placement=Placement.BESIDE))
+
+    def test_main_item_hidden_is_kept_in_the_outfit_but_not_built(self, kit, sketch_file, item_files, tmp_path):
+        out = tmp_path / "o"
+        finished(kit.run_cli(item_build(sketch_file, out, item_spec(item_files["sword"], hidden="true"))), 0)
+        assert load_outfit(out).items == (Item(id="sword", hidden=True),)
+        dressed = load_recipe(out / RECIPE_FILE)
+        assert all(part.name != "sword" for part in dressed.parts), "an item that is put away is not built"
+        assert {"base_recipe", "outfit"} <= set(kit.load_report(out)["files"])
+
+    def test_main_item_with_nothing_drawn_is_not_an_error(self, kit, sketch_file, tmp_path):
+        nothing = kit.draw_item(tmp_path / "inputs" / "nothing.png", "blank")
+        out = tmp_path / "o"
+        finished(kit.run_cli(item_build(sketch_file, out, str(nothing))), 0)
+        report = kit.load_report(out)
+        assert [item.id for item in load_outfit(out).items] == ["nothing"]
+        assert all(part["name"] != "nothing" for part in report["recipe"]["parts"])
+        assert any(w.startswith("items:") for w in report["warnings"]), (
+            f"a warning must say that nothing of the item is visible: {report['warnings']}"
+        )
+
+    def test_main_item_with_recipe_uses_the_pieces_own_recipe(self, kit, sketch_file, item_files, tmp_path):
+        first = tmp_path / "first"
+        finished(kit.run_cli(item_build(sketch_file, first, str(item_files["sword"]), extra=("--desc", "a friendly blob"))), 0)
+        saved = json.loads(kit.read_text(first / BASE_RECIPE_FILE))
+        saved["subject"] = "edited by hand"
+        saved["tuning"]["height_mm"] = 30
+        edited = tmp_path / "edited base recipe.json"
+        edited.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+
+        # the same piece with other things on - no model is asked
+        second = tmp_path / "second"
+        run = kit.run_cli(item_build(
+            sketch_file, second, item_spec(item_files["old-hat"], placement="beside"), extra=("--recipe", str(edited))
+        ))
+        finished(run, 0)
+        report = kit.load_report(second)
+        assert report["recipe_origin"] == "file"
+        assert "response" not in report["files"]
+        assert load_recipe(second / BASE_RECIPE_FILE) == Recipe.model_validate(saved)
+        dressed = load_recipe(second / RECIPE_FILE)
+        assert dressed.subject == "edited by hand"
+        assert [part.name for part in dressed.parts].count("old_hat") == 1
+        assert all(part.name != "sword" for part in dressed.parts)
+        assert [item.id for item in load_outfit(second).items] == ["old_hat"]
+
+        # ... and with nothing on: the plain piece, with no outfit and no base recipe file
+        third = tmp_path / "third"
+        finished(kit.run_cli(build(sketch_file, third, "--blender", "off", "--formats", "glb", "--recipe", str(edited),
+                                   work_size="48")), 0)
+        report = kit.load_report(third)
+        assert set(report["files"]) == ITEM_BUILD_KEYS - {"base_recipe", "outfit"}
+        assert load_recipe(third / RECIPE_FILE) == Recipe.model_validate(saved)
+        assert not (third / OUTFIT_FILE).exists() and not (third / BASE_RECIPE_FILE).exists()
+        assert report["stats"]["size_mm"][1] == pytest.approx(30.0, rel=0.01)
+
+    def test_main_without_item_there_is_no_outfit_and_no_base_recipe(self, kit, sketch_file, tmp_path):
+        out = tmp_path / "o"
+        finished(kit.run_cli(build(sketch_file, out, "--blender", "off", "--formats", "glb")), 0)
+        report = kit.load_report(out)
+        assert "outfit" not in report["files"] and "base_recipe" not in report["files"]
+        assert not (out / OUTFIT_FILE).exists() and not (out / BASE_RECIPE_FILE).exists()
+        assert not any(w.startswith("items:") for w in report["warnings"])
+
+
+class TestMainItemsRefused:
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            "placement=above",
+            "placement=",
+            "x=far",
+            "x=5",
+            "x=nan",
+            "y=-3",
+            "scale=0",
+            "scale=9",
+            "scale=big",
+            "rotate=400",
+            "rotate=left",
+            "flip=maybe",
+            "hidden=perhaps",
+            "thickness=huge",
+            "colour=red",
+            "beside",
+            "id=has space",
+            "id=",
+            "id=" + "x" * 41,
+            "id=../up",
+            "x=0.5,frobnicate=1",
+        ],
+    )
+    def test_main_item_that_cannot_be_understood_returns_2(self, kit, sketch_file, item_files, tmp_path, settings):
+        out = tmp_path / "o"
+        run = kit.run_cli(item_build(sketch_file, out, f"{item_files['sword']},{settings}"))
+        failed_cleanly(run, 2)
+        assert not (out / "little_figure.glb").exists(), "nothing may be built from an item that cannot be understood"
+
+    @pytest.mark.parametrize("spec", ["", ",placement=beside", ","], ids=["empty", "no-picture", "comma-only"])
+    def test_main_item_without_a_picture_returns_2(self, kit, sketch_file, tmp_path, spec):
+        failed_cleanly(kit.run_cli(item_build(sketch_file, tmp_path / "o", spec)), 2)
+
+    def test_main_item_option_without_its_value_returns_2(self, kit, sketch_file, tmp_path):
+        failed_cleanly(kit.run_cli(["build", "--sketch", str(sketch_file), "--out", str(tmp_path / "o"), "--item"]), 2)
+
+    def test_main_item_naming_a_missing_file_returns_2(self, kit, sketch_file, item_files, tmp_path):
+        missing = tmp_path / "inputs" / "no such item.png"
+        failed_cleanly(kit.run_cli(item_build(sketch_file, tmp_path / "a", str(missing))), 2)
+        failed_cleanly(kit.run_cli(item_build(sketch_file, tmp_path / "b", item_spec(missing, placement="beside"))), 2)
+        # also when another item is fine
+        failed_cleanly(kit.run_cli(item_build(sketch_file, tmp_path / "c", str(item_files["sword"]), str(missing))), 2)
+        for folder in "abc":
+            assert not (tmp_path / folder / "little_figure.glb").exists(), "nothing may be built without the item's picture"
+
+    def test_main_item_repeating_an_id_returns_2(self, kit, sketch_file, item_files, tmp_path):
+        sword, hat = str(item_files["sword"]), str(item_files["old-hat"])
+        # the same picture twice: twice the same default id
+        failed_cleanly(kit.run_cli(item_build(sketch_file, tmp_path / "a", sword, sword)), 2)
+        # the same id given twice
+        failed_cleanly(kit.run_cli(item_build(sketch_file, tmp_path / "b", f"{sword},id=thing", f"{hat},id=thing")), 2)
+        # an id of its own that is another item's default id
+        failed_cleanly(kit.run_cli(item_build(sketch_file, tmp_path / "c", sword, f"{hat},id=sword")), 2)
+
+    def test_main_more_items_than_a_piece_can_wear_returns_2(self, kit, sketch_file, item_files, tmp_path):
+        specs = [item_spec(item_files["sword"], id=f"sword{k}", hidden="true") for k in range(13)]
+        failed_cleanly(kit.run_cli(item_build(sketch_file, tmp_path / "o", *specs)), 2)
+
+    def test_main_twelve_items_are_accepted(self, kit, sketch_file, item_files, tmp_path):
+        out = tmp_path / "o"
+        specs = [item_spec(item_files["sword"], id=f"sword{k}", hidden="true") for k in range(11)]
+        specs.append(str(item_files["old-hat"]))
+        finished(kit.run_cli(item_build(sketch_file, out, *specs)), 0)
+        assert len(load_outfit(out).items) == 12
+
+    @pytest.mark.parametrize("kind", ["words", "folder", "empty-file"])
+    def test_main_item_picture_that_is_not_a_picture_is_refused(self, kit, sketch_file, tmp_path, kind):
+        # The item's "picture" exists but is no picture.  An unusable input (2)
+        # by the rule for the sketch itself; the contract does not list this
+        # case for --item, so a plain failure (1) is accepted too - a success
+        # or a crash is not.
+        inputs = tmp_path / "inputs"
+        inputs.mkdir(parents=True, exist_ok=True)
+        if kind == "words":
+            picture = inputs / "words.png"
+            picture.write_text("only words here\n" * 20, encoding="utf-8")
+        elif kind == "empty-file":
+            picture = inputs / "empty.png"
+            picture.write_bytes(b"")
+        else:
+            picture = inputs / "a folder.png"
+            picture.mkdir()
+        out = tmp_path / "o"
+        run = kit.run_cli(item_build(sketch_file, out, str(picture)))
+        assert run.error is None and TRACEBACK not in run.out + run.err
+        assert run.code in (1, 2), run.code
+        assert run.err.strip()
+
+
+# ==========================================================================
+# main - --questions (revision 3)
+# ==========================================================================
+FULL_QUESTION = {"subject", "style", "thickness", "base", "back", "parts"}
+SHORT_QUESTION = {"style", "thickness", "base"}
+
+
+def asked(out) -> set[str]:
+    """The fields the saved answer format (reply_schema.json) asks for."""
+    schema = json.loads(Path(out, SCHEMA_FILE).read_bytes().decode("utf-8-sig"))
+    assert schema["type"] == "object"
+    return set(schema["properties"])
+
+
+class TestMainQuestions:
+    SHORT_REPLY = '{"style": "token", "thickness": "thin", "base": "square"}'
+
+    def test_main_questions_full_is_the_default(self, kit, sketch_file, tmp_path):
+        default, full = tmp_path / "default", tmp_path / "full"
+        finished(kit.run_cli(build(sketch_file, default, "--blender", "off", "--formats", "glb", "--desc", "a round thing")), 0)
+        finished(kit.run_cli(build(sketch_file, full, "--blender", "off", "--formats", "glb", "--desc", "a round thing",
+                                   "--questions", "full")), 0)
+        assert asked(default) == asked(full) == FULL_QUESTION
+        assert (default / PROMPT_FILE).read_bytes() == (full / PROMPT_FILE).read_bytes()
+        assert (default / SCHEMA_FILE).read_bytes() == (full / SCHEMA_FILE).read_bytes()
+
+    def test_main_questions_basic_writes_the_short_question(self, kit, sketch_file, tmp_path):
+        out = tmp_path / "o"
+        run = kit.run_cli(build(sketch_file, out, "--blender", "off", "--formats", "glb", "--desc", "a round thing",
+                                "--questions", "basic"))
+        finished(run, 0)
+        assert asked(out) == SHORT_QUESTION, "prompt files must show the question that is really asked"
+        schema = json.loads(kit.read_text(out / SCHEMA_FILE))
+        assert sorted(schema["required"]) == ["base", "style", "thickness"]
+        assert kit.contains_text(out / PROMPT_FILE, "a round thing")
+        # no model was configured: the built-in rules made the recipe, as always
+        assert kit.load_report(out)["recipe_origin"] == "baseline"
+
+    def test_main_questions_basic_with_a_reply_file(self, kit, sketch_file, tmp_path):
+        reply = tmp_path / "short reply.txt"
+        reply.write_text(self.SHORT_REPLY, encoding="utf-8")
+        out = tmp_path / "o"
+        run = kit.run_cli(build(sketch_file, out, "--blender", "off", "--formats", "glb", "--desc", "a round thing",
+                                "--model", "file", "--response", str(reply), "--questions", "basic"))
+        finished(run, 0)
+        report = kit.load_report(out)
+        assert report["recipe_origin"] == "model"
+        assert (report["recipe"]["style"], report["recipe"]["thickness"], report["recipe"]["base"]) == ("token", "thin", "square")
+        assert asked(out) == SHORT_QUESTION
+        assert kit.same_text(kit.read_text(out / RESPONSE_FILE), self.SHORT_REPLY)
+
+    @pytest.mark.parametrize("questions", ["basic", "full", None])
+    def test_main_questions_reach_the_model_server(self, kit, sketch_file, tmp_path, model_server, questions):
+        """The model server is sent the answer format of the question that was
+        chosen (contracts/interpret.py, I3 and I10)."""
+        server = model_server(self.SHORT_REPLY)
+        out = tmp_path / "o"
+        extra = [] if questions is None else ["--questions", questions]
+        run = kit.run_cli(build(sketch_file, out, "--blender", "off", "--formats", "glb", "--desc", "a round thing",
+                                "--model", "ollama", "--model-name", "tiny", "--model-url", server.url, *extra))
+        finished(run, 0)
+        report = kit.load_report(out)
+        assert report["recipe_origin"] == "model", report["warnings"]
+        assert (report["recipe"]["style"], report["recipe"]["base"]) == ("token", "square")
+        chats = server.chats()
+        assert len(chats) == 1, f"the model server was asked {len(chats)} times"
+        answer_format = chats[0].body.get("format")
+        assert isinstance(answer_format, dict), f'"format" in the request was {answer_format!r}'
+        wanted = SHORT_QUESTION if questions == "basic" else FULL_QUESTION
+        assert set(answer_format["properties"]) == wanted
+        assert asked(out) == wanted, "reply_schema.json must be the answer format that was sent"
+
+    def test_main_questions_basic_for_a_piece_with_an_item(self, kit, sketch_file, item_files, tmp_path):
+        reply = tmp_path / "short reply.txt"
+        reply.write_text(self.SHORT_REPLY, encoding="utf-8")
+        out = tmp_path / "o"
+        run = kit.run_cli(item_build(
+            sketch_file, out, item_spec(item_files["sword"], placement="beside"),
+            extra=("--model", "file", "--response", str(reply), "--questions", "basic"),
+        ))
+        finished(run, 0)
+        report = kit.load_report(out)
+        assert report["recipe_origin"] == "model"
+        assert asked(out) == SHORT_QUESTION
+        base = load_recipe(out / BASE_RECIPE_FILE)
+        assert (base.style.value, base.thickness.value, base.base.value) == ("token", "thin", "square")
+        assert [part.name for part in load_recipe(out / RECIPE_FILE).parts].count("sword") == 1
+
+    @pytest.mark.parametrize("value", ["maybe", "", "both", "full,basic", "3"])
+    def test_main_questions_invalid_value_returns_2(self, kit, sketch_file, tmp_path, value):
+        run = kit.run_cli(build(sketch_file, tmp_path / "o", "--blender", "off", "--questions", value))
+        failed_cleanly(run, 2)
+
+    def test_main_questions_without_its_value_returns_2(self, kit, sketch_file, tmp_path):
+        failed_cleanly(kit.run_cli(["build", "--sketch", str(sketch_file), "--out", str(tmp_path / "o"), "--questions"]), 2)

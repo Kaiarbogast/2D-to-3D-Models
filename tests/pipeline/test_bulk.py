@@ -7,7 +7,10 @@ accepts:
 * requests with paths given as text and as ``pathlib.Path``
 * the recipe from the interpreter and from ``recipe.json`` files in several
   JSON layouts
+* what a piece wears as an ``Outfit``, as plain data and as read from an
+  ``outfit.json`` file; the item pictures as text and as ``pathlib.Path``
 * drawings as PNG, JPEG, BMP, GIF and WebP files (real runs through ``main``)
+  - the piece's own drawing and the drawings of the items it wears
 * the description typed on the command line and read from a text file
 
 Faker and ``random`` are seeded, so every run uses the same data.
@@ -27,8 +30,10 @@ from PIL import Image
 from contracts.blender import BlenderNotFoundError, BlenderRunError
 from contracts.common import is_safe_name
 from contracts.export import ExportFormat
-from contracts.interpret import InterpretResult, RecipeSource
+from contracts.interpret import InterpretResult, ModelConfig, Questions, RecipeSource
+from contracts.items import OUTFIT_FILE, Item, Outfit, Placement
 from contracts.pipeline import (
+    BASE_RECIPE_FILE,
     PROMPT_FILE,
     RECIPE_FILE,
     REGIONS_FILE,
@@ -111,6 +116,33 @@ def faker_recipe(fake: Faker, rng: random.Random, index: int) -> Recipe:
     )
 
 
+def faker_outfit(fake: Faker, rng: random.Random, index: int) -> Outfit:
+    """What a piece wears after a while at the table: one to five things with
+    names as players give them, some of them put away."""
+    used: set[str] = set()
+    items = []
+    for k in range(rng.randint(1, 5)):
+        word = re.sub(r"[^A-Za-z0-9_-]", "_", fake["en_US"].word())[:30] or "thing"
+        item_id = word if is_safe_name(word) else "i" + word
+        while item_id in used:
+            item_id += str(k)
+        used.add(item_id)
+        items.append(
+            Item(
+                id=item_id,
+                placement=rng.choice(list(Placement)),
+                x=round(rng.uniform(-1.0, 2.0), 3),
+                y=round(rng.uniform(-1.0, 2.0), 3),
+                scale=round(rng.uniform(0.05, 4.0), 3),
+                rotate_deg=round(rng.uniform(-360.0, 360.0), 1),
+                flip=rng.random() < 0.3,
+                thickness=rng.choice([None, *Thickness]),
+                hidden=rng.random() < 0.25,
+            )
+        )
+    return Outfit(revision=rng.randint(len(items), 60), items=tuple(items))
+
+
 def recipe_text(recipe: Recipe, layout: int) -> bytes:
     """The same recipe as a person, an editor or a program might save it."""
     data = json.loads(recipe.model_dump_json())
@@ -129,7 +161,8 @@ def recipe_text(recipe: Recipe, layout: int) -> bytes:
 # --------------------------------------------------------------------------
 def test_bulk_many_pieces_through_build_piece(kit, sketch_file, tmp_path, fake, rng):
     all_formats = list(ExportFormat)
-    outcomes = {"built": 0, "with blender": 0, "blender missing": 0, "blender failed": 0, "from file": 0}
+    outcomes = {"built": 0, "with blender": 0, "blender missing": 0, "blender failed": 0, "from file": 0,
+                "with items": 0, "short question": 0}
     for index in range(100):
         world = kit.World()
         textured = index % 4 != 3
@@ -161,6 +194,24 @@ def test_bulk_many_pieces_through_build_piece(kit, sketch_file, tmp_path, fake, 
             mesh_step=mesh_step,
             sprite_frames=sprite_frames,
         )
+        # two pieces in five wear something; the outfit comes as an Outfit, as
+        # plain data, or read from an outfit.json file
+        outfit = faker_outfit(fake, rng, index) if index % 5 in (1, 3) else None
+        if outfit is not None:
+            pictures = {
+                item.id: out_dir.parent / f"{folder_name(fake, index + k)} {k}.png" for k, item in enumerate(outfit.items)
+            }
+            outfit_file = out_dir.parent / "worn.json"
+            outfit_file.write_text(outfit.model_dump_json(indent=2), encoding="utf-8")
+            settings["outfit"] = (
+                outfit,
+                outfit.model_dump(),
+                json.loads(outfit_file.read_text(encoding="utf-8")),
+            )[index % 3]
+            settings["item_pictures"] = pictures if index % 2 else {key: str(path) for key, path in pictures.items()}
+        short_question = index % 7 == 2
+        if short_question:
+            settings["model"] = ModelConfig(questions="basic") if index % 2 else {"questions": "basic"}
         if from_file:
             recipe_file = out_dir.parent / "saved recipe.json"
             recipe_file.write_bytes(recipe_text(recipe, index))
@@ -200,9 +251,22 @@ def test_bulk_many_pieces_through_build_piece(kit, sketch_file, tmp_path, fake, 
             changes["height_mm"] = request.height_mm
         if mesh_step is not None:
             changes["mesh_step"] = mesh_step
-        wanted = recipe.model_copy(update={"tuning": recipe.tuning.model_copy(update=changes)})
+        base = recipe.model_copy(update={"tuning": recipe.tuning.model_copy(update=changes)})
+        wanted = base if outfit is None else kit.standin_dressed(base)
         assert report.recipe == wanted, f"piece {index}"
         assert world.call("build_shape").args["recipe"] == wanted, f"piece {index}"
+        if outfit is not None:
+            assert request.outfit == outfit, f"piece {index}"
+            assert world.call("dress").args["recipe"] == base, f"piece {index}"
+            assert world.call("item_layers").args["outfit"] == outfit, f"piece {index}"
+            assert Outfit.model_validate_json((out_dir / OUTFIT_FILE).read_bytes()) == outfit, f"piece {index}"
+            assert Recipe.model_validate_json((out_dir / BASE_RECIPE_FILE).read_bytes()) == base, f"piece {index}"
+            assert report.outfit == outfit, f"piece {index}"
+        else:
+            assert not (out_dir / OUTFIT_FILE).exists() and not (out_dir / BASE_RECIPE_FILE).exists(), f"piece {index}"
+        asked = world.call("build_prompt").args
+        assert asked["questions_given"] is short_question, f"piece {index}"
+        assert asked["questions"] == (Questions.BASIC if short_question else Questions.FULL), f"piece {index}"
         assert report.recipe_origin is (RecipeOrigin.FILE if from_file else RecipeOrigin(world.interpret_result.source.value))
         export_options = world.call("export").args["options"]
         assert export_options.basename == request.name
@@ -217,26 +281,38 @@ def test_bulk_many_pieces_through_build_piece(kit, sketch_file, tmp_path, fake, 
         outcomes["built"] += 1
         outcomes["with blender"] += int(runs_blender and not fails)
         outcomes["from file"] += int(from_file)
+        outcomes["with items"] += int(outfit is not None)
+        outcomes["short question"] += int(short_question)
     # the seeded mix really exercised every route
     print("bulk outcomes:", outcomes)
     assert outcomes["built"] >= 50 and outcomes["with blender"] >= 8 and outcomes["from file"] >= 10, outcomes
     assert outcomes["blender missing"] >= 2 and outcomes["blender failed"] >= 2, outcomes
+    assert outcomes["with items"] >= 20 and outcomes["short question"] >= 8, outcomes
 
 
-def test_bulk_many_prompts_through_write_prompt(kit, sketch_file, tmp_path, fake):
+def test_bulk_many_prompts_through_write_prompt(kit, sketch_file, tmp_path, fake, rng):
     for index in range(60):
         world = kit.World()
         out_dir = tmp_path / f"q{index:03d}" / folder_name(fake, index)
         out_dir.parent.mkdir()
         words = description(fake, index)
+        settings = {}
+        if index % 4 == 1:  # a piece that wears something: the outfit is ignored
+            outfit = faker_outfit(fake, rng, index)
+            settings["outfit"] = outfit
+            settings["item_pictures"] = {item.id: out_dir.parent / f"{item.id}.png" for item in outfit.items}
+        if index % 3 == 1:
+            settings["model"] = ModelConfig(questions=Questions.BASIC)
         request = BuildRequest(
             sketch=sketch_file if index % 2 else str(sketch_file),
             out_dir=out_dir if index % 2 else str(out_dir),
             description=words,
             name=piece_name(fake),
+            **settings,
         )
         report = write_prompt(request, world.deps())
         assert world.names() == ["analyze", "build_prompt"]
+        assert world.call("build_prompt").args["questions_given"] is (index % 3 == 1), f"prompt {index}"
         kit.check_prompt_report(report, request, world)
         assert kit.contains_text(out_dir / PROMPT_FILE, words), f"prompt {index}: the description is not in prompt.txt"
 
@@ -370,3 +446,91 @@ def test_bulk_cli_nonsense_command_lines_never_crash(kit, fake):
         if argv and argv[0].lower() not in ("build", "prompt", "check"):
             assert run.code == 2, f"main({argv!r}) returned {run.code}, expected 2 for an unknown command"
             assert run.err.strip()
+
+
+# --------------------------------------------------------------------------
+# the real command line - pieces that wear items
+# --------------------------------------------------------------------------
+def save_item_picture(kit, master: Path, target: Path, picture_format: str) -> Path:
+    """The same item drawing in another picture type.  Types that cannot hold
+    a see-through canvas get the drawing on white paper instead."""
+    with Image.open(master) as opened:
+        drawing = opened.convert("RGBA")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if picture_format in ("PNG", "WEBP"):
+        drawing.save(target, format=picture_format, **({"lossless": True} if picture_format == "WEBP" else {}))
+    else:
+        paper = Image.new("RGBA", drawing.size, (255, 255, 255, 255))
+        paper.alpha_composite(drawing)
+        if picture_format == "JPEG":
+            paper.convert("RGB").save(target, format="JPEG", quality=95)
+        else:
+            paper.convert("RGB").save(target, format=picture_format)
+    return target
+
+
+def test_bulk_cli_pieces_wearing_items_of_every_picture_type(kit, sketch_file, tmp_path, fake, rng):
+    kinds = ["sword", "hat", "cape"]
+    wear = {"sword": "beside", "hat": "beside", "cape": "behind"}
+    masters = {kind: kit.draw_item(tmp_path / "masters" / f"{kind}.png", kind) for kind in kinds}
+    for index, (extension, picture_format) in enumerate(PICTURE_TYPES):
+        worn = [kinds[(index + k) % 3] for k in range(1 + index % 3)]
+        argv = ["build", "--sketch", str(sketch_file), "--work-size", "48", "--sprites", "0", "--blender", "off",
+                "--formats", "glb", "--desc", description(fake, index)[:60].strip()]
+        out = tmp_path / "pieces" / f"{index} {folder_name(fake, index)}"
+        argv += ["--out", str(out)]
+        expected_ids = []
+        for k, kind in enumerate(worn):
+            # the folder as a player might call it; the picture's own name stays plain
+            folder = tmp_path / "items" / f"{index} {folder_name(fake, index + k).replace(',', ' ')}"
+            picture = save_item_picture(kit, masters[kind], folder / f"{kind} {index}{k}.{extension}", picture_format)
+            item_id = f"{kind}_{index}{k}"
+            expected_ids.append(item_id)
+            spec = f"{picture},placement={wear[kind]}"
+            if k % 2:
+                item_id = expected_ids[-1] = piece_name(fake)[:30] + f"-{index}{k}"
+                spec += f",id={item_id}"
+            argv += ["--item", spec]
+        run = kit.run_cli(argv)
+        assert run.error is None and run.code == 0, f"{extension}: {run.code} {run.error!r} {run.err[-300:]}"
+        assert TRACEBACK not in run.out + run.err
+        report = kit.load_report(out)
+        assert set(report["files"]) == {
+            "glb", "preview", "viewer", "recipe", "regions", "prompt", "schema", "report", "base_recipe", "outfit"
+        }, extension
+        outfit = Outfit.model_validate_json((out / OUTFIT_FILE).read_bytes())
+        assert [item.id for item in outfit.items] == expected_ids, extension
+        assert [item.placement.value for item in outfit.items] == [wear[kind] for kind in worn], extension
+        dressed = Recipe.model_validate_json((out / RECIPE_FILE).read_bytes())
+        base = Recipe.model_validate_json((out / BASE_RECIPE_FILE).read_bytes())
+        names = [part.name for part in dressed.parts]
+        for item_id in expected_ids:
+            assert names.count(item_id) == 1, f"{extension}: no part for the item {item_id!r} in {names}"
+            assert all(part.name != item_id for part in base.parts), f"{extension}: {item_id!r} is in the piece's own recipe"
+        assert report["stats"]["watertight"] is True, extension
+        assert (out / "little_figure.glb").stat().st_size > 0
+
+
+def test_bulk_cli_item_specs_that_cannot_be_understood_never_build(kit, sketch_file, item_files, tmp_path, fake, rng):
+    sword = str(item_files["sword"])
+    for index in range(40):
+        word = fake[LOCALES[index % len(LOCALES)]].word()
+        number = rng.choice(["-7", "3.5", "1e9", "nan", "-0.99e3", str(rng.randint(5, 10**6))])
+        spec = (
+            f"{sword},{word}",                               # a setting without a value
+            f"{sword},zz{index}={word}",                     # a setting that does not exist
+            f"{sword},placement=zz{word}",                   # a way of wearing that does not exist
+            f"{sword},x={number}",                           # a place far outside the allowed range
+            f"{sword},scale=-{rng.randint(1, 9)}",           # a size below zero
+            f"{sword},id={word} {index}",                    # an id with a blank in it
+            f"{sword},flip=zz{word}",                        # neither true nor false
+            str(tmp_path / f"{word} {index} is not there.png"),  # a picture that does not exist
+        )[index % 8]
+        out = tmp_path / "pieces" / f"{index}"
+        run = kit.run_cli(["build", "--sketch", str(sketch_file), "--out", str(out), "--work-size", "32",
+                           "--sprites", "0", "--blender", "off", "--formats", "glb", "--item", spec])
+        assert run.error is None, f"--item {spec!r}: main raised {run.error!r}"
+        assert run.code == 2, f"--item {spec!r}: main returned {run.code}, expected 2"
+        assert TRACEBACK not in run.out + run.err
+        assert run.err.strip(), f"--item {spec!r}: nothing was explained on standard error"
+        assert not (out / "little_figure.glb").exists(), f"--item {spec!r}: a piece was built"

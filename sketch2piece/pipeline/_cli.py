@@ -48,6 +48,8 @@ _REQUEST_OPTIONS = {
     "formats": "--formats",
     "blender": "--blender",
     "blender_path": "--blender-path",
+    "outfit": "--item",
+    "item_pictures": "--item",
 }
 _MODEL_OPTIONS = {
     "kind": "--model",
@@ -56,13 +58,41 @@ _MODEL_OPTIONS = {
     "response_file": "--response",
     "api_key_env": "--api-key-env",
     "think": "--think",
+    "questions": "--questions",
 }
 _SKETCH_OPTIONS = {"work_size": "--work-size"}
 
+# The settings that may follow the picture file in an ``--item`` SPEC, in the
+# order the contract lists them, and the field of an item each one sets.
+_ITEM_SETTINGS = {
+    "id": "id",
+    "placement": "placement",
+    "x": "x",
+    "y": "y",
+    "scale": "scale",
+    "rotate": "rotate_deg",
+    "flip": "flip",
+    "thickness": "thickness",
+    "hidden": "hidden",
+}
+_ITEM_NUMBERS = ("x", "y", "scale", "rotate")
+_ITEM_SWITCHES = ("flip", "hidden")
+_ITEM_FIELD_LABELS = {field: setting for setting, field in _ITEM_SETTINGS.items()}
+
+# How each way of wearing an item reads in the final summary.
+_WORN = {
+    "front": "in front",
+    "beside": "beside",
+    "behind": "behind",
+    "painted": "painted on",
+    "erase": "rubs out what it covers",
+}
+
 # The other modules and the functions their contracts say they export.
 _TOOL_PARTS = (
-    ("sketch", ("analyze",)),
+    ("sketch", ("analyze", "analyze_layers")),
     ("interpret", ("build_prompt", "interpret")),
+    ("items", ("add_item", "remove_item", "modify_item", "item_layers", "dress")),
     ("shape", ("build",)),
     ("export", ("export",)),
     ("blender", ("find_blender", "finish")),
@@ -87,6 +117,8 @@ _FILE_PURPOSE = (
     ("preview", "four pictures of the piece: front, side, back, three-quarter"),
     ("viewer", "double-click it to turn the piece around in your web browser"),
     ("recipe", "the recipe that was used - edit it and rebuild with --recipe"),
+    ("base_recipe", "the piece's OWN recipe, without the items - the one to edit and to pass to --recipe"),
+    ("outfit", "what the piece wears, and where each item sits"),
     ("regions", "the drawing as numbered colour areas (the numbers the recipe uses)"),
     ("prompt", "exactly what an AI model was, or would be, asked"),
     ("schema", "the answer format a model server can enforce"),
@@ -218,6 +250,7 @@ def _build_parser() -> _Parser:
         epilog="examples:\n"
         f'  {PROG} build --sketch dragon.png --desc "a green dragon with red wings"\n'
         f"  {PROG} build --sketch dragon.png --recipe out/dragon/recipe.json --height 60\n"
+        f"  {PROG} build --sketch knight.png --item sword.png,placement=beside,x=0.85,scale=0.5\n"
         f'  {PROG} prompt --sketch dragon.png --desc "a green dragon with red wings"\n'
         f"  {PROG} check\n"
         "\n"
@@ -234,6 +267,34 @@ def _build_parser() -> _Parser:
         formatter_class=raw,
         help="make the piece: model files, a preview picture and a 3D viewer page",
         description="Make the piece. Everything is written into one folder (see --out).",
+        epilog="items - armour, a weapon, a hat, a scar:\n"
+        "  Each --item puts one more drawing on the piece; a later one lies on top of\n"
+        "  an earlier one. SPEC is the item's picture file, optionally followed by\n"
+        "  settings separated by commas. Example:\n"
+        "\n"
+        f"    {PROG} build --sketch knight.png --item sword.png,placement=beside,x=0.85,y=0.45,scale=0.5,rotate=30\n"
+        "\n"
+        "  settings:\n"
+        "    id=NAME            the item's name (default: the picture's file name)\n"
+        "    placement=WORD     front (default) | beside | behind | painted | erase\n"
+        "                       front = lies on the piece (shield, mask); beside = joined\n"
+        "                       on at its edge (sword held out, hat); behind = only what\n"
+        "                       sticks out is seen (cape, wings); painted = colour only\n"
+        "                       (scar, war paint); erase = removes what it covers\n"
+        "    x=N  y=N           where the item's centre goes on the piece's picture:\n"
+        "                       0 = left / top edge, 1 = right / bottom edge (default 0.5)\n"
+        "    scale=N            the item picture's height as a share of the piece\n"
+        "                       picture's height (default 1)\n"
+        "    rotate=N           degrees to turn it clockwise (default 0)\n"
+        "    flip=true|false    mirror it left to right first (default false)\n"
+        "    thickness=WORD     flat | thin (default) | normal | round\n"
+        "    hidden=true|false  keep the item but build the piece without it\n"
+        "\n"
+        "  With no settings, an item drawn on a copy of the piece's picture lands\n"
+        "  exactly where it was drawn. A picture whose file name contains a comma\n"
+        "  cannot be given this way. The piece is built again from its drawings every\n"
+        "  time: leave an --item out and the piece is exactly as it was. With items,\n"
+        "  --recipe names the piece's OWN recipe (base_recipe.json), not recipe.json.",
     )
     _add_sketch_arguments(build)
     build.add_argument(
@@ -271,8 +332,21 @@ def _build_parser() -> _Parser:
         help="with --model ollama: let a \"thinking\" model reason before it answers (slower)",
     )
     build.add_argument(
+        "--questions", default=None, type=_lower, choices=("full", "basic"),
+        help="how much the model is asked: full = about every part of the drawing (default); "
+        "basic = only three multiple-choice questions (style, thickness, base) - fast, "
+        "and reliable with a very small model",
+    )
+    build.add_argument(
+        "--item", action="append", default=None, metavar="SPEC",
+        help="put an item (armour, a weapon, a hat) on the piece: the item's picture file, "
+        "optionally followed by settings separated by commas; can be given several times - "
+        "see 'items' below for the settings and an example",
+    )
+    build.add_argument(
         "--recipe", default=None, metavar="FILE",
-        help="rebuild from this (edited) recipe.json; no AI is used",
+        help="rebuild from this (edited) recipe.json; no AI is used "
+        "(with --item: the piece's own recipe, base_recipe.json)",
     )
     build.add_argument(
         "--height", default=None, type=float, metavar="MM",
@@ -340,26 +414,187 @@ def _path_option(value: str, option: str) -> Path:
     return Path(value)
 
 
-def _default_name(sketch: Path) -> str:
-    """The piece's name when ``--name`` is not given.
+def _clean_name(stem: str, limit: int) -> str:
+    """A file name's stem turned into a safe name of at most ``limit`` characters.
 
-    The sketch's file name without extension, every character that is not a
-    letter, digit, '-' or '_' replaced by '_', leading '_' / '-' dropped, cut
-    to 64 characters.  A result the name rule still refuses - a Windows
-    device name such as ``con`` or ``NUL`` - gets a '_' added (``con_``).
-    "piece" if nothing usable is left.  The result always passes
+    Every character that is not a letter, digit, '-' or '_' is replaced by
+    '_', leading '_' / '-' are dropped and the rest is cut to ``limit``.  A
+    result the name rule still refuses - a Windows device name such as
+    ``con`` or ``NUL`` - gets a '_' added (``con_``).  "piece" if nothing
+    usable is left.  The result always passes
     ``contracts.common.is_safe_name``.
     """
     from contracts.common import is_safe_name
 
-    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", sketch.stem).lstrip("_-")[:64]
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", stem).lstrip("_-")[:limit]
     if is_safe_name(cleaned):
         return cleaned
     if cleaned:
-        padded = cleaned[:63] + "_"
+        padded = cleaned[: limit - 1] + "_"
         if is_safe_name(padded):
             return padded
     return "piece"
+
+
+def _default_name(sketch: Path) -> str:
+    """The piece's name when ``--name`` is not given: the sketch's file name
+    without extension, cleaned by :func:`_clean_name` and cut to 64 characters."""
+    return _clean_name(sketch.stem, 64)
+
+
+# --------------------------------------------------------------------------
+# --item SPEC
+# --------------------------------------------------------------------------
+def _item_problem(spec: str, text: str) -> _InputProblem:
+    """An _InputProblem that says which ``--item`` it is about."""
+    return _InputProblem(f"--item {one_line(spec, 80)}: {text}")
+
+
+def _parse_item(spec: str) -> tuple[dict[str, Any], Path]:
+    """One ``--item`` SPEC -> (the item's settings as Item fields, its picture).
+
+    SPEC is the picture file, optionally followed by ``setting=value`` pieces
+    separated by commas; blanks around the commas and around '=' are ignored,
+    setting names and word values may be in any letter case, and an empty
+    piece (a doubled or trailing comma) is skipped.  The id is filled in from
+    the file name when it is not given.  Anything that cannot be understood,
+    and a picture file that does not exist, raises _InputProblem with a
+    ready-to-show sentence.
+    """
+    import difflib
+    import math
+
+    from contracts.common import RESERVED_NAMES, is_safe_name
+    from contracts.items import MAX_ITEM_ID_CHARS, Placement
+    from contracts.recipe import Thickness
+
+    pieces = spec.split(",")
+    if not pieces[0].strip():
+        raise _InputProblem(
+            "--item needs the item's picture file first, for example --item sword.png,placement=beside."
+        )
+    # Blanks around the commas are not part of anything, the file name included.
+    picture = _path_option(pieces[0].strip(), "--item")
+
+    given: dict[str, str] = {}
+    for raw in pieces[1:]:
+        piece = raw.strip()
+        if not piece:
+            continue
+        name, equals, value = piece.partition("=")
+        name, value = name.strip().lower(), value.strip()
+        if not equals or not name:
+            raise _item_problem(
+                spec,
+                f"'{one_line(piece, 40)}' is not a setting. After the picture file come settings such as "
+                "placement=beside, separated by commas (a picture whose file name contains a comma "
+                "cannot be given this way).",
+            )
+        if name not in _ITEM_SETTINGS:
+            guess = difflib.get_close_matches(name, list(_ITEM_SETTINGS), n=1, cutoff=0.6)
+            hint = f" (did you mean '{guess[0]}'?)" if guess else ""
+            raise _item_problem(
+                spec,
+                f"'{one_line(name, 40)}' is not a setting of an item{hint}. "
+                f"The settings are: {', '.join(_ITEM_SETTINGS)}.",
+            )
+        if name in given:
+            raise _item_problem(spec, f"the setting '{name}' is given twice.")
+        if not value:
+            raise _item_problem(spec, f"the setting '{name}' has no value; write it as {name}=VALUE.")
+        given[name] = value
+
+    fields: dict[str, Any] = {}
+    for name, value in given.items():
+        shown = one_line(value, 40)
+        if name == "id":
+            if value.upper() in RESERVED_NAMES:
+                raise _item_problem(
+                    spec,
+                    f"the id '{shown}' cannot be used: Windows keeps that name for a device. "
+                    "Choose another name.",
+                )
+            if not is_safe_name(value) or len(value) > MAX_ITEM_ID_CHARS:
+                raise _item_problem(
+                    spec,
+                    f"the id '{shown}' cannot be used: an item's name may hold only letters, digits, '-' "
+                    f"and '_', must start with a letter or digit and be at most {MAX_ITEM_ID_CHARS} "
+                    "characters long.",
+                )
+            fields["id"] = value
+        elif name in _ITEM_NUMBERS:
+            try:
+                number = float(value)
+            except ValueError:
+                number = math.nan
+            if not math.isfinite(number):
+                example = "30" if name == "rotate" else "0.5"
+                raise _item_problem(
+                    spec, f"{name} should be a number, such as {name}={example} (found '{shown}')."
+                )
+            fields[_ITEM_SETTINGS[name]] = number
+        elif name in _ITEM_SWITCHES:
+            word = value.lower()
+            if word not in ("true", "false"):
+                raise _item_problem(spec, f"{name} should be true or false (found '{shown}').")
+            fields[name] = word == "true"
+        else:  # placement, thickness: one word from a fixed list
+            words = [member.value for member in (Placement if name == "placement" else Thickness)]
+            if value.lower() not in words:
+                raise _item_problem(spec, f"{name} should be one of {', '.join(words)} (found '{shown}').")
+            fields[name] = value.lower()
+    if "id" not in fields:
+        fields["id"] = _clean_name(picture.stem, MAX_ITEM_ID_CHARS)
+
+    try:
+        is_file, is_folder = os.path.isfile(picture), os.path.isdir(picture)
+    except (OSError, ValueError):
+        is_file = is_folder = False
+    if is_folder:
+        raise _InputProblem(f"The item picture '{picture}' is a folder, not a picture file.")
+    if not is_file:
+        raise _InputProblem(f"The item picture '{picture}' was not found.")
+    return fields, picture
+
+
+def _parse_items(specs: Sequence[str]) -> tuple[Any, dict[str, Path]]:
+    """All ``--item`` options -> (the Outfit, item id -> picture file).
+
+    The items keep the order they were given in (a later one lies on top of
+    an earlier one).  A SPEC that cannot be understood, a missing picture, a
+    value an item does not allow, an id used twice or more items than a piece
+    can wear raises _InputProblem.
+    """
+    from pydantic import ValidationError
+
+    from contracts.items import MAX_ITEM_ID_CHARS, MAX_ITEMS, Item, Outfit
+
+    if len(specs) > MAX_ITEMS:
+        raise _InputProblem(
+            f"--item was given {len(specs)} times, but a piece can wear at most {MAX_ITEMS} items."
+        )
+    items: list[Any] = []
+    pictures: dict[str, Path] = {}
+    for spec in specs:
+        fields, picture = _parse_item(spec)
+        try:
+            item = Item(**fields)
+        except ValidationError as exc:
+            raise _item_problem(
+                spec, _sentence("unusable value: " + explain_validation(exc, labels=_ITEM_FIELD_LABELS))
+            ) from None
+        if item.id in pictures:
+            raise _item_problem(
+                spec,
+                f"two items are both called '{item.id}'. Give one of them another name by adding "
+                f"id=NAME to it, for example id={item.id[: MAX_ITEM_ID_CHARS - 2]}_2.",
+            )
+        items.append(item)
+        pictures[item.id] = picture
+    try:
+        return Outfit(items=tuple(items)), pictures
+    except ValidationError as exc:
+        raise _InputProblem(_sentence("--item: unusable value: " + explain_validation(exc))) from None
 
 
 def _read_description(args: argparse.Namespace) -> str:
@@ -422,6 +657,9 @@ def _model_config(args: argparse.Namespace) -> Any:
             "--model file needs the reply to read: add --response FILE "
             "(a text file holding the model's answer)."
         )
+    settings: dict[str, Any] = {}
+    if args.questions is not None:  # otherwise the contract's default (the full question) applies
+        settings["questions"] = args.questions
     try:
         return ModelConfig(
             kind=args.model,
@@ -432,6 +670,7 @@ def _model_config(args: argparse.Namespace) -> Any:
             think=bool(args.think),
             api_key_env=args.api_key_env,
             on_failure=FailureMode.RAISE if args.strict_model else FailureMode.FALLBACK,
+            **settings,
         )
     except ValidationError as exc:
         raise _InputProblem(
@@ -482,6 +721,8 @@ def _make_request(args: argparse.Namespace, *, for_build: bool) -> Any:
             fields["sprite_frames"] = args.sprites
         if args.blender_path is not None:
             fields["blender_path"] = _path_option(args.blender_path, "--blender-path")
+        if args.item:
+            fields["outfit"], fields["item_pictures"] = _parse_items(args.item)
     try:
         return BuildRequest(**fields)
     except ValidationError as exc:
@@ -503,22 +744,40 @@ def _explain_failure(exc: BaseException, request: Any) -> tuple[int, str]:
     from contracts.common import Sketch2PieceError
     from contracts.export import ExportIOError
     from contracts.interpret import ModelUnavailableError
+    from contracts.items import ItemsError
     from contracts.pipeline import PipelineInputError
     from contracts.shape import ShapeEmptyError
     from contracts.sketch import SketchEmptyError, SketchInputError
 
     detail = _sentence(exc) or f"{type(exc).__name__}."
+    wears_items = bool(_items_of(request))
     if isinstance(exc, PipelineInputError):
         return 2, detail
     if isinstance(exc, SketchInputError):
+        if wears_items:  # the unusable picture may be the sketch or one of the items
+            return 2, (
+                f"A picture could not be used: {detail} "
+                "Check that --sketch and every --item name a PNG, JPEG, BMP, GIF or WebP picture."
+            )
         return 2, (
             f"The sketch could not be used: {detail} "
             "Check that --sketch names a PNG, JPEG, BMP, GIF or WebP picture."
         )
     if isinstance(exc, SketchEmptyError):
+        if wears_items:
+            return 1, (
+                f"No drawing was left to build: {detail} "
+                "Try stronger colours on a plain, evenly coloured background, and check that no "
+                "'erase' item rubs out the whole piece."
+            )
         return 1, (
             f"No drawing was found in the sketch: {detail} "
             "Try stronger colours on a plain, evenly coloured background."
+        )
+    if isinstance(exc, ItemsError):
+        return 1, (
+            f"The items could not be put on the piece: {detail} "
+            "This looks like a fault inside the tool rather than in your pictures."
         )
     if isinstance(exc, ModelUnavailableError):
         return 1, (
@@ -559,6 +818,34 @@ def _shown_folder(request: Any) -> str:
         return "the output folder"
 
 
+def _items_of(holder: Any) -> tuple:
+    """The items of ``holder.outfit`` (a request or a report); an empty tuple
+    when there are none or the outfit cannot be read.  Never raises."""
+    try:
+        return tuple(holder.outfit.items)
+    except Exception:
+        return ()
+
+
+def _items_text(items: Sequence[Any]) -> str:
+    """The items a piece wears as one line: ``sword (beside), cape (behind)``.
+
+    Each item is named by its id with how it is worn; one that is put away
+    (hidden) says so.  Never raises.
+    """
+    said = []
+    for item in items:
+        try:
+            placement = getattr(item.placement, "value", str(item.placement))
+            how = _WORN.get(placement, placement)
+            if item.hidden:
+                how += "; put away, so not built"
+            said.append(f"{item.id} ({how})")
+        except Exception:
+            said.append(one_line(item, 60))
+    return ", ".join(said)
+
+
 def _file_lines(files: Any, out_dir: Any, request: Any = None) -> list[tuple[str, str]]:
     """(file name, what it is for) for every written file, in a helpful order.
 
@@ -575,6 +862,11 @@ def _file_lines(files: Any, out_dir: Any, request: Any = None) -> list[tuple[str
         wording["obj"] = (
             "the 3D model for almost every 3D program - its colours are in the .mtl "
             "and _texture.png files, which must stay next to it"
+        )
+    if "base_recipe" in remaining:  # the piece wears items: recipe.json is not the one to edit
+        wording["recipe"] = (
+            "the recipe that was used, items included - to change the piece itself, "
+            "edit base_recipe.json instead"
         )
     frames = getattr(request, "sprite_frames", None)
     if isinstance(frames, int) and frames > 0:
@@ -638,6 +930,10 @@ def _print_build_summary(report: Any, request: Any) -> None:
         source = "from the built-in rules (no AI model was asked)"
     _say(f"Recipe:   {source}")
 
+    items = _items_of(report)
+    if items:
+        _say(f"Wearing:  {_items_text(items)}")
+
     width, height, depth = report.stats.size_mm
     _say(f"Size:     {width:.1f} mm wide, {height:.1f} mm tall, {depth:.1f} mm deep")
 
@@ -677,7 +973,17 @@ def _print_build_summary(report: Any, request: Any) -> None:
         for_a_game.append(f"draw the pictures in {Path(sprites).name} (no 3D needed)")
     if for_a_game:
         _say("For a game: " + ", or ".join(for_a_game) + ".")
-    _say("To change it, edit recipe.json and run build again with --recipe.")
+    if items:
+        _say(
+            "To change the piece itself, edit base_recipe.json and run build again with "
+            "--recipe base_recipe.json and the same --item options."
+        )
+        _say(
+            "To move, change, add or take off an item, run build again with other --item options "
+            "(and --recipe base_recipe.json, so that no model is asked again)."
+        )
+    else:
+        _say("To change it, edit recipe.json and run build again with --recipe.")
 
 
 # --------------------------------------------------------------------------
@@ -698,6 +1004,19 @@ def _prepare(args: argparse.Namespace, *, for_build: bool) -> tuple[Any, int]:
         return None, 1
 
 
+def _looks_like_dressed_recipe(recipe_file: Any) -> bool:
+    """True when ``--recipe`` names a recipe.json that has a base_recipe.json
+    next to it - the sign that it is the recipe WITH the items of an earlier
+    build, not the piece's own.  Only used to print a hint.  Never raises."""
+    try:
+        from contracts.pipeline import BASE_RECIPE_FILE, RECIPE_FILE
+
+        path = Path(recipe_file)
+        return path.name.lower() == RECIPE_FILE and os.path.isfile(path.with_name(BASE_RECIPE_FILE))
+    except Exception:
+        return False
+
+
 def _cmd_build(args: argparse.Namespace) -> int:
     request, code = _prepare(args, for_build=True)
     if request is None:
@@ -706,7 +1025,17 @@ def _cmd_build(args: argparse.Namespace) -> int:
         _say("Note: --response is only read with --model file; it is not used in this run.")
     if args.think and args.model != "ollama":
         _say("Note: --think only has an effect with --model ollama; it changes nothing in this run.")
-    _say(f"Building '{request.name}' from the sketch {request.sketch} ...")
+    items = _items_of(request)
+    if items and _looks_like_dressed_recipe(request.recipe_file):
+        _say(
+            "Note: with --item, --recipe should name the piece's OWN recipe (base_recipe.json). "
+            "The recipe.json next to it already includes the items of an earlier build."
+        )
+    if items:
+        count = f"{len(items)} item{'s' if len(items) != 1 else ''}"
+        _say(f"Building '{request.name}' from the sketch {request.sketch}, wearing {count} ...")
+    else:
+        _say(f"Building '{request.name}' from the sketch {request.sketch} ...")
     pipeline = importlib.import_module("sketch2piece.pipeline")
     try:
         report = pipeline.build_piece(request)
@@ -915,15 +1244,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         2  the command line or an input was unusable: no command, an unknown
            option, a missing ``--sketch``, an invalid value, a sketch that is
            not a readable picture, a bad recipe file, an unreadable
-           ``--desc-file``, an unknown file format
+           ``--desc-file``, an unknown file format, an ``--item`` that cannot
+           be understood, names a missing or unreadable picture, repeats an
+           id or is one more than a piece can wear
         1  the inputs were fine but the work failed (nothing drawn, nothing
            buildable, model unreachable under ``--strict-model``, files not
            writable, Blender failed under ``--blender require``), or
            something unexpected happened
 
-    Progress and the final summary (folder, files, recipe source, size,
-    warnings) go to standard output in plain language.  Problems go to
-    standard error as one line, never as a Python traceback.
+    Progress and the final summary (folder, files, recipe source, the items
+    worn, size, warnings) go to standard output in plain language.  Problems
+    go to standard error as one line, never as a Python traceback.
 
     Empty / None / malformed input: None reads the real command line; an
     empty list prints the help and returns 2; anything that is not a list of

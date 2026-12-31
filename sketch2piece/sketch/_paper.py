@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ._grid import bounding_box, dilate_box, label_equal
+from ._grid import bounding_box, label_equal, window_sum
 
 __all__ = [
     "WHITE",
@@ -200,19 +200,26 @@ def paper_map(
     return paper
 
 
-def drawing_map(paper: np.ndarray, radius: int) -> np.ndarray | None:
+def _spread(mask: np.ndarray, back: int, forward: int) -> np.ndarray:
+    """True wherever ``mask`` is True somewhere between ``back`` pixels
+    before and ``forward`` pixels after the position, along both axes."""
+    step = window_sum(mask, -back, forward, 1) > 0
+    return window_sum(step, -back, forward, 0) > 0
+
+
+def drawing_map(paper: np.ndarray, reach: int) -> np.ndarray | None:
     """Mark the drawing: everything that is not background.
 
     Inputs
-        paper   (h, w) bool, True where a pixel looks like paper
-        radius  how far (in pixels of this map) an outline may be thickened
-                to bridge small gaps; 0 = no bridging
+        paper  (h, w) bool, True where a pixel looks like paper
+        reach  the widest gap in an outline (in pixels of this map) that is
+               bridged; 0 = no bridging
 
     Output
         (h, w) bool map of the drawing, or None when no pixel differs from
         paper.  The drawing is every non-paper pixel plus every paper-like
         area the non-paper pixels close off from the outside.  With
-        ``radius`` > 0, an area that is only *nearly* closed off counts too,
+        ``reach`` > 0, an area that is only *nearly* closed off counts too,
         provided it is roomier than the gap that leads into it; a narrow
         channel between two strokes stays background.
     """
@@ -221,17 +228,21 @@ def drawing_map(paper: np.ndarray, radius: int) -> np.ndarray | None:
     if box is None:
         return None
     x0, y0, x1, y1 = box
-    pad = radius + 1
+    # thicken by ``reach`` pixels in all: ``lo`` towards one side and ``hi``
+    # towards the other, so that odd reaches work as exactly as even ones
+    lo = reach // 2
+    hi = reach - lo
+    pad = hi + 1
     inner = ink[y0 : y1 + 1, x0 : x1 + 1]
     work = np.zeros((inner.shape[0] + 2 * pad, inner.shape[1] + 2 * pad), dtype=bool)
     work[pad:-pad, pad:-pad] = inner
-    thick = dilate_box(work, radius) if radius > 0 else work
+    thick = _spread(work, lo, hi) if reach > 0 else work
     free = ~thick
     areas, _ = label_equal(free, 4)
     outside = areas == areas[0, 0]
-    background = dilate_box(outside, radius) if radius > 0 else outside
+    background = _spread(outside, hi, lo) if reach > 0 else outside
     rest = ~work & ~background
-    if radius > 0 and rest.any():
+    if reach > 0 and rest.any():
         pockets, count = label_equal(rest, 4)
         near = np.zeros_like(background)
         near[1:, :] |= background[:-1, :]

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import re
+import string
 
 import numpy as np
 import pytest
@@ -23,6 +24,7 @@ from hypothesis.extra import numpy as hnp
 from PIL import Image
 from pydantic import ValidationError
 
+from contracts.common import is_safe_name
 from contracts.sketch import (
     MAX_RASTER,
     MAX_REGIONS,
@@ -477,17 +479,161 @@ def test_derive_regions_matches_a_pixel_by_pixel_recount(lab):
             assert region.id in regions[other - 1].neighbors
 
 
+@st.composite
+def nested_maps(draw):
+    """A label map built like a drawing with eyes: one big body (region 1) and
+    on it one to three "nests" - boxes sitting one inside the other, each a
+    pixel smaller all round - sometimes crossed by a thin line, sometimes with
+    a see-through hole, and often with a "wing": a box with another box in it,
+    stuck on the body's right side out on the paper.  With random kinds, the
+    rings become strokes to look through, solid bands, or a mixture."""
+    nests = draw(st.integers(1, 3))
+    cell_w = draw(st.integers(8, 10))
+    inner_h = draw(st.integers(10, 14))
+    margin = draw(st.integers(0, 1))
+    wing = draw(st.booleans())
+    body_w = nests * cell_w
+    h, w = inner_h + 2 * margin, body_w + 2 * margin + (cell_w if wing else 0)
+    lab = np.zeros((h, w), dtype=np.uint8)
+    lab[margin : h - margin, margin : margin + body_w] = 1
+    rid = 1
+    if wing:
+        left = margin + body_w
+        lab[margin + 2 : margin + inner_h - 2, left : left + cell_w - 1] = 2
+        lab[margin + 3 : margin + inner_h - 3, left + 1 : left + cell_w - 2] = 3
+        rid = 3
+    for nest in range(nests):
+        left = margin + nest * cell_w
+        box = (margin, left, margin + inner_h, left + cell_w)
+        first_step = draw(st.integers(1, 2))
+        for depth in range(draw(st.integers(1, 4))):
+            step = first_step if depth == 0 else 1
+            box = (box[0] + step, box[1] + step, box[2] - step, box[3] - step)
+            if box[2] - box[0] < 1 or box[3] - box[1] < 1:
+                break
+            rid += 1
+            lab[box[0] : box[2], box[1] : box[3]] = rid
+    if draw(st.integers(0, 3)) == 0:  # a thin line drawn across everything in its way
+        rid += 1
+        row = draw(st.integers(0, h - 1))
+        start = draw(st.integers(0, w - 2))
+        lab[row, start : draw(st.integers(start + 1, w))] = rid
+    if draw(st.integers(0, 3)) == 0:  # a see-through hole
+        lab[draw(st.integers(1, h - 2)), draw(st.integers(1, w - 2))] = 0
+    present = [int(v) for v in np.unique(lab) if v != 0]
+    lut = np.zeros(256, dtype=np.uint8)
+    for new, old in enumerate(present, start=1):
+        lut[old] = new
+    return lut[lab]
+
+
+any_label_map = st.one_of(label_maps(), nested_maps(), nested_maps())
+kind_entries = st.sampled_from(
+    [RegionKind.FILL, RegionKind.OUTLINE, RegionKind.OUTLINE, RegionKind.DETAIL, "fill", "outline", "outline", "detail"]
+)
+
+
+def inside_by_walking(lab: np.ndarray, kinds) -> dict[int, int | None]:
+    """``Region.inside`` worked out straight from its wording: walk from the
+    region's neighbours on through every stroke that hangs together with them,
+    note whether the paper was touched and which solid regions were met."""
+    facts = slow_but_obvious_regions(lab)
+    stroke = {rid: RegionKind(kinds[rid - 1]) is RegionKind.OUTLINE for rid in facts}
+    answer: dict[int, int | None] = {}
+    for rid, rec in facts.items():
+        if stroke[rid]:
+            answer[rid] = None
+            continue
+        reaches_paper = rec["touches"]
+        met = set(rec["neighbors"])
+        to_visit = [other for other in rec["neighbors"] if stroke[other]]
+        walked: set[int] = set()
+        while to_visit:
+            current = to_visit.pop()
+            if current in walked:
+                continue
+            walked.add(current)
+            reaches_paper = reaches_paper or facts[current]["touches"]
+            met |= facts[current]["neighbors"]
+            to_visit.extend(other for other in facts[current]["neighbors"] if stroke[other])
+        solids = {other for other in met if not stroke[other] and other != rid}
+        answer[rid] = next(iter(solids)) if (not reaches_paper and len(solids) == 1) else None
+    return answer
+
+
+@settings(max_examples=300, **COMMON)
+@given(lab=any_label_map, data=st.data())
+def test_inside_matches_a_walk_through_the_outline_strokes(lab, data):
+    n = int(lab.max())
+    kinds = data.draw(st.lists(kind_entries, min_size=n, max_size=n))
+    palette = [(5, 5, 5)] * n
+    regions = derive_regions(lab, palette, kinds)
+    expected = inside_by_walking(lab, kinds)
+    for region in regions:
+        assert region.kind is RegionKind(kinds[region.id - 1])
+        assert region.inside == expected[region.id], f"region {region.id} of {n}, kinds {kinds}"
+        if region.kind is RegionKind.OUTLINE:
+            assert region.inside is None
+        if region.inside is not None:
+            assert region.inside != region.id
+            assert not region.touches_background
+            assert regions[region.inside - 1].kind is not RegionKind.OUTLINE
+            for other in region.neighbors:  # all it borders is that region, and strokes
+                assert other == region.inside or regions[other - 1].kind is RegionKind.OUTLINE
+    if not any(r.kind is RegionKind.OUTLINE for r in regions):
+        assert all(r.inside == r.enclosed_by for r in regions)  # no strokes to look through
+    # kinds given as words or as RegionKind members: the very same records
+    assert derive_regions(lab, palette, [RegionKind(k).value for k in kinds]) == regions
+    assert derive_regions(lab, palette, tuple(RegionKind(k) for k in kinds)) == regions
+
+
 @SOME
-@given(lab=label_maps(), data=st.data())
+@given(lab=any_label_map, data=st.data())
+def test_inside_depends_only_on_which_regions_are_outlines(lab, data):
+    n = int(lab.max())
+    kinds = data.draw(st.lists(st.sampled_from(list(RegionKind)), min_size=n, max_size=n))
+    swap = {RegionKind.FILL: RegionKind.DETAIL, RegionKind.DETAIL: RegionKind.FILL, RegionKind.OUTLINE: RegionKind.OUTLINE}
+    first = derive_regions(lab, data.draw(st.lists(colors, min_size=n, max_size=n)), kinds)
+    second = derive_regions(lab, data.draw(st.lists(colors, min_size=n, max_size=n)), [swap[k] for k in kinds])
+    assert [r.inside for r in first] == [r.inside for r in second]
+    # and every other derived number is the same whatever the kinds are
+    plain = derive_regions(lab, [(0, 0, 0)] * n)
+    assert all(r.kind is RegionKind.FILL for r in plain)
+    for with_kinds, without in zip(first, plain):
+        for field in ("id", "area_px", "bbox", "centroid", "neighbors", "touches_background", "enclosed_by"):
+            assert getattr(with_kinds, field) == getattr(without, field), field
+
+
+@SOME
+@given(lab=any_label_map, data=st.data())
+def test_analysis_refuses_any_wrong_inside(lab, data):
+    n = int(lab.max())
+    kinds = data.draw(st.lists(st.sampled_from(list(RegionKind)), min_size=n, max_size=n))
+    kinds[data.draw(st.integers(0, n - 1))] = RegionKind.FILL
+    good = SketchAnalysis.from_labels(lab, [(1, 2, 3)] * n, kinds)
+    index = data.draw(st.integers(0, n - 1))
+    right = good.regions[index].inside
+    wrong = data.draw(st.sampled_from([value for value in [None, *range(1, n + 1)] if value != right]))
+    regions = list(good.regions)
+    regions[index] = regions[index].model_copy(update={"inside": wrong})
+    with pytest.raises(ValueError):
+        SketchAnalysis(width=good.width, height=good.height, labels=lab, regions=tuple(regions))
+
+
+@SOME
+@given(lab=any_label_map, data=st.data())
 def test_from_labels_always_gives_a_consistent_analysis(lab, data):
     n = int(lab.max())
     kinds = data.draw(st.lists(st.sampled_from(list(RegionKind)), min_size=n, max_size=n))
     kinds[data.draw(st.integers(0, n - 1))] = RegionKind.FILL
     palette = data.draw(st.lists(colors, min_size=n, max_size=n))
-    analysis = SketchAnalysis.from_labels(lab, palette, kinds)
+    as_given = [k.value if data.draw(st.booleans()) else k for k in kinds]  # words or members
+    analysis = SketchAnalysis.from_labels(lab, palette, as_given)
     assert (analysis.height, analysis.width) == lab.shape
     assert np.array_equal(analysis.labels, lab)
     assert [r.kind for r in analysis.regions] == kinds
+    assert all(isinstance(r.kind, RegionKind) for r in analysis.regions)
+    assert [r.inside for r in analysis.regions] == [inside_by_walking(lab, kinds)[i] for i in range(1, n + 1)]
     assert [r.color for r in analysis.regions] == palette
     assert analysis.silhouette_area_px == int(np.count_nonzero(lab))
     rows, cols = np.nonzero(lab)
@@ -593,3 +739,64 @@ def test_options_are_either_refused_or_within_their_limits(
     else:
         with pytest.raises(ValidationError):
             SketchOptions(**fields)
+
+
+# ==========================================================================
+# G7 at any size, and the rule for safe names
+# ==========================================================================
+@settings(max_examples=14, **COMMON)
+@given(
+    size=st.integers(110, 420),
+    work_size=st.integers(96, 384),
+    wing=st.booleans(),
+    ring=st.booleans(),
+    eye=st.floats(0.05, 0.11),
+)
+def test_G7_same_kinds_for_the_same_drawing_at_any_size_and_work_size(kit, size, work_size, wing, ring, eye):
+    options = SketchOptions(work_size=work_size)
+    result = analyze(kit.outlined_figure(size, wing=wing, ring=ring, eye=eye), options)
+    kit.check_guarantees(result, options)
+    kit.check_outlined_figure(result, wing=wing)
+
+
+_NAME_LETTERS = string.ascii_letters + string.digits + "_-"
+_WINDOWS_DEVICES = ["CON", "PRN", "AUX", "NUL"] + [f"COM{i}" for i in range(1, 10)] + [f"LPT{i}" for i in range(1, 10)]
+
+
+def plainly_safe(name) -> bool:
+    """The rule for a safe name, spelled out one condition at a time."""
+    if not isinstance(name, str) or not 1 <= len(name) <= 64:
+        return False
+    if any(ch not in _NAME_LETTERS for ch in name) or name[0] in "_-":
+        return False
+    return name.upper() not in _WINDOWS_DEVICES
+
+
+def _any_letter_case(word: str):
+    return st.lists(st.booleans(), min_size=len(word), max_size=len(word)).map(
+        lambda lower: "".join(ch.lower() if flag else ch for ch, flag in zip(word, lower))
+    )
+
+
+plain_names = st.text(alphabet=_NAME_LETTERS, min_size=0, max_size=70)
+device_names = st.sampled_from(_WINDOWS_DEVICES).flatmap(_any_letter_case)
+name_candidates = st.one_of(
+    plain_names,
+    device_names,
+    st.text(max_size=70),
+    st.tuples(plain_names | device_names, st.sampled_from(["\n", "\r\n", "\r", " ", ".", "\x00", "\t", "0", "_", "-", "é"])).map("".join),
+    st.tuples(st.sampled_from(["\n", " ", ".", "/", "\\", "..", "x"]), plain_names | device_names).map("".join),
+    st.tuples(plain_names, st.sampled_from(["/", "\\", ":", ".", " ", "\n"]), plain_names).map("".join),
+)
+
+
+@settings(max_examples=600, **COMMON)
+@given(name=name_candidates)
+def test_safe_name_agrees_with_the_rule_spelled_out(name):
+    assert is_safe_name(name) is plainly_safe(name), repr(name)
+
+
+@MANY
+@given(thing=junk_objects | st.binary(max_size=12) | plain_names.map(lambda t: [t]) | plain_names.map(str.encode))
+def test_safe_name_is_false_and_never_raises_for_anything_that_is_not_text(thing):
+    assert is_safe_name(thing) is False

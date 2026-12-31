@@ -11,12 +11,17 @@ pushed through EVERY input form the contract names:
 
 Every result must satisfy every guarantee of the contract.  Faker is seeded,
 so the same pictures are made on every run.
+
+Revision 2 adds: many outlined figures in made-up colours and sizes (the kinds
+of their main regions never change), and the rule for safe file names against
+a few thousand made-up names.
 """
 
 from __future__ import annotations
 
 import io
 import math
+import string
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +29,8 @@ import pytest
 from faker import Faker
 from PIL import Image, ImageDraw
 
-from contracts.sketch import SketchEmptyError, SketchInputError, SketchOptions
+from contracts.common import RESERVED_NAMES, is_safe_name
+from contracts.sketch import RegionKind, SketchEmptyError, SketchInputError, SketchOptions
 from sketch2piece.sketch import analyze
 
 SEED = 20261231
@@ -284,3 +290,141 @@ def test_bulk_paths_that_do_not_exist(tmp_path):
             with pytest.raises(SketchInputError):
                 analyze(source)
     assert list(tmp_path.iterdir()) == []
+
+
+# --------------------------------------------------------------------------
+# Revision 2: outlined figures (G7) and safe names
+# --------------------------------------------------------------------------
+LIGHT_PAPERS = [(255, 255, 255), (250, 246, 235), (232, 240, 250)]
+DARK_LINES = [(0, 0, 0), (20, 20, 24), (38, 30, 30)]
+
+
+def brightness(color) -> float:
+    return 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2]
+
+
+def figure_colours(fake: Faker, paper, line) -> dict:
+    """Faker colours for the body, the wing and the eye of an outlined figure:
+    not dark, and clearly different from the paper, the line and each other.
+    Every second eye is plain white, as eyes usually are."""
+    chosen: list = []
+    while len(chosen) < 3:
+        text = fake.hex_color()
+        color = (int(text[1:3], 16), int(text[3:5], 16), int(text[5:7], 16))
+        others = [paper, line, (255, 255, 255), *chosen]
+        if brightness(color) >= 90 and all(distance(color, other) > 130 for other in others):
+            chosen.append(color)
+    eye = (255, 255, 255) if fake.boolean() else chosen[2]
+    return {"body": chosen[0], "wing_color": chosen[1], "eye_color": eye, "line": line}
+
+
+@pytest.mark.parametrize("form", ["array", "png_bytes", "png_file"])
+def test_bulk_outlined_figures_keep_their_kinds_at_every_size(kit, tmp_path, form):
+    """45 outlined figures in made-up colours, painted at made-up sizes and
+    read at three working sizes: body FILL, strokes OUTLINE, eye DETAIL inside
+    the body, the wing that sticks out FILL - every time (G7)."""
+    fake = make_fake("figures", form)
+    for index in range(15):
+        paper = fake.random_element(LIGHT_PAPERS)
+        colours = figure_colours(fake, paper, fake.random_element(DARK_LINES))
+        wing = fake.boolean(chance_of_getting_true=70)
+        picture = kit.outlined_figure(
+            size=fake.random_int(120, 360),
+            wing=wing,
+            ring=fake.boolean(chance_of_getting_true=70),
+            eye=fake.random_int(50, 110) / 1000.0,
+            paper=paper,
+            **colours,
+        )
+        options = SketchOptions(work_size=fake.random_element([128, 192, 256]))
+        if form == "array":
+            source = picture
+        elif form == "png_bytes":
+            source = encode(picture, "png")
+        else:
+            source = tmp_path / f"{index:02d} {fake.first_name()} {fake.word()}.png"
+            source.write_bytes(encode(picture, "png"))
+        result = analyze(source, options)
+        kit.check_guarantees(result, options)
+        kit.check_outlined_figure(result, wing=wing, **colours)
+        for got, want in zip(result.background_color, paper):
+            assert abs(got - want) <= 12  # G11
+
+
+def test_bulk_outlined_figures_with_default_options(kit):
+    fake = make_fake("figures-default")
+    kinds_seen = set()
+    for _ in range(10):
+        paper = fake.random_element(LIGHT_PAPERS)
+        colours = figure_colours(fake, paper, fake.random_element(DARK_LINES))
+        picture = kit.outlined_figure(size=fake.random_int(150, 600), paper=paper, **colours)
+        result = analyze(picture)
+        assert max(result.width, result.height) <= 256  # the default working size
+        kit.check_guarantees(result, None)
+        kit.check_outlined_figure(result, **colours)
+        kinds_seen |= {region.kind for region in result.regions}
+    assert kinds_seen == set(RegionKind)  # FILL, OUTLINE and DETAIL all really occur
+
+
+_NAME_LETTERS = set(string.ascii_letters + string.digits + "_-")
+_DEVICES = ["CON", "PRN", "AUX", "NUL"] + [f"COM{i}" for i in range(1, 10)] + [f"LPT{i}" for i in range(1, 10)]
+
+
+def name_is_plain(name: str) -> bool:
+    """The rule for a safe name, one condition at a time."""
+    if not 1 <= len(name) <= 64 or name[0] in "_-":
+        return False
+    return all(ch in _NAME_LETTERS for ch in name) and name.upper() not in _DEVICES
+
+
+def test_bulk_safe_names(tmp_path):
+    """A few thousand made-up names - user names, slugs, file names, German
+    first names with umlauts, sentences, paths, device names in every letter
+    case, names with a line break at the end - against the written rule.  Every
+    accepted name must also really work as a folder name that stays where it
+    is put."""
+    fake = make_fake("names")
+    assert set(RESERVED_NAMES) == set(_DEVICES)
+    makers = [
+        fake.user_name,
+        fake.slug,
+        fake.word,
+        fake.first_name,
+        fake.last_name,
+        fake.file_name,
+        fake.uuid4,
+        fake.license_plate,
+        fake.ipv4,
+        fake.color_name,
+        lambda: fake.sentence(nb_words=3),
+        lambda: fake.file_path(depth=2),
+        lambda: fake.pystr(min_chars=1, max_chars=70),
+        lambda: fake.bothify("piece-##_??"),
+        lambda: fake.bothify("#?" * fake.random_int(1, 40)),
+        lambda: "".join(ch.lower() if fake.boolean() else ch for ch in fake.random_element(_DEVICES)),
+        lambda: fake.random_element(_DEVICES) + fake.random_element(["0", "_", "-a", "x", ".txt", " ", ""]),
+        lambda: fake.random_element(["..", "../", "..\\", "/", "C:\\", "~", "."]) + fake.word(),
+    ]
+    accepted, refused = [], []
+    for index in range(3000):
+        name = makers[index % len(makers)]()
+        endings = ["", "", "", "\n", "\r\n", " ", "\x00"]
+        name = name + endings[(index // len(makers)) % len(endings)]
+        verdict = is_safe_name(name)
+        assert verdict is name_is_plain(name), repr(name)
+        (accepted if verdict else refused).append(name)
+    assert len(accepted) > 500 and len(refused) > 500  # both answers, in volume
+    assert not any(name.endswith(("\n", "\r", " ", "\x00")) for name in accepted)
+    assert not any(name.upper() in _DEVICES for name in accepted)
+    assert sum(name.upper() in _DEVICES for name in refused) > 50
+
+    out = tmp_path / "pieces"
+    out.mkdir()
+    for name in sorted(set(accepted)):
+        folder = out / name
+        folder.mkdir(exist_ok=True)  # two names may differ only in letter case
+        assert folder.is_dir() and folder.parent == out and folder.name == name
+        (out / f"{name}.txt").write_text("x", encoding="utf-8")
+    made = list(out.iterdir())
+    assert made and all(path.parent == out for path in made)
+    assert [path for path in tmp_path.iterdir()] == [out]  # nothing landed anywhere else

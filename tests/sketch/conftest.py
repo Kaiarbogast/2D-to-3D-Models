@@ -195,23 +195,27 @@ def check_guarantees(result, options: SketchOptions | None = None) -> None:
     assert fills, "G6: no FILL region"
 
     # ---- G7 (the part that is exact) -----------------------------------------
+    # OUTLINE first, then DETAIL = "not an outline, ``inside`` is set, less than
+    # 15 % of the drawing", everything else FILL.  ``inside`` itself is checked
+    # against the label map by the contract's own validator (rebuilt above).
     for r in result.regions:
         assert isinstance(r.kind, RegionKind)
         if r.kind is RegionKind.OUTLINE:
-            # "dark and thin": whatever the exact threshold, a near-white or
-            # pastel colour is not dark
+            # "dark": whatever the exact threshold, a near-white or pastel
+            # colour is not dark
             red, green, blue = r.color
             brightness = 0.299 * red + 0.587 * green + 0.114 * blue
             assert brightness < 200, f"G7: OUTLINE region {r.id} has the light colour {r.color}"
-        if r.kind is RegionKind.DETAIL:
-            assert r.enclosed_by is not None, f"G7: DETAIL region {r.id} is not enclosed"
-            assert r.area_px < 0.15 * silhouette + 1e-9, f"G7: DETAIL region {r.id} covers 15 % or more"
-    if len(fills) >= 2:
-        # a small enclosed region is DETAIL (or OUTLINE), never FILL; the one
-        # exception could be a region forced to FILL by "at least one FILL".
-        for r in fills:
-            small_and_enclosed = r.enclosed_by is not None and r.area_px < 0.15 * silhouette - 1e-9
-            assert not small_and_enclosed, f"G7: region {r.id} is small and enclosed but FILL"
+            assert r.inside is None, f"G7: OUTLINE region {r.id} has inside = {r.inside}"
+        elif r.kind is RegionKind.DETAIL:
+            assert r.inside is not None, f"G7: DETAIL region {r.id} is not inside another region"
+            assert r.area_px <= 0.15 * silhouette + 1e-9, f"G7: DETAIL region {r.id} covers 15 % or more"
+        else:
+            small = r.area_px < 0.15 * silhouette - 1e-9
+            assert not (r.inside is not None and small), (
+                f"G7: region {r.id} lies inside region {r.inside} and covers less than 15 %, "
+                f"so it is DETAIL, not FILL"
+            )
 
 
 # --------------------------------------------------------------------------
@@ -399,6 +403,93 @@ def blob_and_far_speck() -> np.ndarray:
     return img
 
 
+def outlined_figure(
+    size: int = 200,
+    wing: bool = True,
+    eye: float = 0.055,
+    ring: bool = True,
+    body=GREEN,
+    wing_color=RED,
+    eye_color=WHITE,
+    line=BLACK,
+    paper=WHITE,
+) -> np.ndarray:
+    """A round body drawn with an outline, an eye on it and (optionally) a
+    wing with its own outline that sticks out of the body's right side.
+
+    Every measure is a share of ``size``, so the same drawing can be painted
+    at any size:
+
+        body      disc, radius 0.40 size, outline 0.035 size thick
+        wing      disc, radius 0.20 size, same outline, half hidden by the body;
+                  what shows is roughly a tenth of the drawing
+        eye       disc of ``eye_color`` with radius ``eye`` (share of size),
+                  with a ring 0.03 size thick around it when ``ring`` is True;
+                  it sits well inside the body and touches no outline.
+                  eye = 0.055 is 1.6 % of the drawing, eye = 0.11 about 6 %.
+    """
+    s = float(size)
+    img = canvas(size, int(round(1.4 * size)), paper)
+    stroke = 0.035 * s
+    if wing:
+        put_disc(img, 0.45 * s, 1.0 * s, 0.20 * s, line)
+        put_disc(img, 0.45 * s, 1.0 * s, 0.20 * s - stroke, wing_color)
+    put_disc(img, 0.5 * s, 0.55 * s, 0.40 * s, line)
+    put_disc(img, 0.5 * s, 0.55 * s, 0.40 * s - stroke, body)
+    if ring:
+        put_disc(img, 0.40 * s, 0.42 * s, (eye + 0.03) * s, line)
+    put_disc(img, 0.40 * s, 0.42 * s, eye * s, eye_color)
+    return img
+
+
+def figure_parts(result, body=GREEN, wing_color=RED, eye_color=WHITE, line=BLACK) -> dict:
+    """The regions of an analysed ``outlined_figure``, sorted by which of the
+    drawing's own colours each one is nearest to (largest first per group)."""
+    wanted = {"body": body, "wing": wing_color, "eye": eye_color, "line": line}
+    parts: dict = {name: [] for name in wanted}
+    for region in result.regions:
+        parts[min(wanted, key=lambda name: color_distance(region.color, wanted[name]))].append(region)
+    return parts
+
+
+def check_outlined_figure(result, wing: bool = True, **colours) -> None:
+    """G7 for the main regions of an ``outlined_figure`` (pass the same colours
+    the drawing was painted with): the body is FILL, the strokes are OUTLINE,
+    the eye is DETAIL inside the body - whether or not a ring is drawn round
+    it - and the outlined wing that sticks out is FILL."""
+    parts = figure_parts(result, **colours)
+    silhouette = result.silhouette_area_px
+    assert parts["body"] and parts["line"] and parts["eye"], {k: len(v) for k, v in parts.items()}
+    body = parts["body"][0]
+    assert body.id == 1, "the body is the largest region"
+    assert body.kind is RegionKind.FILL and body.inside is None
+    strokes = [r for r in parts["line"] if r.area_px >= 0.01 * silhouette]
+    assert strokes, "the outline strokes were lost"
+    for stroke in strokes:
+        assert stroke.kind is RegionKind.OUTLINE, f"line region {stroke.id} ({stroke.area_px} px) is {stroke.kind.value}"
+    eye = parts["eye"][0]
+    assert not eye.touches_background
+    assert eye.area_px < 0.15 * silhouette
+    assert eye.inside == body.id, f"the eye lies inside region {eye.inside}, expected the body (1)"
+    assert eye.kind is RegionKind.DETAIL, f"the eye is {eye.kind.value}"
+    if wing:
+        assert parts["wing"], "the wing was lost"
+        part = parts["wing"][0]
+        assert part.inside is None, "the stroke around the wing touches the paper"
+        assert part.area_px < 0.15 * silhouette  # small - and still not a DETAIL
+        assert part.kind is RegionKind.FILL, f"the wing is {part.kind.value}"
+
+
+def blob_and_bar(length: int, thickness: int, color=BLACK) -> np.ndarray:
+    """A yellow blob and, standing apart from it, an upright bar of the given
+    length and thickness (in picture pixels)."""
+    img = canvas(140, 200)
+    put_rect(img, 40, 20, 100, 80, YELLOW)
+    top = 70 - length // 2
+    put_rect(img, top, 140, top + length, 140 + thickness, color)
+    return img
+
+
 CATALOGUE = {
     "single_blob": single_blob,
     "two_separate_blobs": two_separate_blobs,
@@ -424,6 +515,9 @@ CATALOGUE = {
     "ring_closed": lambda: square_ring(0),
     "ring_small_gap": lambda: square_ring(3),
     "ring_wide_gap": lambda: square_ring(60),
+    "outlined_figure": outlined_figure,
+    "belly_patch": lambda: outlined_figure(wing=False, eye=0.11),
+    "blob_and_stroke": lambda: blob_and_bar(100, 3),
 }
 
 
@@ -477,4 +571,8 @@ def kit() -> SimpleNamespace:
         square_ring=square_ring,
         stripes=stripes,
         many_squares=many_squares,
+        outlined_figure=outlined_figure,
+        figure_parts=figure_parts,
+        check_outlined_figure=check_outlined_figure,
+        blob_and_bar=blob_and_bar,
     )

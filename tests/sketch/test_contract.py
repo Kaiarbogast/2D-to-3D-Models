@@ -1,9 +1,10 @@
 """Contract tests for the ``sketch`` module (black box).
 
-Written from ``contracts/sketch.py`` alone.  The file has two halves:
+Written from ``contracts/sketch.py`` (and, for the rule on safe file names,
+``contracts/common.py``) alone.  The file has two halves:
 
 1. the data types of the contract (Region, SketchAnalysis, SketchOptions,
-   derive_regions) - their documented rules and refusals;
+   derive_regions, is_safe_name) - their documented rules and refusals;
 2. ``analyze`` - every accepted input form, every numbered guarantee G1-G11,
    the documented warnings, every documented error, and "the source is never
    modified and nothing is written to disk".
@@ -14,6 +15,7 @@ Test names carry the rule they check (``test_G4_...``).
 from __future__ import annotations
 
 import inspect
+import json
 import os
 from pathlib import Path
 
@@ -22,7 +24,7 @@ import pytest
 from PIL import Image
 from pydantic import ValidationError
 
-from contracts.common import Sketch2PieceError
+from contracts.common import RESERVED_NAMES, SAFE_NAME_PATTERN, Sketch2PieceError, is_safe_name
 from contracts.sketch import (
     MAX_RASTER,
     MAX_REGIONS,
@@ -41,6 +43,7 @@ from sketch2piece.sketch import analyze
 
 FAST = SketchOptions(work_size=48)
 MID = SketchOptions(work_size=64)
+BIG = SketchOptions(work_size=128)
 
 CATALOGUE = (
     "single_blob",
@@ -67,6 +70,9 @@ CATALOGUE = (
     "ring_closed",
     "ring_small_gap",
     "ring_wide_gap",
+    "outlined_figure",
+    "belly_patch",
+    "blob_and_stroke",
 )
 
 FILE_TYPES = {
@@ -138,6 +144,7 @@ def test_derive_regions_hand_computed_numbers():
     assert r1.neighbors == (2,)
     assert r1.touches_background is True
     assert r1.enclosed_by is None
+    assert r1.inside is None  # it reaches the paper
 
     assert r2.area_px == 4
     assert r2.bbox == (2, 2, 3, 3)
@@ -145,6 +152,7 @@ def test_derive_regions_hand_computed_numbers():
     assert r2.neighbors == (1,)
     assert r2.touches_background is False
     assert r2.enclosed_by == 1
+    assert r2.inside == 1
 
     assert r3.area_px == 2
     assert r3.bbox == (6, 2, 6, 3)
@@ -152,6 +160,7 @@ def test_derive_regions_hand_computed_numbers():
     assert r3.neighbors == ()
     assert r3.touches_background is True
     assert r3.enclosed_by is None
+    assert r3.inside is None
 
 
 def test_derive_regions_picture_border_counts_as_background():
@@ -162,6 +171,8 @@ def test_derive_regions_picture_border_counts_as_background():
     assert outer.enclosed_by is None
     assert inner.touches_background is False
     assert inner.enclosed_by == 1
+    assert outer.inside is None  # the picture border is paper
+    assert inner.inside == 1
 
 
 def test_derive_regions_diagonal_contact_is_not_a_neighbour():
@@ -181,6 +192,8 @@ def test_derive_regions_enclosed_by_needs_exactly_one_neighbour_and_no_backgroun
     assert r2.touches_background is False and r2.enclosed_by is None  # two neighbours
     assert r3.enclosed_by is None
     assert r1.neighbors == (2, 3)
+    # ... and each borders two solid regions, so it lies "inside" neither
+    assert r2.inside is None and r3.inside is None
 
     side = np.zeros((8, 8), dtype=np.uint8)
     side[2:6, 1:4] = 1
@@ -189,12 +202,223 @@ def test_derive_regions_enclosed_by_needs_exactly_one_neighbour_and_no_backgroun
     assert left.neighbors == (2,) and left.touches_background is True
     assert left.enclosed_by is None  # one neighbour, but it touches background
     assert right.enclosed_by is None
+    assert left.inside is None and right.inside is None
 
 
 def test_derive_regions_kinds_default_to_fill_and_are_taken_over():
     assert [r.kind for r in derive_regions(hand_map(), COLORS3)] == [RegionKind.FILL] * 3
     kinds = [RegionKind.FILL, RegionKind.DETAIL, RegionKind.OUTLINE]
     assert [r.kind for r in derive_regions(hand_map(), COLORS3, kinds)] == kinds
+
+
+# ---- Region.inside: "what is this region part of", looking THROUGH outlines ----
+F, O, D = RegionKind.FILL, RegionKind.OUTLINE, RegionKind.DETAIL
+GREYS = [(20 * i, 20 * i, 20 * i) for i in range(1, 9)]
+
+
+def boxes(size: int, *spans) -> np.ndarray:
+    """A square label map.  Each span (id, top, left, bottom, right) is painted
+    in turn, later ones on top: rows top..bottom-1, columns left..right-1."""
+    lab = np.zeros((size, size), dtype=np.uint8)
+    for rid, top, left, bottom, right in spans:
+        lab[top:bottom, left:right] = rid
+    return lab
+
+
+def derived(lab: np.ndarray, kinds) -> tuple[Region, ...]:
+    return derive_regions(lab, GREYS[: int(lab.max())], kinds)
+
+
+def eye_map() -> np.ndarray:
+    """Region 1 = a face, region 2 = a ring drawn on the face, region 3 = the
+    eye inside the ring."""
+    return boxes(12, (1, 1, 1, 11, 11), (2, 3, 3, 8, 8), (3, 4, 4, 7, 7))
+
+
+def test_inside_looks_through_the_outline_around_an_eye():
+    face, ring, eye = derived(eye_map(), [F, O, D])
+    assert eye.enclosed_by == ring.id  # the stroke drawn around it ...
+    assert eye.inside == face.id  # ... and what it is really part of
+    assert ring.inside is None  # always None for an OUTLINE region
+    assert ring.enclosed_by is None  # (the ring has two neighbours)
+    assert face.inside is None  # the face reaches the paper
+
+
+def test_inside_treats_a_ring_that_is_not_an_outline_as_a_solid_region():
+    face, ring, eye = derived(eye_map(), [F, F, D])
+    assert eye.inside == ring.id  # now the ring itself is what the eye sits in
+    assert ring.inside is None  # it borders two solid regions: face and eye
+    assert face.inside is None
+    # only "is it an OUTLINE" matters - not FILL versus DETAIL, and None means all FILL
+    assert [r.inside for r in derived(eye_map(), [F, D, F])] == [None, None, ring.id]
+    assert [r.inside for r in derived(eye_map(), None)] == [None, None, ring.id]
+
+
+def test_inside_is_none_when_the_outline_around_a_region_touches_the_paper():
+    lab = boxes(12, (1, 1, 1, 11, 11), (2, 2, 2, 10, 10))  # 1 = outline, 2 = body
+    outline, body = derived(lab, [O, F])
+    assert body.enclosed_by == outline.id
+    assert body.touches_background is False
+    assert body.inside is None  # it reaches the paper through its outline
+    assert outline.inside is None
+    # the same map with a solid frame instead of a stroke: the body lies inside the frame
+    assert [r.inside for r in derived(lab, [F, F])] == [None, 1]
+
+
+def test_inside_with_two_separate_outline_groups():
+    # 1 = body outline (touches the paper), 2 = body, 3 = eye ring, 4 = eye
+    lab = boxes(16, (1, 1, 1, 15, 15), (2, 2, 2, 14, 14), (3, 5, 5, 10, 10), (4, 6, 6, 9, 9))
+    outline, body, ring, eye = derived(lab, [O, F, O, D])
+    assert eye.enclosed_by == ring.id and eye.inside == body.id
+    assert body.inside is None  # its own outline touches the paper
+    assert body.enclosed_by is None  # two neighbours: outline and ring
+    assert outline.inside is None and ring.inside is None
+
+
+def test_inside_is_none_when_the_ring_joins_an_outline_that_touches_the_paper():
+    # as above, but the eye ring is drawn against the body outline: one connected group of strokes
+    lab = boxes(16, (1, 1, 1, 15, 15), (2, 2, 2, 14, 14), (3, 2, 2, 7, 7), (4, 3, 3, 6, 6))
+    outline, body, ring, eye = derived(lab, [O, F, O, D])
+    assert ring.neighbors == (1, 2, 4)
+    assert eye.enclosed_by == ring.id
+    assert eye.inside is None  # through the strokes around it, it reaches the paper
+    assert body.inside is None
+
+
+def test_inside_looks_through_a_connected_group_of_outline_regions():
+    # 1 = face, 2 and 3 = two rings drawn one inside the other (touching), 4 = eye
+    lab = boxes(14, (1, 1, 1, 13, 13), (2, 3, 3, 10, 10), (3, 4, 4, 9, 9), (4, 5, 5, 8, 8))
+    face, outer, inner, eye = derived(lab, [F, O, O, D])
+    assert eye.enclosed_by == inner.id
+    assert eye.inside == face.id  # through both strokes
+    assert outer.inside is None and inner.inside is None
+
+    # if the inner ring is a band of solid colour instead (an iris), the eye sits in the
+    # band, and the band - the face on one side (through the ring), the eye on the other -
+    # lies inside neither
+    face, outer, band, eye = derived(lab, [F, O, F, D])
+    assert eye.inside == band.id
+    assert band.inside is None
+
+
+def test_inside_with_nested_outlines_and_a_solid_region_between_them():
+    # 1 = face, 2 = ring, 3 = iris, 4 = ring, 5 = pupil
+    lab = boxes(16, (1, 1, 1, 15, 15), (2, 3, 3, 12, 12), (3, 4, 4, 11, 11), (4, 5, 5, 10, 10), (5, 6, 6, 9, 9))
+    face, ring_a, iris, ring_b, pupil = derived(lab, [F, O, F, O, D])
+    assert pupil.enclosed_by == ring_b.id and pupil.inside == iris.id
+    assert iris.inside is None  # the face through one ring, the pupil through the other
+    assert face.inside is None
+    assert ring_a.inside is None and ring_b.inside is None
+
+
+def test_inside_of_a_region_between_two_solid_regions_is_none():
+    # 1 = face, 2 = a patch on it, 3 and 4 = short strokes on the patch's left and right edge
+    lab = boxes(14, (1, 1, 1, 13, 13), (2, 5, 5, 9, 9), (3, 5, 4, 9, 5), (4, 5, 9, 9, 10))
+    face, patch, left, right = derived(lab, [F, D, O, O])
+    assert patch.neighbors == (1, 3, 4)
+    assert patch.enclosed_by is None
+    assert patch.inside == face.id  # both strokes lead to the face (and back to the patch itself)
+
+    # make the right-hand stroke a solid region: the patch now borders two solids
+    face, patch, left, right = derived(lab, [F, D, O, F])
+    assert patch.inside is None
+    assert right.inside is None  # the same goes for that region: face and patch
+
+
+def test_inside_is_always_none_for_an_outline_region_even_when_enclosed():
+    lab = boxes(12, (1, 1, 1, 11, 11), (2, 6, 3, 7, 9))  # a mouth drawn across a face
+    face, mouth = derived(lab, [F, O])
+    assert mouth.enclosed_by == face.id
+    assert mouth.inside is None
+    assert derived(lab, [F, D])[1].inside == face.id  # the same mark when it is not a stroke
+
+
+def test_inside_is_not_disturbed_by_a_stroke_drawn_on_the_region_itself():
+    # 1 = body, 2 = a patch on it, 3 = a stroke drawn across the patch
+    lab = boxes(14, (1, 1, 1, 13, 13), (2, 3, 3, 11, 11), (3, 6, 5, 7, 9))
+    body, patch, stroke = derived(lab, [F, F, O])
+    assert patch.neighbors == (1, 3)
+    assert patch.inside == body.id
+    assert stroke.inside is None
+
+
+def test_derive_regions_takes_kinds_as_words():
+    words = ["fill", "outline", "detail"]
+    with_words = derived(eye_map(), words)
+    assert with_words == derived(eye_map(), [F, O, D])
+    assert all(isinstance(r.kind, RegionKind) for r in with_words)
+    assert [r.inside for r in with_words] == [None, None, 1]
+    assert derived(eye_map(), tuple(words)) == with_words
+    assert derived(eye_map(), ["fill", O, "detail"]) == with_words
+    assert SketchAnalysis.from_labels(eye_map(), GREYS[:3], words).regions == with_words
+
+
+BAD_KINDS = {
+    "unknown_word": ["fill", "outline", "blob"],
+    "capital_letters": ["FILL", "outline", "detail"],
+    "numbers": [1, 2, 3],
+    "none_entry": [None, "fill", "fill"],
+    "booleans": [True, False, True],
+    "nested_list": [["fill"], "fill", "fill"],
+    "one_text": "fod",
+    "too_few": ["fill", "outline"],
+    "too_many": ["fill", "fill", "fill", "fill"],
+    "empty": [],
+}
+
+
+@pytest.mark.parametrize("case", sorted(BAD_KINDS))
+def test_derive_regions_refuses_kinds_that_are_not_kinds(case):
+    with pytest.raises(ValueError):
+        derived(eye_map(), BAD_KINDS[case])
+    with pytest.raises(ValueError):
+        SketchAnalysis.from_labels(eye_map(), GREYS[:3], BAD_KINDS[case])
+
+
+WRONG_INSIDE = {
+    "eye_in_nothing": (2, None),
+    "eye_in_its_ring": (2, 2),  # what enclosed_by says, which is not what inside means
+    "eye_in_itself": (2, 3),
+    "face_in_the_eye": (0, 3),
+    "ring_in_the_face": (1, 1),  # an OUTLINE region is never inside anything
+}
+
+
+@pytest.mark.parametrize("case", sorted(WRONG_INSIDE))
+def test_analysis_refuses_a_wrong_inside(case):
+    good = SketchAnalysis.from_labels(eye_map(), GREYS[:3], [F, O, D])
+    assert [r.inside for r in good.regions] == [None, None, 1]
+    index, value = WRONG_INSIDE[case]
+    regions = list(good.regions)
+    regions[index] = Region(**{**regions[index].model_dump(), "inside": value})
+    with pytest.raises(ValueError):
+        SketchAnalysis(width=12, height=12, labels=eye_map(), regions=tuple(regions))
+
+
+def test_analysis_refuses_a_changed_outline_without_a_new_inside():
+    good = SketchAnalysis.from_labels(eye_map(), GREYS[:3], [F, O, D])
+    regions = list(good.regions)
+    regions[1] = Region(**{**regions[1].model_dump(), "kind": F})  # the ring is no stroke any more ...
+    with pytest.raises(ValueError):  # ... so the eye's stored inside (the face) is now wrong
+        SketchAnalysis(width=12, height=12, labels=eye_map(), regions=tuple(regions))
+
+    # FILL versus DETAIL makes no difference to inside: this change is accepted
+    regions = list(good.regions)
+    regions[2] = Region(**{**regions[2].model_dump(), "kind": F})
+    SketchAnalysis(width=12, height=12, labels=eye_map(), regions=tuple(regions))
+    # and so is the map with every number worked out afresh
+    assert SketchAnalysis.from_labels(eye_map(), GREYS[:3], [F, F, D]).regions[2].inside == 2
+
+
+def test_inside_is_written_to_json_and_read_back():
+    analysis = SketchAnalysis.from_labels(eye_map(), GREYS[:3], [F, O, D])
+    document = json.loads(analysis.model_dump_json())
+    assert [r["inside"] for r in document["regions"]] == [None, None, 1]
+    assert [r["enclosed_by"] for r in document["regions"]] == [None, None, 2]
+    assert SketchAnalysis.model_validate_json(analysis.model_dump_json()).regions == analysis.regions
+    document["regions"][2]["inside"] = 2  # a hand-edited file with a wrong number is refused
+    with pytest.raises(ValueError):
+        SketchAnalysis.model_validate(document)
 
 
 def test_derive_regions_accepts_lists_and_whole_number_floats():
@@ -319,6 +543,9 @@ WRONG_NUMBERS = {
     "touches_background": (0, {"touches_background": False}),
     "enclosed_by_missing": (1, {"enclosed_by": None}),
     "enclosed_by_invented": (0, {"enclosed_by": 2}),
+    "inside_missing": (1, {"inside": None}),
+    "inside_invented": (0, {"inside": 2}),
+    "inside_wrong_region": (1, {"inside": 3}),
     "id": (2, {"id": 2}),
 }
 
@@ -427,7 +654,7 @@ def test_analysis_json_round_trip():
 
 def test_options_defaults():
     options = SketchOptions()
-    assert options.work_size == 128
+    assert options.work_size == 256
     assert options.max_colors == 8
     assert options.background is None
     assert options.background_tolerance == 48
@@ -467,6 +694,62 @@ def test_options_are_frozen_and_refuse_unknown_fields():
         options.work_size = 32
     with pytest.raises(ValidationError):
         SketchOptions(worksize=32)
+
+
+# ---- the rule for safe file names (contracts/common.py) ---------------------
+DEVICE_NAMES = ["CON", "PRN", "AUX", "NUL"] + [f"COM{i}" for i in range(1, 10)] + [f"LPT{i}" for i in range(1, 10)]
+
+SAFE_NAMES = [
+    "dragon", "Dragon_01", "a", "Z", "7", "9lives", "green-dragon", "x_-_x", "A" * 64, "piece-2026-12-31",
+    "COM10", "LPT10", "CONSOLE", "NULL", "AUX1", "COM", "LPT", "nul_", "con-1", "prn2", "Icon",
+]  # fmt: skip
+UNSAFE_NAMES = [
+    "", "-dragon", "_dragon", "dragon.png", "NUL.glb", "dra gon", " dragon", "dragon ", "dragon\n", "dragon\r\n",
+    "dragon\r", "\ndragon", "dragon\t", "dragon\x00", "a/b", "a\\b", "..", ".", "../up", "A" * 65, "drágon",
+    "ｄragon", "дракон", "a:b", "dragon*", "dragon?", "C:dragon", "dragon\u2028",
+]  # fmt: skip
+
+
+def test_safe_name_pattern_and_reserved_names_are_the_documented_ones():
+    assert SAFE_NAME_PATTERN == r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    assert set(RESERVED_NAMES) == set(DEVICE_NAMES)
+    assert len(DEVICE_NAMES) == 22
+
+
+@pytest.mark.parametrize("name", SAFE_NAMES)
+def test_safe_name_accepts_plain_names(name):
+    assert is_safe_name(name) is True
+
+
+@pytest.mark.parametrize("name", UNSAFE_NAMES, ids=ascii)
+def test_safe_name_refuses_anything_that_could_leave_the_folder_or_is_not_plain(name):
+    assert is_safe_name(name) is False
+
+
+def test_safe_name_refuses_a_trailing_line_break():
+    for good in ("dragon", "a", "A" * 63, "COM10"):
+        assert is_safe_name(good) is True
+        for ending in ("\n", "\r\n", "\r", "\n\n"):
+            assert is_safe_name(good + ending) is False, repr(good + ending)
+
+
+@pytest.mark.parametrize("name", DEVICE_NAMES)
+def test_safe_name_refuses_windows_device_names_in_any_letter_case(name):
+    zigzag = "".join(ch.lower() if i % 2 else ch.upper() for i, ch in enumerate(name))
+    for spelled in (name, name.lower(), name.capitalize(), name.swapcase(), zigzag, zigzag.swapcase()):
+        assert is_safe_name(spelled) is False, spelled
+    # only the exact device names: with anything added they are ordinary names again
+    for longer in (name + "0", name + "_", name + "-x", "x" + name, name + name):
+        assert is_safe_name(longer) is True, longer
+
+
+@pytest.mark.parametrize(
+    "thing",
+    [None, 5, 3.5, True, b"dragon", bytearray(b"dragon"), ["dragon"], ("dragon",), {"dragon": 1}, Path("dragon"), object()],
+    ids=lambda v: type(v).__name__,
+)
+def test_safe_name_is_false_for_anything_that_is_not_text(thing):
+    assert is_safe_name(thing) is False  # and it never raises
 
 
 def test_module_offers_the_documented_entry_point():
@@ -671,6 +954,16 @@ def test_G1_G2_largest_work_size(kit):
     assert len(result.regions) == 1
 
 
+def test_G1_G2_follow_the_default_work_size_of_256(kit):
+    assert SketchOptions().work_size == 256
+    for picture in (kit.single_blob(size=96), kit.single_blob(size=600)):  # one enlarged, one reduced
+        for result in (analyze(picture), analyze(picture, None), analyze(picture, SketchOptions())):
+            assert max(result.width, result.height) <= 256
+            c0, r0, c1, r1 = result.silhouette_bbox
+            assert max(c1 - c0 + 1, r1 - r0 + 1) >= 256 - 6
+            kit.check_guarantees(result, None)
+
+
 def test_G2_small_drawing_on_a_big_page_is_enlarged_to_fill_the_raster(kit):
     page = kit.canvas(300, 400)
     kit.put_rect(page, 200, 300, 214, 320, kit.RED)  # 20 wide, 14 high, off in a corner
@@ -805,41 +1098,159 @@ def test_G6_a_drawing_of_lines_only_still_has_a_fill(kit):
         assert any(r.kind is RegionKind.FILL for r in result.regions)
 
 
+def by_colour(kit, result) -> dict:
+    """Regions grouped by the name of the nearest palette colour, largest first."""
+    groups: dict = {}
+    for region in result.regions:
+        groups.setdefault(kit.nearest(region.color), []).append(region)
+    return groups
+
+
+def assert_figure_kinds(kit, result, wing: bool = True) -> None:
+    """G7 for the main regions of ``kit.outlined_figure``: the body is FILL,
+    the strokes are OUTLINE, the eye is DETAIL inside the body, and the wing
+    that sticks out is FILL."""
+    groups = by_colour(kit, result)
+    assert {"green", "black", "white"} <= set(groups), sorted(groups)
+    kit.check_outlined_figure(result, wing=wing)
+
+
 def test_G7_thin_dark_line_around_a_fill_is_outline(kit):
     result = analyze(kit.outlined_disc(), MID)
     kit.check_guarantees(result, MID)
     assert names(kit, result) == ["yellow", "black"]
     fill, line = result.regions
-    assert fill.kind is RegionKind.FILL  # enclosed by the line, but far more than 15 %
     assert line.kind is RegionKind.OUTLINE
-    assert fill.enclosed_by == line.id
     assert line.touches_background
+    assert fill.enclosed_by == line.id  # enclosed by its own outline ...
+    assert fill.inside is None  # ... which touches the paper: it is inside nothing
+    assert fill.kind is RegionKind.FILL
 
 
-def test_G7_small_light_mark_inside_a_region_is_detail(kit):
-    result = analyze(kit.face_with_eye(face=kit.SKY, eye=kit.YELLOW), MID)
+def test_G7_outlined_figure_body_fill_strokes_outline_eye_detail_wing_fill(kit):
+    result = analyze(kit.outlined_figure(), BIG)
+    kit.check_guarantees(result, BIG)
+    assert_figure_kinds(kit, result)
+
+
+def test_G7_outlined_wing_that_sticks_out_of_the_body_is_fill(kit):
+    result = analyze(kit.outlined_figure(), BIG)
+    groups = by_colour(kit, result)
+    wing, outline = groups["red"][0], groups["black"][0]
+    assert outline.kind is RegionKind.OUTLINE and outline.touches_background
+    assert not wing.touches_background
+    assert wing.enclosed_by == outline.id  # "enclosed" only by the stroke drawn around it ...
+    assert wing.inside is None  # ... and that stroke touches the paper
+    assert wing.area_px < 0.15 * result.silhouette_area_px
+    assert wing.kind is RegionKind.FILL
+
+
+def test_G7_outlined_eye_is_detail_inside_the_region_it_sits_in(kit):
+    result = analyze(kit.outlined_figure(wing=False), BIG)
+    kit.check_guarantees(result, BIG)
+    assert_figure_kinds(kit, result, wing=False)
+    groups = by_colour(kit, result)
+    eye, body = groups["white"][0], groups["green"][0]
+    assert eye.enclosed_by is not None
+    ring = result.region(eye.enclosed_by)
+    assert kit.nearest(ring.color) == "black" and ring.kind is RegionKind.OUTLINE
+    assert not ring.touches_background
+    assert eye.inside == body.id != ring.id
+
+
+def test_G7_outlined_belly_patch_is_detail(kit):
+    result = analyze(kit.drawing("belly_patch"), BIG)
+    kit.check_guarantees(result, BIG)
+    assert_figure_kinds(kit, result, wing=False)
+    patch = by_colour(kit, result)["white"][0]
+    assert patch.area_px > 0.04 * result.silhouette_area_px  # a patch, not a dot
+
+
+def test_G7_the_ring_around_an_eye_is_outline_but_a_round_pupil_is_not(kit):
+    ringed = analyze(kit.outlined_figure(wing=False), BIG)
+    rings = [r for r in by_colour(kit, ringed)["black"] if not r.touches_background]
+    assert len(rings) == 1 and rings[0].kind is RegionKind.OUTLINE
+
+    result = analyze(kit.outlined_figure(wing=False, ring=False, eye_color=kit.BLACK), BIG)
+    kit.check_guarantees(result, BIG)
+    blacks = by_colour(kit, result)["black"]
+    pupils = [r for r in blacks if not r.touches_background]
+    outlines = [r for r in blacks if r.touches_background]
+    assert len(pupils) == 1 and len(outlines) == 1
+    assert outlines[0].kind is RegionKind.OUTLINE
+    assert pupils[0].kind is RegionKind.DETAIL  # dark, but round: not a stroke
+    assert pupils[0].inside == 1  # it sits in the body
+
+
+def test_G7_small_mark_inside_a_region_is_detail_whatever_its_colour(kit):
+    for eye_colour, name in ((kit.YELLOW, "yellow"), (kit.WHITE, "white"), (kit.RED, "red"), (kit.BLACK, "black")):
+        result = analyze(kit.face_with_eye(face=kit.SKY, eye=eye_colour), MID)
+        kit.check_guarantees(result, MID)
+        assert names(kit, result) == ["sky", name]
+        face, eye = result.regions
+        assert face.kind is RegionKind.FILL
+        assert eye.enclosed_by == face.id and eye.inside == face.id
+        assert eye.area_px < 0.15 * result.silhouette_area_px
+        assert eye.kind is RegionKind.DETAIL, f"the {name} eye is {eye.kind.value}"
+
+
+def test_G7_a_region_inside_another_but_covering_15_percent_or_more_is_fill(kit):
+    picture = kit.canvas(120, 120)
+    kit.put_disc(picture, 60, 60, 50, kit.YELLOW)
+    kit.put_disc(picture, 60, 60, 30, kit.RED)  # 36 % of the drawing
+    result = analyze(picture, MID)
     kit.check_guarantees(result, MID)
-    assert names(kit, result) == ["sky", "yellow"]
-    face, eye = result.regions
-    assert face.kind is RegionKind.FILL
-    assert eye.enclosed_by == face.id
-    assert eye.area_px < 0.15 * result.silhouette_area_px
-    assert eye.kind is RegionKind.DETAIL
+    assert names(kit, result) == ["yellow", "red"]
+    ring, core = result.regions
+    assert core.inside == ring.id
+    assert core.area_px > 0.25 * result.silhouette_area_px
+    assert [r.kind for r in result.regions] == [RegionKind.FILL, RegionKind.FILL]
 
 
-def test_G7_small_dark_mark_inside_a_region_is_never_fill(kit):
-    result = analyze(kit.face_with_eye(eye=kit.BLACK), MID)
+def test_G7_small_mark_that_reaches_the_paper_is_fill_not_detail(kit):
+    picture = kit.canvas(140, 160)
+    kit.put_rect(picture, 20, 20, 120, 120, kit.YELLOW)  # 100 x 100
+    kit.put_rect(picture, 60, 120, 80, 140, kit.RED)  # 20 x 20 stuck on its right side: 4 %
+    result = analyze(picture, MID)
     kit.check_guarantees(result, MID)
-    assert names(kit, result) == ["yellow", "black"]
-    assert result.regions[0].kind is RegionKind.FILL
-    assert result.regions[1].kind in (RegionKind.DETAIL, RegionKind.OUTLINE)
+    assert names(kit, result) == ["yellow", "red"]
+    body, bump = result.regions
+    assert bump.touches_background and bump.inside is None
+    assert bump.area_px < 0.15 * result.silhouette_area_px
+    assert [r.kind for r in result.regions] == [RegionKind.FILL, RegionKind.FILL]
+
+
+def test_G7_small_mark_between_two_regions_is_fill_not_detail(kit):
+    picture = kit.two_touching()  # yellow | sky, each 30 wide and 50 high
+    kit.put_rect(picture, 42, 42, 58, 58, kit.RED)  # 16 x 16 across the line between them: 8.5 %
+    result = analyze(picture, MID)
+    kit.check_guarantees(result, MID)
+    assert sorted(names(kit, result)) == ["red", "sky", "yellow"]
+    mark = result.regions[2]
+    assert kit.nearest(mark.color) == "red"
+    assert not mark.touches_background
+    assert len(mark.neighbors) == 2 and mark.inside is None  # it borders two solid regions
+    assert mark.area_px < 0.15 * result.silhouette_area_px
+    assert mark.kind is RegionKind.FILL
+
+
+def test_G7_a_stroke_is_at_least_three_times_longer_than_it_is_thick(kit):
+    long_thin = analyze(kit.blob_and_bar(100, 3), BIG)  # 33 times longer than thick
+    kit.check_guarantees(long_thin, BIG)
+    assert names(kit, long_thin) == ["yellow", "black"]
+    assert [r.kind for r in long_thin.regions] == [RegionKind.FILL, RegionKind.OUTLINE]
+
+    stubby = analyze(kit.blob_and_bar(60, 40), BIG)  # only 1.5 times longer than thick
+    kit.check_guarantees(stubby, BIG)
+    assert names(kit, stubby) == ["yellow", "black"]
+    assert [r.kind for r in stubby.regions] == [RegionKind.FILL, RegionKind.FILL]
 
 
 def test_G7_large_areas_are_fill_whatever_their_colour(kit):
     light = analyze(kit.two_touching(), MID)
     assert [r.kind for r in light.regions] == [RegionKind.FILL, RegionKind.FILL]
 
-    dark = analyze(kit.two_touching(left=kit.BLACK, right=kit.YELLOW), MID)  # dark but not thin
+    dark = analyze(kit.two_touching(left=kit.BLACK, right=kit.YELLOW), MID)  # dark but not a stroke
     kit.check_guarantees(dark, MID)
     assert sorted(names(kit, dark)) == ["black", "yellow"]
     assert [r.kind for r in dark.regions] == [RegionKind.FILL, RegionKind.FILL]
@@ -850,7 +1261,24 @@ def test_G7_thin_but_light_line_is_not_outline(kit):
     kit.check_guarantees(result, MID)
     assert names(kit, result) == ["sky", "yellow"]
     assert all(r.kind is not RegionKind.OUTLINE for r in result.regions)
-    assert [r.kind for r in result.regions] == [RegionKind.FILL, RegionKind.FILL]
+    fill, line = result.regions
+    assert fill.inside == line.id  # the light line is a solid region like any other ...
+    assert [r.kind for r in result.regions] == [RegionKind.FILL, RegionKind.FILL]  # ... and 88 % is no detail
+
+
+SIZES_AND_WORK_SIZES = [
+    (120, 256), (200, 256), (320, 256), (500, 256),  # the same drawing painted at four sizes
+    (240, 96), (240, 128), (240, 192), (240, 384), (240, 512),  # and read at five working sizes
+    (120, 384), (500, 96),  # small picture read large, large picture read small
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("size,work_size", SIZES_AND_WORK_SIZES)
+def test_G7_kinds_do_not_depend_on_the_size_of_the_drawing_or_the_work_size(kit, size, work_size):
+    options = SketchOptions(work_size=work_size)
+    result = analyze(kit.outlined_figure(size), options)
+    kit.check_guarantees(result, options)
+    assert_figure_kinds(kit, result)
 
 
 @pytest.mark.parametrize("name", ["face_with_eye", "antialiased", "speckled", "noise", "gradient", "transparent", "grey"])
@@ -928,8 +1356,8 @@ def test_G10_white_eye_inside_a_face_is_a_region_not_a_hole(kit):
     face, eye = result.regions
     assert face.touches_background
     assert not eye.touches_background
-    assert eye.enclosed_by == face.id
-    assert eye.kind is RegionKind.DETAIL  # G7: enclosed, 3 % of the drawing, not dark
+    assert eye.enclosed_by == face.id and eye.inside == face.id
+    assert eye.kind is RegionKind.DETAIL  # G7: inside the face, 3 % of the drawing
     # all the background is one piece that reaches the border: no hole
     assert kit.count_blobs(result.labels == 0) == 1
 

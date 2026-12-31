@@ -86,6 +86,14 @@ def analyze(source: SketchSource, options: SketchOptions | None = None) -> Sketc
         used (plain white for a see-through picture when no colour was
         given).  The same input always gives the same output.
 
+        Every region carries a kind, decided the same way at every working
+        size: OUTLINE for dark line art (a dark region at least three times
+        longer than its thickest part), DETAIL for a small mark (under 15 %
+        of the drawing) lying within one other region when outline strokes
+        are looked through, FILL for everything else.  At least one region
+        is FILL.  What each region lies ``inside`` is worked out by the
+        contract from the region map and the outlines.
+
         Unusual things are reported in ``warnings`` (never raised): no
         background found, a very small picture that had to be enlarged,
         colours merged because of ``max_colors``.
@@ -210,8 +218,11 @@ def _run(source: object, options: object) -> SketchAnalysis:
         if box is None:
             return None, paper
         longest = max(box[2] - box[0] + 1, box[3] - box[1] + 1)
-        radius = int(math.floor(opts.close_gaps_px * longest / float(side) + 0.5))
-        return drawing_map(paper, radius), paper
+        # gaps up to twice close_gaps_px working pixels wide are bridged;
+        # measured in pixels of this view that is (rounded up, so that a
+        # small drawing that gets enlarged still has its gaps closed):
+        reach = int(math.ceil(2.0 * opts.close_gaps_px * longest / float(side) - 1e-9))
+        return drawing_map(paper, max(0, reach)), paper
 
     def colours_of(v: View, drawn: np.ndarray) -> Palette:
         rgb = v.rgb
@@ -299,7 +310,7 @@ def _run(source: object, options: object) -> SketchAnalysis:
     raster = np.zeros((out_h, out_w), dtype=np.uint8)
     raster[top : top + rows, left : left + cols] = seg.labels
     colors = [shades[i] for i in seg.palette_index]
-    kinds = classify(raster, colors, opts.work_size)
+    kinds = classify(raster, colors)
 
     box = bounding_box(current)
     assert box is not None

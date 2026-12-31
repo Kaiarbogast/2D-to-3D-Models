@@ -20,10 +20,17 @@ from ._fit import stretch_indices
 
 __all__ = ["Segmentation", "smooth_cells", "segment", "rescue", "classify"]
 
-_DARK_LUMA = 90.0
-_THIN_SHARE = 0.035
-_LONG_SHARE = 0.25
+_DARK_LUMA = 64.0
+"""A colour is dark when its brightness (0-255) is below this ..."""
+
+_DARK_CHANNEL = 160
+"""... and none of its red / green / blue values reaches this."""
+
+_STROKE_RATIO = 3
+"""A stroke is at least this many times longer than it is thick."""
+
 _DETAIL_SHARE = 0.15
+"""A detail covers less than this share of the drawing."""
 
 
 @dataclass(frozen=True)
@@ -226,74 +233,80 @@ def rescue(seg: Segmentation, side: int, fraction: float) -> Segmentation:
     return Segmentation(merged, tuple(seg.palette_index[int(old_ids[o - 1]) - 1] for o in origin))
 
 
-def classify(
-    labels: np.ndarray,
-    colors: list[tuple[int, int, int]],
-    work_size: int,
-) -> list[RegionKind]:
-    """Guess the kind of every region of the finished map.
+def _is_dark(color: tuple[int, int, int]) -> bool:
+    """True for ink-like colours: black, dark grey, navy, dark brown-black.
 
-    OUTLINE  dark (brightness below about 90 of 255), thin (no part of it
-             is more than ``max(2, 3.5 % of work_size)`` pixels from its own
-             edge) and long (the stroke - measured as the longer side of
-             its box, or its area divided by its width - is at least a
-             quarter of the drawing's longer side)
-    DETAIL   otherwise: enclosed by exactly one other region and smaller
-             than 15 % of the drawing
-    FILL     everything else; if nothing would be FILL, the largest region
-             that is not a small enclosed mark is made FILL
+    Both conditions must hold: the colour's brightness is below a quarter of
+    white, and none of its three channels is bright (which keeps a strong
+    pure blue or violet - dim to a light meter, vivid to the eye - out).
     """
-    count = len(colors)
-    facts = derive_regions(labels, colors)
-    limit = int(max(2.0, _THIN_SHARE * work_size))
-    alive = labels > 0
-    lab = labels.astype(np.int64)
-    survived = np.zeros(count + 1, dtype=np.int64)  # peeling steps each region outlasted
-    for step in range(limit):
-        cur = np.where(alive, lab, 0)
-        padded = np.zeros((cur.shape[0] + 2, cur.shape[1] + 2), dtype=np.int64)
-        padded[1:-1, 1:-1] = cur
-        keep = alive.copy()
-        keep &= padded[:-2, 1:-1] == cur
-        keep &= padded[2:, 1:-1] == cur
-        keep &= padded[1:-1, :-2] == cur
-        keep &= padded[1:-1, 2:] == cur
-        if step % 2 == 1:
-            keep &= padded[:-2, :-2] == cur
-            keep &= padded[:-2, 2:] == cur
-            keep &= padded[2:, :-2] == cur
-            keep &= padded[2:, 2:] == cur
-        alive = keep
-        survived += np.bincount(lab[alive], minlength=count + 1) > 0
-    thick = survived >= limit
+    red, green, blue = color
+    luma = 0.299 * red + 0.587 * green + 0.114 * blue
+    return luma < _DARK_LUMA and max(red, green, blue) < _DARK_CHANNEL
 
-    box = bounding_box(labels > 0)
-    assert box is not None
-    drawing_long = max(box[2] - box[0] + 1, box[3] - box[1] + 1)
+
+def _holds_square(mask: np.ndarray, size: int) -> bool:
+    """True if ``mask`` has a ``size`` x ``size`` block of True somewhere."""
+    h, w = mask.shape
+    if size > h or size > w:
+        return False
+    total = np.zeros((h + 1, w + 1), dtype=np.int64)
+    total[1:, 1:] = mask.cumsum(axis=0, dtype=np.int64).cumsum(axis=1)
+    inside = total[size:, size:] - total[:-size, size:] - total[size:, :-size] + total[:-size, :-size]
+    return bool((inside == size * size).any())
+
+
+def _stroke_like(labels: np.ndarray, region_id: int, bbox: tuple[int, int, int, int]) -> bool:
+    """True if the region is at least three times longer than it is thick.
+
+    Long   the longer side of the box around it.
+    Thick  its thickest part: the side of the largest upright square that
+           fits completely inside it.
+    Both are measured in working pixels, so the answer is the same shape
+    question at every working size.
+    """
+    x0, y0, x1, y1 = bbox
+    longest = max(x1 - x0 + 1, y1 - y0 + 1)
+    mask = labels[y0 : y1 + 1, x0 : x1 + 1] == region_id
+    # the smallest square that would make it too thick: side > longest / 3
+    return not _holds_square(mask, longest // _STROKE_RATIO + 1)
+
+
+def classify(labels: np.ndarray, colors: list[tuple[int, int, int]]) -> list[RegionKind]:
+    """Guess the kind of every region of the finished map (rule G7).
+
+    Decided in this order, none of it depending on the working size:
+
+    OUTLINE  dark (see ``_is_dark``) and stroke-like: at least three times
+             longer - along the box around it - than its thickest part.  The
+             line round a whole figure and the small ring round an eye both
+             qualify; a round pupil or a dark body does not.
+    DETAIL   not an outline, the contract's ``inside`` is set for it (it lies
+             within one other region when outline strokes are looked
+             through) and it covers less than 15 % of the drawing.
+    FILL     everything else.
+
+    A result needs at least one FILL.  That can only fail when every region
+    is an outline (a drawing of bare pen strokes); the largest stroke is
+    then labelled FILL instead.
+
+    Inputs: the label map (0 = background, 1..N) and N colours.  Output: N
+    kinds, ``kinds[i]`` for region id ``i + 1``.
+    """
+    facts = derive_regions(labels, colors)
+    outline = [
+        _is_dark(region.color) and _stroke_like(labels, region.id, region.bbox) for region in facts
+    ]
+    if all(outline):
+        outline[0] = False  # regions come largest first
+    kinds = [RegionKind.OUTLINE if line else RegionKind.FILL for line in outline]
+    # "inside" depends on which regions are outlines, so it is asked for only now
     drawn = int(np.count_nonzero(labels))
-    kinds = []
-    small_inside = []  # regions that would be DETAIL if they were not line art
-    for region in facts:
-        red, green, blue = region.color
-        luma = 0.299 * red + 0.587 * green + 0.114 * blue
-        # how long the stroke is: the box around it, or - for rings and
-        # curls - its area divided by its width
-        stroke = region.area_px / float(2 * int(survived[region.id]) + 1)
-        long_side = max(
-            region.bbox[2] - region.bbox[0] + 1, region.bbox[3] - region.bbox[1] + 1, stroke
-        )
-        detail = region.enclosed_by is not None and region.area_px < _DETAIL_SHARE * drawn
-        small_inside.append(detail)
-        if luma < _DARK_LUMA and not thick[region.id] and long_side >= _LONG_SHARE * drawing_long:
-            kinds.append(RegionKind.OUTLINE)
-        elif detail:
-            kinds.append(RegionKind.DETAIL)
-        else:
-            kinds.append(RegionKind.FILL)
-    if RegionKind.FILL not in kinds:
-        # A drawing made of line art only: its largest line that is not a
-        # small enclosed mark becomes the body.  (Regions come largest
-        # first, and the one reaching the background is never enclosed.)
-        choice = small_inside.index(False) if False in small_inside else 0
-        kinds[choice] = RegionKind.FILL
+    for region in derive_regions(labels, colors, kinds):
+        if (
+            region.kind is not RegionKind.OUTLINE
+            and region.inside is not None
+            and region.area_px < _DETAIL_SHARE * drawn
+        ):
+            kinds[region.id - 1] = RegionKind.DETAIL
     return kinds

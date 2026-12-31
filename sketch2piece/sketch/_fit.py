@@ -2,9 +2,11 @@
 
 The drawing is cropped to what was actually drawn and scaled so that its
 longer side fills the working grid.  Each working pixel is decided by a vote
-of the picture pixels it covers - with one twist: anything thinner than a
-working pixel (a pen line) would lose every vote, so thin lines are found
-first and given priority.  That keeps outlines black and unbroken.
+of the picture pixels it covers - with one twist: a pen line about as wide
+as a working pixel, or thinner, can lose every vote (half of it falls on
+one working pixel, half on the next), so such lines are found first and
+given priority.  That keeps outlines black and unbroken, and with them the
+colours they hold apart.
 """
 
 from __future__ import annotations
@@ -13,15 +15,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ._grid import block_sum, bounding_box, label_equal, open_square, uniform_cover
+from ._grid import block_sum, bounding_box, label_equal, open_square, uniform_cover, window_sum
 from ._palette import NONE
 
 __all__ = ["Fit", "fit_to_grid", "fill_pockets", "stretch_indices"]
-
-_THIN_SHARE = 0.12
-"""A thin line must cover at least this share of a working pixel's drawn
-area to win it from the surrounding colour."""
-
 
 def stretch_indices(source: int, target: int) -> np.ndarray:
     """For each of ``target`` evenly spread sample positions, the index of
@@ -60,25 +57,63 @@ class Fit:
         return out
 
 
-def _thin_lines(fine: np.ndarray, inside: np.ndarray, factor: int) -> np.ndarray:
-    """Mark the sub-samples that belong to something thinner than a working
-    pixel: no ``factor`` x ``factor`` square of their own colour covers them
-    *and* none covers a direct neighbour of the same colour.  The second
-    condition leaves out the ragged rim of broad areas, which is not a line.
+def _narrow_square(factor: int) -> int:
+    """Side of the smallest square a line must hold to count as 'medium'
+    rather than 'thin' (see ``_line_parts``)."""
+    return factor + 1 - factor % 2
+
+
+def _line_parts(
+    fine: np.ndarray, inside: np.ndarray, factor: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Find the sub-samples that belong to lines: things too narrow to be
+    sure of a working pixel in a plain vote.
+
+    Returns three yes/no maps:
+
+    thin    no square ``_narrow_square(factor)`` across in its own colour
+            covers the sub-sample.  Such a line can fall half on one working
+            pixel and half on the next and lose both.
+    medium  such a square covers it, but no square ``2 * factor - 1``
+            across does - only that size holds a whole working pixel
+            wherever it lies.  A line like this wins most of the time but
+            can still be outvoted where it bends or changes width.
+    joins   the thin sub-samples that hold two parts of their colour
+            together (take one away and a one-pixel line falls in two).
+
+    Left out of thin and medium: broad areas and the sub-samples lying
+    right against one (the ragged rim of an area is not a line) - except
+    the sub-sample where a line joins the area.  It is one that holds two
+    parts of its colour together and stays, so the line is not cut off from
+    what it runs into.
     """
-    core = uniform_cover(fine, factor)
-    near = core.copy()
+    narrow = _narrow_square(factor)
+    covered = uniform_cover(fine, narrow)
+    broad = max(narrow, 2 * factor - 1)
+    core = covered if broad == narrow else uniform_cover(fine, broad)
     h, w = fine.shape
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            if dy == 0 and dx == 0:
-                continue
-            ys = slice(max(0, dy), h + min(0, dy))
-            xs = slice(max(0, dx), w + min(0, dx))
-            yq = slice(max(0, -dy), h + min(0, -dy))
-            xq = slice(max(0, -dx), w + min(0, -dx))
-            near[ys, xs] |= core[yq, xq] & (fine[yq, xq] == fine[ys, xs])
-    return inside & ~near
+    padded = np.full((h + 2, w + 2), -1, dtype=np.int16)
+    padded[1:-1, 1:-1] = fine
+    core_padded = np.zeros((h + 2, w + 2), dtype=bool)
+    core_padded[1:-1, 1:-1] = core
+    # the eight neighbours, walking round the sub-sample: E, NE, N, NW, W, SW, S, SE
+    ring = ((0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0), (1, 1))
+    same = []
+    by_core = np.zeros((h, w), dtype=bool)
+    for dy, dx in ring:
+        there = padded[1 + dy : h + 1 + dy, 1 + dx : w + 1 + dx] == fine
+        same.append(there)
+        by_core |= there & core_padded[1 + dy : h + 1 + dy, 1 + dx : w + 1 + dx]
+    # how many separate parts of its own colour the sub-sample touches
+    # (the classic count: a missing side neighbour followed, going round,
+    # by a present one starts a new part)
+    parts = np.zeros((h, w), dtype=np.int8)
+    for k in (0, 2, 4, 6):
+        parts += ~same[k] & (same[k + 1] | same[(k + 2) % 8])
+    joining = parts >= 2
+    line = inside & ~core & (~by_core | joining)
+    thin = line & ~covered
+    return thin, line & covered, thin & joining
 
 
 def fill_pockets(cells: np.ndarray, paper_color: int) -> np.ndarray:
@@ -131,28 +166,65 @@ def fit_to_grid(drawing: np.ndarray, labels: np.ndarray, colors: int, side: int)
 
     half = (factor + 1) // 2
     drawn = block_sum(inside, factor)
+    block = (np.arange(rows * factor) // factor)[:, None] * cols + (np.arange(cols * factor) // factor)[None, :]
+    slot = block * colors + fine.astype(np.int64)
+
+    def count(which: np.ndarray) -> np.ndarray:
+        """Per working pixel and colour: how many of these sub-samples."""
+        tally = np.bincount(slot[which], minlength=rows * cols * colors)
+        return tally.astype(np.int32).reshape(rows, cols, colors)
+
+    votes = count(inside)
+    thin, medium, joins = _line_parts(fine, inside, factor)
+    has_thin = count(thin) > 0
+    line_votes = count(thin | medium)
+    join_votes = count(joins)
+    # A line claims a working pixel when
+    #  * a thin part of it runs through - at least half a pixel-width of the
+    #    line lies there (a slanting line that falls on two working pixels
+    #    always has that much in one of them) - and it really is a line
+    #    passing through: this working pixel and the eight around it hold
+    #    more than two pixel-widths of it (a stray speck, or a nick in the
+    #    edge of a colour area, has less), or the piece in this pixel is
+    #    what holds two parts of the colour together; or
+    #  * enough of the line as a whole lies there - as much as the best of
+    #    the (up to four) working pixels a medium line is spread over is
+    #    certain to get.
+    around = window_sum(window_sum(line_votes, -1, 1, 0), -1, 1, 1)
+    share = ((_narrow_square(factor) + 1) // 2) ** 2
+    passing = (around > 2 * factor) | (join_votes > 0)
+    claims = (has_thin & (line_votes >= half) & passing) | (line_votes >= share)
+    del has_thin, around, passing
+    by_line = claims.any(axis=2)
+
+    # A working pixel belongs to the drawing when at least half of it is
+    # drawn on, when a thin shape (a lone pen line) runs through it, or when
+    # a line claims it - the outline round a figure must not lose the
+    # pixels it shares with the paper, or the colour inside would leak out.
     solid = drawn * 2 >= factor * factor
     thin_shape = inside & ~open_square(inside, factor)
-    mask = solid | (block_sum(thin_shape, factor) >= half)
+    mask = solid | (block_sum(thin_shape, factor) >= half) | by_line
     if not mask.any():
         mask = drawn > 0
 
-    block = (np.arange(rows * factor) // factor)[:, None] * cols + (np.arange(cols * factor) // factor)[None, :]
-    slot = block * colors + fine.astype(np.int64)
-    votes = np.bincount(slot[inside], minlength=rows * cols * colors).reshape(rows, cols, colors)
-    thin_line = _thin_lines(fine, inside, factor)
-    thin_votes = np.bincount(slot[thin_line], minlength=rows * cols * colors).reshape(rows, cols, colors)
-    needed = np.maximum(half, np.ceil(_THIN_SHARE * drawn))[:, :, None]
-    thin_votes = np.where(thin_votes >= needed, thin_votes, 0)
-    by_line = thin_votes.max(axis=2) > 0
-    # a tie goes to the rarer colour: a line exactly one working pixel wide
-    # that straddles two pixels would otherwise lose both of them
+    # Who gets a working pixel.  Where lines claim it: the line with most
+    # sub-samples that hold it together there (losing those would break
+    # it; a dead end can spare a pixel), then the one with most line there.
+    # Everywhere else: the colour with most sub-samples.  Ties go to the
+    # colour that is rarer in the drawing as a whole - usually the pen.
     totals = np.bincount(fine[inside].astype(np.int64), minlength=colors)
-    rank = np.empty(colors, dtype=np.int64)
-    rank[np.argsort(totals, kind="stable")] = np.arange(colors)
-    bonus = 0.5 * (colors - rank) / float(colors + 1)
-    cells = np.where(
-        by_line, (thin_votes + bonus).argmax(axis=2), (votes + bonus).argmax(axis=2)
-    ).astype(np.int64)
+    rank = np.empty(colors, dtype=np.int32)
+    rank[np.argsort(totals, kind="stable")] = np.arange(colors, dtype=np.int32)
+    rarity = np.int32(colors - 1) - rank
+    cells = (votes * np.int32(colors) + rarity).argmax(axis=2)
+    if by_line.any():
+        line_rank = join_votes
+        line_rank *= np.int32(factor * factor + 1)
+        line_rank += line_votes
+        line_rank *= np.int32(colors)
+        line_rank += rarity
+        line_rank[~claims] = -1
+        cells = np.where(by_line, line_rank.argmax(axis=2), cells)
+    cells = cells.astype(np.int64)
     cells[~mask] = -1
     return Fit(cells, box, factor, rows_of, cols_of)

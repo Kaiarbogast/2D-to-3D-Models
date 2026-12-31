@@ -9,10 +9,11 @@ other; the helpers are handed out through the session fixture ``kit``.
 
 What is in here
     * meshes built by hand: one triangle, a tetrahedron, a cube with one
-      colour per side, a ball, a very large ball
+      colour per side (also with those colours in a texture), a ball, a very
+      large ball
     * our own readers for the four file types (GLB, STL, PLY, OBJ), written
       with ``struct`` / ``json`` from the public format descriptions
-    * ``check_*`` functions: one per rule E1-E6, plus ``check_everything``
+    * ``check_*`` functions: one per rule E1-E6 and E10, plus ``check_everything``
     * tiny reference writers, used only to prove that the readers and checks
       accept a correct file and reject a broken one
 """
@@ -21,8 +22,10 @@ from __future__ import annotations
 
 import html
 import html.parser
+import io
 import itertools
 import json
+import math
 import os
 import re
 import struct
@@ -33,7 +36,17 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from contracts.export import PREVIEW_KEY, VIEWER_KEY, ExportFormat, ExportOptions, ExportResult
+from contracts.export import (
+    MTL_KEY,
+    PREVIEW_KEY,
+    SPRITES_KEY,
+    SPRITES_META_KEY,
+    TEXTURE_KEY,
+    VIEWER_KEY,
+    ExportFormat,
+    ExportOptions,
+    ExportResult,
+)
 from contracts.mesh import Mesh
 
 RED = (255, 0, 0)
@@ -322,11 +335,77 @@ def read_png(path):
 
 
 # --------------------------------------------------------------------------
+# Textured meshes (revision 2)
+# --------------------------------------------------------------------------
+SIDE_ORDER = list(CUBE_SIDES)  # front, back, right, left, top, bottom
+
+
+def side_texture() -> np.ndarray:
+    """A picture 96 wide and 64 high made of six 32 x 32 blocks, one per cube
+    side: top row front, back, right; bottom row left, top, bottom."""
+    picture = np.zeros((64, 96, 3), dtype=np.uint8)
+    for k, side in enumerate(SIDE_ORDER):
+        row, col = divmod(k, 3)
+        picture[32 * row : 32 * row + 32, 32 * col : 32 * col + 32] = CUBE_SIDES[side][1]
+    return picture
+
+
+def _side_uvs(k: int) -> list:
+    """UVs for the four corners of side ``k``, well inside its colour block."""
+    row, col = divmod(k, 3)
+    u0, u1 = (32 * col + 8) / 96.0, (32 * col + 24) / 96.0
+    v0, v1 = (32 * row + 8) / 64.0, (32 * row + 24) / 64.0
+    return [(u0, v1), (u1, v1), (u1, v0), (u0, v0)]
+
+
+def textured_cube(size: float = 20.0, welded: bool = False) -> Mesh:
+    """The cube of :func:`cube`, but its six side colours live in a TEXTURE
+    and every point is mid-grey - so any side colour seen in a file or picture
+    came from the texture.  ``welded`` = only eight points, each shared by
+    three sides, so the texture has a seam at every edge of the cube."""
+    plain = cube(size)
+    uvs = []
+    for k in range(6):
+        q = _side_uvs(k)
+        uvs += [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]
+    vertices, faces = plain.vertices, plain.faces
+    if welded:
+        vertices, inverse = np.unique(plain.vertices, axis=0, return_inverse=True)
+        faces = np.asarray(inverse).reshape(-1)[plain.faces]
+    colors = np.full((len(vertices), 3), 128, dtype=np.uint8)
+    return Mesh(vertices=vertices, faces=faces, colors=colors, corner_uvs=uvs, texture=side_texture())
+
+
+def with_texture(mesh: Mesh, height: int = 32, width: int = 48, seed: int = 0) -> Mesh:
+    """Any mesh with a made-up texture: a patterned picture, and UVs taken
+    from each corner's X and Y position (plus a per-triangle shift, so
+    neighbouring triangles disagree and the texture has seams)."""
+    rng = np.random.default_rng(seed)
+    picture = rng.integers(0, 256, size=(height, width, 3)).astype(np.uint8)
+    lo, hi = np.asarray(mesh.bounds[0]), np.asarray(mesh.bounds[1])
+    span = np.where(hi - lo > 0, hi - lo, 1.0)
+    unit = (mesh.vertices.astype(np.float64) - lo) / span
+    uvs = unit[mesh.faces][:, :, :2] * 0.8
+    uvs = uvs + rng.random((mesh.face_count, 1, 2)) * 0.2
+    return Mesh(vertices=mesh.vertices, faces=mesh.faces, colors=mesh.colors, corner_uvs=np.clip(uvs, 0.0, 1.0), texture=picture)
+
+
+def decode_png(data: bytes) -> tuple:
+    """(mode, pixels as RGB) of PNG bytes."""
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG (wrong file signature)"
+    with Image.open(io.BytesIO(data)) as picture:
+        picture.load()
+        assert picture.format == "PNG"
+        return picture.mode, np.asarray(picture.convert("RGB"))
+
+
+# --------------------------------------------------------------------------
 # Checks, one per rule
 # --------------------------------------------------------------------------
 def check_glb(path, mesh: Mesh, normals: str = "unit"):
-    """E1.  ``normals``: 'unit' (every normal has length 1), 'finite' (meshes
-    with zero-area triangles, where a direction cannot be computed) or 'any'."""
+    """E1, without or with a texture (``mesh.has_texture``).  ``normals``:
+    'unit' (every normal has length 1), 'finite' (meshes with zero-area
+    triangles, where a direction cannot be computed) or 'any'."""
     n, m = mesh.vertex_count, mesh.face_count
     glb = read_glb(path)
     assert glb.magic == b"glTF", "E1: the file must start with the bytes 'glTF'"
@@ -351,52 +430,118 @@ def check_glb(path, mesh: Mesh, normals: str = "unit"):
     primitive = primitives[0]
     assert primitive.get("mode", 4) == 4, "E1: the primitive must be triangles (mode 4)"
     attributes = primitive["attributes"]
-    for name in ("POSITION", "NORMAL", "COLOR_0"):
+    textured = mesh.has_texture
+    for name in ("POSITION", "NORMAL", "TEXCOORD_0" if textured else "COLOR_0"):
         assert name in attributes, f"E1: attribute {name} is missing"
     assert "indices" in primitive, "E1: the primitive has no index accessor"
-    assert "uri" not in doc["buffers"][0], "E1: a GLB keeps its data in the BIN chunk, not in another file"
+    for buffer in doc["buffers"]:
+        assert "uri" not in buffer, "E1: a GLB keeps its data in the BIN chunk, not in another file"
+    for image in doc.get("images") or []:
+        assert "uri" not in image, "E1: a picture must be inside the file, never a separate file or a web address"
     assert int(doc["buffers"][0]["byteLength"]) <= len(binary), "E1: buffer is longer than the BIN chunk"
 
     accessor, positions = glb_accessor(doc, binary, attributes["POSITION"])
     assert accessor["componentType"] == 5126 and accessor["type"] == "VEC3", "E1: POSITION must be float vec3"
-    assert accessor["count"] == n, f"E1: POSITION count {accessor['count']}, expected {n}"
-    assert np.array_equal(positions, mesh.vertices), "E1: positions must be the mesh vertices unchanged"
-    lo, hi = mesh.bounds
+    p = accessor["count"]
+    if textured:
+        assert p >= n, f"E1: with a texture POSITION has P >= N entries, got {p} for N = {n}"
+    else:
+        assert p == n, f"E1: POSITION count {p}, expected {n}"
+        assert np.array_equal(positions, mesh.vertices), "E1: positions must be the mesh vertices unchanged"
     assert "min" in accessor and "max" in accessor, "E1: POSITION needs min and max"
     assert len(accessor["min"]) == 3 and len(accessor["max"]) == 3, "E1: POSITION min and max need three numbers each"
+    lo, hi = positions.min(axis=0).tolist(), positions.max(axis=0).tolist()
     for got, want in zip(list(accessor["min"]) + list(accessor["max"]), lo + hi):
         assert abs(got - want) <= 1e-5 * max(1.0, abs(want)), f"E1: POSITION min/max {got} should be {want}"
 
     accessor, normal = glb_accessor(doc, binary, attributes["NORMAL"])
     assert accessor["componentType"] == 5126 and accessor["type"] == "VEC3", "E1: NORMAL must be float vec3"
-    assert accessor["count"] == n, f"E1: NORMAL count {accessor['count']}, expected {n}"
+    assert accessor["count"] == p, f"E1: NORMAL count {accessor['count']}, expected {p}"
     if normals != "any":
         assert np.isfinite(normal).all(), "E1: a normal is NaN or infinite"
     if normals == "unit":
         length = np.linalg.norm(normal.astype(np.float64), axis=1)
         assert np.allclose(length, 1.0, atol=1e-3), "E1: normals must have length 1"
 
-    accessor, colour = glb_accessor(doc, binary, attributes["COLOR_0"])
-    assert accessor["count"] == n, f"E1: COLOR_0 count {accessor['count']}, expected {n}"
-    assert accessor["type"] in ("VEC3", "VEC4"), "E1: COLOR_0 must be vec3 or vec4"
-    if accessor["componentType"] == 5126:
-        colour = colour.astype(np.float64)
-    else:
-        assert accessor["componentType"] in (5121, 5123), "E1: COLOR_0 must be float or unsigned normalised"
-        assert accessor.get("normalized") is True, "E1: integer colours must be marked normalized"
-        colour = colour.astype(np.float64) / (255.0 if accessor["componentType"] == 5121 else 65535.0)
-    expected = srgb_to_linear(mesh.colors.astype(np.float64) / 255.0)
-    worst = float(np.abs(colour[:, :3] - expected).max())
-    assert worst <= 0.02, f"E1: colours must be stored in linear light (largest difference {worst:.3f})"
-    if colour.shape[1] == 4:
-        assert np.allclose(colour[:, 3], 1.0, atol=0.01), "E1: the model is opaque, alpha must be 1"
-
     accessor, index = glb_accessor(doc, binary, primitive["indices"])
     assert accessor["type"] == "SCALAR" and accessor["componentType"] in (5121, 5123, 5125), "E1: bad index accessor"
     assert accessor["count"] == 3 * m, f"E1: index count {accessor['count']}, expected {3 * m}"
-    assert int(index.max()) < n
-    assert np.array_equal(canonical_faces(index.reshape(-1, 3)), canonical_faces(mesh.faces)), (
-        "E1: the indices must describe the mesh's triangles"
+    assert int(index.max()) < p
+    index = index.astype(np.int64).reshape(-1, 3)
+
+    if not textured:
+        accessor, colour = glb_accessor(doc, binary, attributes["COLOR_0"])
+        assert accessor["count"] == n, f"E1: COLOR_0 count {accessor['count']}, expected {n}"
+        assert accessor["type"] in ("VEC3", "VEC4"), "E1: COLOR_0 must be vec3 or vec4"
+        if accessor["componentType"] == 5126:
+            colour = colour.astype(np.float64)
+        else:
+            assert accessor["componentType"] in (5121, 5123), "E1: COLOR_0 must be float or unsigned normalised"
+            assert accessor.get("normalized") is True, "E1: integer colours must be marked normalized"
+            colour = colour.astype(np.float64) / (255.0 if accessor["componentType"] == 5121 else 65535.0)
+        expected = srgb_to_linear(mesh.colors.astype(np.float64) / 255.0)
+        worst = float(np.abs(colour[:, :3] - expected).max())
+        assert worst <= 0.02, f"E1: colours must be stored in linear light (largest difference {worst:.3f})"
+        if colour.shape[1] == 4:
+            assert np.allclose(colour[:, 3], 1.0, atol=0.01), "E1: the model is opaque, alpha must be 1"
+        assert np.array_equal(canonical_faces(index), canonical_faces(mesh.faces)), (
+            "E1: the indices must describe the mesh's triangles"
+        )
+        return doc, normal
+
+    # ---- with a texture
+    assert "COLOR_0" not in attributes, "E1: with a texture there is no COLOR_0 (it would be multiplied into the texture)"
+    accessor, uv = glb_accessor(doc, binary, attributes["TEXCOORD_0"])
+    assert accessor["type"] == "VEC2" and accessor["count"] == p, f"E1: TEXCOORD_0 must hold {p} vec2 values"
+    if accessor["componentType"] == 5126:
+        uv, slack = uv.astype(np.float64), 1e-6
+    else:
+        assert accessor["componentType"] in (5121, 5123) and accessor.get("normalized") is True, "E1: bad TEXCOORD_0 type"
+        scale = 255.0 if accessor["componentType"] == 5121 else 65535.0
+        uv, slack = uv.astype(np.float64) / scale, 0.51 / scale
+    # Triangle i of the file is triangle i of the mesh.  The file may start a
+    # triangle at another of its corners (same winding); positions and UVs
+    # must then be turned together.
+    mesh_faces = mesh.faces.astype(np.int64)
+    wanted_uv = mesh.corner_uvs.astype(np.float64)
+    turn = np.full(m, -1, dtype=np.int64)
+    places = np.zeros(m, dtype=bool)
+    for r in (2, 1, 0):
+        cols = (np.arange(3) + r) % 3
+        same_place = (positions[index] == mesh.vertices[mesh_faces[:, cols]]).all(axis=(1, 2))
+        same_uv = (np.abs(uv[index] - wanted_uv[:, cols]) <= slack).all(axis=(1, 2))
+        places |= same_place
+        turn[same_place & same_uv] = r
+    assert places.all(), "E1: triangle i of the file must be triangle i of the mesh, with the mesh's three positions"
+    assert (turn >= 0).all(), (
+        f"E1: the TEXCOORD_0 values of triangle i must be mesh.corner_uvs[i] (no flip); "
+        f"{int((turn < 0).sum())} of {m} triangles have other values"
+    )
+    aligned = mesh_faces[np.arange(m)[:, None], (np.arange(3)[None, :] + turn[:, None]) % 3]
+    # "Normals are those of the welded mesh": copies of one mesh point share its normal
+    origin = np.full(p, -1, dtype=np.int64)
+    origin[index.reshape(-1)] = aligned.reshape(-1)
+    used = origin >= 0
+    first = np.full(n, -1, dtype=np.int64)
+    rows = np.nonzero(used)[0]
+    first[origin[rows][::-1]] = rows[::-1]
+    spread = float(np.abs(normal[rows].astype(np.float64) - normal[first[origin[rows]]].astype(np.float64)).max())
+    if normals != "any":
+        assert spread <= 1e-4, "E1: the copies of one mesh point must share one normal (smooth shading across texture seams)"
+
+    assert "material" in primitive and doc.get("materials"), "E1: a textured mesh needs a material"
+    material = doc["materials"][primitive["material"]]
+    slot = (material.get("pbrMetallicRoughness") or {}).get("baseColorTexture")
+    assert slot is not None, "E1: the material must have a baseColorTexture"
+    assert slot.get("texCoord", 0) == 0
+    image = doc["images"][doc["textures"][slot["index"]]["source"]]
+    assert image.get("mimeType") == "image/png", "E1: the texture must be stored as PNG (mimeType image/png)"
+    assert "bufferView" in image, "E1: the texture must be stored inside the file (an image with a bufferView)"
+    view = doc["bufferViews"][image["bufferView"]]
+    start = int(view.get("byteOffset", 0))
+    _, pixels = decode_png(bytes(binary[start : start + int(view["byteLength"])]))
+    assert pixels.shape == mesh.texture.shape and np.array_equal(pixels, mesh.texture), (
+        "E1: the embedded PNG must decode to exactly mesh.texture"
     )
     return doc, normal
 
@@ -474,10 +619,24 @@ def check_ply(path, mesh: Mesh):
     return ply
 
 
+def read_obj_lines(path) -> dict:
+    """The words of an OBJ file's lines, grouped by their first word."""
+    text = Path(path).read_bytes().decode("utf-8", errors="replace")
+    groups: dict = {"v": [], "vt": [], "f": [], "mtllib": [], "usemtl": []}
+    for line in text.splitlines():
+        words = line.split()
+        if words and words[0] in groups and line.startswith(words[0] + " "):
+            groups[words[0]].append(words[1:])
+    return groups
+
+
 def check_obj(path, mesh: Mesh):
-    """E4."""
+    """E4, without or with a texture.  With one, the companion ``.mtl`` and
+    ``_texture.png`` next to the OBJ are checked too."""
+    path = Path(path)
     n, m = mesh.vertex_count, mesh.face_count
-    v_lines, f_lines = read_obj(path)
+    lines = read_obj_lines(path)
+    v_lines, f_lines = lines["v"], lines["f"]
     assert len(v_lines) == n, f"E4: {len(v_lines)} lines start with 'v ', expected {n}"
     assert len(f_lines) == m, f"E4: {len(f_lines)} lines start with 'f ', expected {m}"
     assert all(len(words) == 6 for words in v_lines), "E4: every vertex line must be 'v x y z r g b'"
@@ -488,16 +647,403 @@ def check_obj(path, mesh: Mesh):
     )
     colour = numbers[:, 3:]
     assert colour.min() >= 0.0 and colour.max() <= 1.0, "E4: colours must be decimals between 0 and 1"
-    srgb = mesh.colors.astype(np.float64) / 255.0
-    # the contract says "0-1 decimals" without naming sRGB or linear: accept either
-    assert np.allclose(colour, srgb, atol=0.01) or np.allclose(colour, srgb_to_linear(srgb), atol=0.01), (
-        "E4: colours must be the mesh colours as 0-1 decimals"
-    )
+    worst = float(np.abs(colour - mesh.colors.astype(np.float64) / 255.0).max())
+    assert worst <= 0.002, f"E4: colours must be the mesh's colour numbers divided by 255 (off by {worst:.4f})"
     assert all(len(words) == 3 for words in f_lines), "E4: every face line must name three corners"
-    index = np.array([[int(word.split("/")[0]) for word in words] for words in f_lines], dtype=np.int64)
+
+    if not mesh.has_texture:
+        assert all(word.isdigit() for words in f_lines for word in words), "E4: without a texture the face lines are 'f a b c'"
+        index = np.array(f_lines, dtype=np.int64)
+        assert index.min() >= 1 and index.max() <= n, "E4: face indices are 1-based and must be in range"
+        assert np.array_equal(canonical_faces(index - 1), canonical_faces(mesh.faces)), "E4: faces must be the mesh's triangles"
+        return numbers, index
+
+    # ---- with a texture
+    pairs = [[word.split("/") for word in words] for words in f_lines]
+    assert all(len(pair) == 2 and pair[0].isdigit() and pair[1].isdigit() for corner in pairs for pair in corner), (
+        "E4: with a texture the face lines are 'f a/ta b/tb c/tc'"
+    )
+    both = np.array(pairs, dtype=np.int64)  # (M, 3, 2)
+    index, uv_index = both[:, :, 0], both[:, :, 1]
     assert index.min() >= 1 and index.max() <= n, "E4: face indices are 1-based and must be in range"
     assert np.array_equal(canonical_faces(index - 1), canonical_faces(mesh.faces)), "E4: faces must be the mesh's triangles"
+    vt = lines["vt"]
+    assert vt, "E4: with a texture there are 'vt u v' lines"
+    assert all(len(words) >= 2 for words in vt)
+    vt = np.array([words[:2] for words in vt], dtype=np.float64)
+    assert uv_index.min() >= 1 and uv_index.max() <= len(vt), "E4: a face names a 'vt' line that does not exist"
+    wanted = np.concatenate([mesh.corner_uvs[..., :1], 1.0 - mesh.corner_uvs[..., 1:]], axis=-1).astype(np.float64)
+    worst = _uv_mismatch(index - 1, vt[uv_index - 1], mesh.faces.astype(np.int64), wanted)
+    assert worst <= 2e-4, f"E4: the 'vt' of a corner must be (u, 1 - v) of mesh.corner_uvs (off by {worst:.5f})"
+
+    stem = path.name[: -len(".obj")]
+    assert [stem + ".mtl"] in lines["mtllib"], f"E4: a line 'mtllib {stem}.mtl' is needed"
+    assert lines["usemtl"] and all(len(words) == 1 for words in lines["usemtl"]), "E4: a 'usemtl <name>' line is needed"
+    mtl_path, png_path = path.with_name(stem + ".mtl"), path.with_name(stem + "_texture.png")
+    assert mtl_path.is_file(), f"E4: {mtl_path.name} must be written next to the OBJ"
+    assert png_path.is_file(), f"E4: {png_path.name} must be written next to the OBJ"
+    mtl = [line.split() for line in mtl_path.read_bytes().decode("utf-8", errors="replace").splitlines()]
+    maps = [words[1:] for words in mtl if words and words[0] == "map_Kd"]
+    assert maps and all(words and words[-1] == stem + "_texture.png" for words in maps), (
+        f"E4: the .mtl needs a line 'map_Kd {stem}_texture.png'"
+    )
+    defined = {words[1] for words in mtl if len(words) == 2 and words[0] == "newmtl"}
+    assert {words[0] for words in lines["usemtl"]} <= defined, "E4: the material the OBJ uses must be defined in the .mtl"
+    _, pixels = decode_png(png_path.read_bytes())
+    assert pixels.shape == mesh.texture.shape and np.array_equal(pixels, mesh.texture), (
+        "E4: the texture PNG must decode to exactly mesh.texture"
+    )
     return numbers, index
+
+
+def _rotated(faces: np.ndarray, *others):
+    """Each triangle turned so that its smallest corner number comes first
+    (the winding is kept).  ``others`` - arrays with one row of three entries
+    per triangle - are turned the same way and returned as well."""
+    f = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    cols = (f.argmin(axis=1)[:, None] + np.arange(3)[None, :]) % 3
+    rows = np.arange(len(f))[:, None]
+    if not others:
+        return f[rows, cols]
+    return (f[rows, cols],) + tuple(np.asarray(other)[rows, cols] for other in others)
+
+
+def _uv_mismatch(file_faces, file_uv, mesh_faces, mesh_uv) -> float:
+    """The largest difference between the UVs the file gives a corner and the
+    UVs the mesh gives it.  The file may list the triangles in any order and
+    start each at any corner; where the mesh has the same triangle more than
+    once (with different UVs), the best pairing counts."""
+    ff, fu = _rotated(file_faces, file_uv)
+    mf, mu = _rotated(mesh_faces, mesh_uv)
+    order_f, order_m = np.lexsort(ff.T[::-1]), np.lexsort(mf.T[::-1])
+    ff, fu, mf, mu = ff[order_f], fu[order_f], mf[order_m], mu[order_m]
+    assert np.array_equal(ff, mf), "E4: faces must be the mesh's triangles"
+    off = np.abs(fu - mu).reshape(len(ff), -1).max(axis=1)
+    again = np.zeros(len(ff), dtype=bool)
+    again[1:] = (ff[1:] == ff[:-1]).all(axis=1)
+    again[:-1] |= again[1:]
+    worst = float(off[~again].max()) if (~again).any() else 0.0
+    rows = np.nonzero(again)[0]
+    start = 0
+    while start < len(rows):  # runs of one triangle listed several times
+        stop = start + 1
+        while stop < len(rows) and rows[stop] == rows[stop - 1] + 1 and (ff[rows[stop]] == ff[rows[start]]).all():
+            stop += 1
+        run = rows[start:stop]
+        cost = np.abs(fu[run][:, None] - mu[run][None, :]).reshape(len(run), len(run), -1).max(axis=2)
+        if len(run) <= 6:
+            best = min(max(cost[i, j] for i, j in enumerate(order)) for order in itertools.permutations(range(len(run))))
+        else:  # many copies: pair each file triangle with the nearest copy still free
+            free, best = list(range(len(run))), 0.0
+            for i in range(len(run)):
+                j = min(free, key=lambda c: cost[i, c])
+                free.remove(j)
+                best = max(best, cost[i, j])
+        worst = max(worst, float(best))
+        start = stop
+    return worst
+
+
+# --------------------------------------------------------------------------
+# E10: the sprite sheet
+# --------------------------------------------------------------------------
+SPRITE_META_KEYS = {
+    "image", "frames", "columns", "rows", "frame_width", "frame_height", "step_deg", "tilt_deg", "anchor", "mm_per_pixel",
+}
+
+
+def sprite_layout(frames: int) -> tuple[int, int]:
+    """(columns, rows) = (ceil(sqrt(F)), ceil(F / columns))."""
+    columns = math.isqrt(frames)
+    if columns * columns < frames:
+        columns += 1
+    return columns, -(-frames // columns)
+
+
+def sprite_axes(k: int, frames: int, tilt_deg: float):
+    """The camera of frame ``k`` as three unit vectors (right, up, toward the
+    camera).  It has walked ``k * 360 / F`` degrees round the vertical axis,
+    starting on the +Z side and setting off toward +X, and looks down by
+    ``tilt_deg``."""
+    a, t = math.radians(k * 360.0 / frames), math.radians(tilt_deg)
+    right = np.array([math.cos(a), 0.0, -math.sin(a)])
+    up = np.array([-math.sin(a) * math.sin(t), math.cos(t), -math.cos(a) * math.sin(t)])
+    toward = np.array([math.sin(a) * math.cos(t), math.sin(t), math.cos(a) * math.cos(t)])
+    return right, up, toward
+
+
+def sprite_projection(vertices, k: int, frames: int, tilt_deg: float, anchor, mm_per_pixel: float) -> np.ndarray:
+    """Where the points land in frame ``k``: (x from the frame's left edge,
+    y from its top edge) in pixels.  Every frame uses the same scale, and the
+    ground point under the axis (0, 0, 0) lands on the anchor."""
+    right, up, _ = sprite_axes(k, frames, tilt_deg)
+    v = np.asarray(vertices, dtype=np.float64)
+    return np.stack([anchor[0] + (v @ right) / mm_per_pixel, anchor[1] - (v @ up) / mm_per_pixel], axis=1)
+
+
+def _largest_inradius(xy: np.ndarray, faces) -> float:
+    """Radius of the biggest circle that fits inside one projected triangle
+    that FACES the camera (0.0 when none does).  ``xy`` is in pixels with y
+    downward, so a triangle whose outside faces the camera has its corners in
+    clockwise order on the picture."""
+    f = np.asarray(faces, dtype=np.int64)
+    a, b, c = xy[f[:, 0]], xy[f[:, 1]], xy[f[:, 2]]
+    ab, ac = b - a, c - a
+    twice = ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]
+    area = 0.5 * np.where(twice < 0, -twice, 0.0)
+    around = np.linalg.norm(ab, axis=1) + np.linalg.norm(ac, axis=1) + np.linalg.norm(c - b, axis=1)
+    return float((2.0 * area / np.maximum(around, 1e-300)).max())
+
+
+def read_sprites(png_path) -> tuple:
+    """(mode, RGBA pixels) of the sprite sheet."""
+    data = Path(png_path).read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", "E10: the sprite sheet is not a PNG"
+    with Image.open(io.BytesIO(data)) as picture:
+        picture.load()
+        return picture.mode, np.asarray(picture.convert("RGBA"))
+
+
+def sprite_frame(rgba: np.ndarray, k: int, frames: int, size: int) -> np.ndarray:
+    columns, _ = sprite_layout(frames)
+    row, col = divmod(k, columns)
+    return rgba[row * size : (row + 1) * size, col * size : (col + 1) * size]
+
+
+def check_sprites(png_path, json_path, mesh: Mesh, options: ExportOptions, exact: bool = False) -> dict:
+    """E10.  The sheet's layout and transparency, the JSON's keys and values,
+    and - from the JSON's own anchor and scale - that the piece lies fully
+    inside every frame and nothing is drawn outside its outline.  ``exact``
+    (for solid, simple meshes) also demands that what is drawn reaches the
+    piece's outline on every side, which pins down the camera's walk, its
+    tilt, the scale and the anchor.  Returns the JSON."""
+    frames, size, tilt = options.sprite_frames, options.sprite_size, options.sprite_tilt_deg
+    columns, rows = sprite_layout(frames)
+    mode, rgba = read_sprites(png_path)
+    assert mode == "RGBA", f"E10: the sprite sheet must be an RGBA PNG, it is {mode}"
+    assert rgba.shape[:2] == (rows * size, columns * size), (
+        f"E10: the sheet is {rgba.shape[1]} x {rgba.shape[0]}, expected {columns} x {rows} frames of {size} pixels"
+    )
+    meta = json.loads(Path(json_path).read_bytes().decode("utf-8"), parse_constant=_no_constants)
+    assert isinstance(meta, dict), "E10: the JSON file must hold an object"
+    assert set(meta) == SPRITE_META_KEYS, f"E10: JSON keys {sorted(meta)}, expected exactly {sorted(SPRITE_META_KEYS)}"
+    assert meta["image"] == Path(png_path).name, "E10: 'image' must be the PNG's file name"
+    numbers = {"frames": frames, "columns": columns, "rows": rows, "frame_width": size, "frame_height": size}
+    for key, want in numbers.items():
+        assert not isinstance(meta[key], bool) and meta[key] == want, f"E10: '{key}' is {meta[key]!r}, expected {want}"
+    assert _is_number(meta["step_deg"]) and abs(meta["step_deg"] - 360.0 / frames) <= 1e-6, "E10: 'step_deg' must be 360 / F"
+    assert _is_number(meta["tilt_deg"]) and abs(meta["tilt_deg"] - tilt) <= 1e-6, "E10: 'tilt_deg' must be sprite_tilt_deg"
+    anchor = meta["anchor"]
+    assert isinstance(anchor, list) and len(anchor) == 2 and all(_is_number(c) for c in anchor), "E10: 'anchor' must be [x, y]"
+    assert 0 <= anchor[0] <= size and 0 <= anchor[1] <= size, f"E10: the anchor {anchor} must be a pixel inside a frame"
+    scale = meta["mm_per_pixel"]
+    assert _is_number(scale) and scale > 0 and math.isfinite(scale), "E10: 'mm_per_pixel' must be a positive number"
+
+    alpha = rgba[..., 3]
+    slack = max(2.0, 0.02 * size) + 1e-6  # how closely a solid's picture must follow its outline
+    # ... and how far any picture may spill over it: a little more, because a
+    # triangle without area may be drawn as a thin stroke so that it shows
+    spill = max(3.0, 0.02 * size) + 1e-6
+    # "the piece" is its surface: a point no triangle uses draws nothing and
+    # need not be inside the frame
+    in_use = np.zeros(mesh.vertex_count, dtype=bool)
+    in_use[mesh.faces.reshape(-1)] = True
+    for k in range(columns * rows):
+        cell = sprite_frame(alpha, k, frames, size)
+        if k >= frames:
+            assert not cell.any(), f"E10: cell {k} is unused and must be fully transparent"
+            continue
+        xy = sprite_projection(mesh.vertices, k, frames, tilt, anchor, scale)
+        (x0, y0), (x1, y1) = xy[in_use].min(axis=0), xy[in_use].max(axis=0)
+        assert x0 >= -0.5 and y0 >= -0.5 and x1 <= size + 0.5 and y1 <= size + 0.5, (
+            f"E10: frame {k}: by the JSON's anchor and mm_per_pixel the piece spans x {x0:.1f}..{x1:.1f}, "
+            f"y {y0:.1f}..{y1:.1f} - not fully inside a frame of {size} pixels"
+        )
+        ys, xs = np.nonzero(cell)
+        # "Visible in every frame" is demanded wherever the camera sees the
+        # OUTSIDE of a triangle that is big enough to cover a pixel or two (a
+        # flat piece seen edge-on cannot be drawn, and whether the inside of
+        # an open surface is drawn is not something E10 settles).
+        if _largest_inradius(xy, mesh.faces) >= 1.5:
+            assert xs.size > 0, f"E10: frame {k} shows nothing, the piece must be visible in every frame"
+        if xs.size:
+            drawn_box = (xs.min(), ys.min(), xs.max() + 1, ys.max() + 1)
+            assert drawn_box[0] >= x0 - spill and drawn_box[1] >= y0 - spill and drawn_box[2] <= x1 + spill and drawn_box[3] <= y1 + spill, (
+                f"E10: frame {k}: pixels are drawn at {drawn_box}, outside the piece's outline "
+                f"({x0:.1f}, {y0:.1f}, {x1:.1f}, {y1:.1f}) - wrong camera, scale or anchor, or the background is not transparent"
+            )
+            if exact:
+                off = max(abs(drawn_box[0] - x0), abs(drawn_box[1] - y0), abs(drawn_box[2] - x1), abs(drawn_box[3] - y1))
+                assert off <= slack, (
+                    f"E10: frame {k}: the piece is drawn at {drawn_box} but its outline is "
+                    f"({x0:.1f}, {y0:.1f}, {x1:.1f}, {y1:.1f}) - wrong camera direction, tilt, scale or anchor"
+                )
+    return meta
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def reference_sprites(mesh: Mesh, options: ExportOptions, basename: str = "piece", **wrong) -> tuple[bytes, bytes]:
+    """A plain sprite renderer written from E10, used only to prove
+    ``check_sprites``.  Returns (PNG bytes, JSON bytes).  ``wrong`` switches on
+    one deliberate mistake."""
+    frames, size, tilt = options.sprite_frames, options.sprite_size, options.sprite_tilt_deg
+    columns, rows = sprite_layout(frames)
+    if wrong.get("one_row"):
+        columns, rows = frames, 1
+    v = mesh.vertices.astype(np.float64)
+    t = math.radians(tilt)
+    reach = float(np.sqrt(v[:, 0] ** 2 + v[:, 2] ** 2).max())
+    top = max(float(v[:, 1].max()) * math.cos(t) + reach * math.sin(t), 0.0)  # the ground point is in the frame too
+    bottom = min(float(v[:, 1].min()) * math.cos(t) - reach * math.sin(t), 0.0)
+    scale = max(2.0 * reach, top - bottom, 1e-9) / (size - 6.0)
+    anchor = [size / 2.0, 3.0 + top / scale]
+    sheet = np.zeros((rows * size, columns * size, 4), dtype=np.uint8)
+    if wrong.get("opaque_background"):
+        sheet[..., :] = (255, 255, 255, 255)
+    face_colour = mesh.colors[mesh.faces].astype(np.float64).mean(axis=1)
+    if mesh.has_texture:
+        th, tw = mesh.texture.shape[:2]
+        centre = mesh.corner_uvs.astype(np.float64).mean(axis=1)
+        face_colour = mesh.texture[np.minimum((centre[:, 1] * th).astype(int), th - 1), np.minimum((centre[:, 0] * tw).astype(int), tw - 1)]
+    for k in range(frames):
+        turn = -k if wrong.get("walks_the_other_way") else k
+        xy = sprite_projection(v, turn, frames, 0.0 if wrong.get("no_tilt") else tilt, anchor, scale)
+        depth = v @ sprite_axes(turn, frames, tilt)[2]
+        row, col = divmod(k, columns)
+        cell = sheet[row * size : (row + 1) * size, col * size : (col + 1) * size]
+        nearest = np.full((size, size), -np.inf)
+        for i, (a, b, c) in enumerate(mesh.faces.tolist()):
+            pa, pb, pc = xy[a], xy[b], xy[c]
+            x_lo, x_hi = int(max(0, math.floor(min(pa[0], pb[0], pc[0])))), int(min(size, math.ceil(max(pa[0], pb[0], pc[0]))))
+            y_lo, y_hi = int(max(0, math.floor(min(pa[1], pb[1], pc[1])))), int(min(size, math.ceil(max(pa[1], pb[1], pc[1]))))
+            if x_lo >= x_hi or y_lo >= y_hi:
+                continue
+            gx, gy = np.meshgrid(np.arange(x_lo, x_hi) + 0.5, np.arange(y_lo, y_hi) + 0.5)
+            det = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])
+            if abs(det) < 1e-12:
+                continue
+            w1 = ((gx - pa[0]) * (pc[1] - pa[1]) - (gy - pa[1]) * (pc[0] - pa[0])) / det
+            w2 = ((pb[0] - pa[0]) * (gy - pa[1]) - (pb[1] - pa[1]) * (gx - pa[0])) / det
+            inside = (w1 >= 0) & (w2 >= 0) & (w1 + w2 <= 1)
+            z = depth[a] + w1 * (depth[b] - depth[a]) + w2 * (depth[c] - depth[a])
+            window = nearest[y_lo:y_hi, x_lo:x_hi]
+            win = inside & (z > window)
+            window[win] = z[win]
+            cell[y_lo:y_hi, x_lo:x_hi][win] = (*[int(round(x)) for x in face_colour[i]], 255)
+    if wrong.get("dirty_unused_cell") and columns * rows > frames:
+        sheet[-1, -1] = (9, 9, 9, 255)
+    picture = Image.fromarray(sheet, "RGBA")
+    if wrong.get("no_alpha"):
+        picture = picture.convert("RGB")
+    out = io.BytesIO()
+    picture.save(out, format="PNG")
+    meta = {
+        "image": f"{basename}_sprites.png", "frames": frames, "columns": columns, "rows": rows,
+        "frame_width": size, "frame_height": size, "step_deg": 360.0 / frames, "tilt_deg": tilt,
+        "anchor": [anchor[0] + (6.0 if wrong.get("anchor_off") else 0.0), anchor[1]],
+        "mm_per_pixel": scale * (1.25 if wrong.get("scale_off") else 1.0),
+    }
+    if wrong.get("extra_key"):
+        meta["author"] = "nobody"
+    if wrong.get("missing_key"):
+        del meta["mm_per_pixel"]
+    return out.getvalue(), json.dumps(meta).encode("utf-8")
+
+
+def reference_obj_textured(mesh: Mesh, basename: str = "piece", **wrong) -> dict:
+    """file name -> bytes of a correct textured OBJ with its two companion
+    files (to prove ``check_obj``).  ``wrong`` switches on one mistake."""
+    lines = [f"mtllib {basename}.mtl", "usemtl skin"]
+    for (x, y, z), (r, g, b) in zip(mesh.vertices.tolist(), mesh.colors.tolist()):
+        lines.append(f"v {x:.6f} {y:.6f} {z:.6f} {r / 255:.6f} {g / 255:.6f} {b / 255:.6f}")
+    for u, v in mesh.corner_uvs.reshape(-1, 2).tolist():
+        lines.append(f"vt {u:.6f} {(v if wrong.get('v_not_flipped') else 1.0 - v):.6f}")
+    for i, (a, b, c) in enumerate(mesh.faces.tolist()):
+        t = [3 * i + 1, 3 * i + 2, 3 * i + 3]
+        if wrong.get("uvs_shuffled"):
+            t = [t[1], t[2], t[0]]
+        lines.append(f"f {a + 1}/{t[0]} {b + 1}/{t[1]} {c + 1}/{t[2]}")
+    picture = mesh.texture[::-1] if wrong.get("picture_upside_down") else mesh.texture
+    out = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(picture), "RGB").save(out, format="PNG")
+    target = "other.png" if wrong.get("mtl_names_another_picture") else f"{basename}_texture.png"
+    return {
+        f"{basename}.obj": ("\n".join(lines) + "\n").encode("ascii"),
+        f"{basename}.mtl": f"newmtl skin\nKd 1 1 1\nmap_Kd {target}\n".encode("ascii"),
+        f"{basename}_texture.png": out.getvalue(),
+    }
+
+
+def reference_glb_textured(mesh: Mesh, **wrong) -> bytes:
+    """A correct textured GLB (every triangle corner its own point, normals of
+    the welded mesh), to prove ``check_glb``.  ``wrong`` switches on one mistake."""
+    v = mesh.vertices.astype(np.float64)
+    f = mesh.faces.astype(np.int64)
+    weighted = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    total = np.zeros_like(v)
+    for corner in range(3):
+        np.add.at(total, f[:, corner], weighted)
+    length = np.linalg.norm(total, axis=1, keepdims=True)
+    welded_normals = np.where(length > 0, total / np.maximum(length, 1e-300), np.array([0.0, 0.0, 1.0]))
+    flat = f.reshape(-1)
+    positions = mesh.vertices[flat].astype("<f4")
+    normals = welded_normals[flat].astype("<f4")
+    if wrong.get("flat_normals"):
+        face_normal = weighted / np.maximum(np.linalg.norm(weighted, axis=1, keepdims=True), 1e-300)
+        normals = np.repeat(face_normal, 3, axis=0).astype("<f4")
+    uvs = mesh.corner_uvs.reshape(-1, 2).astype("<f4")
+    if wrong.get("v_flipped"):
+        uvs = np.stack([uvs[:, 0], 1.0 - uvs[:, 1]], axis=1).astype("<f4")
+    order = np.arange(len(flat), dtype="<u4")
+    if wrong.get("triangles_reordered") and len(f) > 1:
+        order = np.concatenate([order[3:], order[:3]]).astype("<u4")
+    picture = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(mesh.texture[::-1] if wrong.get("picture_upside_down") else mesh.texture), "RGB").save(picture, format="PNG")
+    png = picture.getvalue()
+    parts, views, offset = [], [], 0
+    for blob in (positions.tobytes(), normals.tobytes(), uvs.tobytes(), order.tobytes(), png):
+        blob += b"\x00" * (-len(blob) % 4)
+        views.append({"buffer": 0, "byteOffset": offset, "byteLength": len(blob)})
+        parts.append(blob)
+        offset += len(blob)
+    views[-1]["byteLength"] = len(png)
+    count = len(flat)
+    attributes = {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}
+    accessors = [
+        {"bufferView": 0, "componentType": 5126, "count": count, "type": "VEC3", "min": positions.min(axis=0).tolist(), "max": positions.max(axis=0).tolist()},
+        {"bufferView": 1, "componentType": 5126, "count": count, "type": "VEC3"},
+        {"bufferView": 2, "componentType": 5126, "count": count, "type": "VEC2"},
+        {"bufferView": 3, "componentType": 5125, "count": count, "type": "SCALAR"},
+    ]
+    if wrong.get("with_color_0"):
+        accessors.append({"bufferView": 0, "componentType": 5126, "count": count, "type": "VEC3"})
+        attributes["COLOR_0"] = 4
+    image = {"bufferView": 4, "mimeType": "image/png"}
+    if wrong.get("picture_in_another_file"):
+        image = {"uri": "piece_texture.png"}
+    doc = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": attributes, "indices": 3, "material": 0, "mode": 4}]}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0.0}}],
+        "textures": [{"source": 0}],
+        "images": [image],
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{"byteLength": offset}],
+    }
+    if wrong.get("no_material"):
+        del doc["meshes"][0]["primitives"][0]["material"]
+    text = json.dumps(doc).encode("utf-8")
+    text += b" " * (-len(text) % 4)
+    binary = b"".join(parts)
+    body = struct.pack("<II", len(text), GLB_JSON_CHUNK) + text + struct.pack("<II", len(binary), GLB_BIN_CHUNK) + binary
+    return b"glTF" + struct.pack("<II", 2, 12 + len(body)) + body
 
 
 def check_preview(path, preview_size: int) -> np.ndarray:
@@ -624,24 +1170,34 @@ def title_is_shown(page_text: str, title: str) -> bool:
     return title in page.text or title in in_script or title in html.unescape(in_script)
 
 
-def expected_keys(options: ExportOptions) -> set:
+def expected_keys(options: ExportOptions, mesh: Mesh | None = None) -> set:
+    """The keys ``ExportResult.files`` must have - one per file written.
+    Without ``mesh`` the mesh is taken to have no texture."""
     keys = {fmt.value for fmt in options.formats}
+    if ExportFormat.OBJ in options.formats and mesh is not None and mesh.has_texture:
+        keys |= {MTL_KEY, TEXTURE_KEY}
     if options.preview:
         keys.add(PREVIEW_KEY)
     if options.viewer:
         keys.add(VIEWER_KEY)
+    if options.sprite_frames > 0:
+        keys |= {SPRITES_KEY, SPRITES_META_KEY}
     return keys
 
 
 def expected_name(key: str, options: ExportOptions) -> str:
-    if key == PREVIEW_KEY:
-        return "preview.png"
-    if key == VIEWER_KEY:
-        return "viewer.html"
-    return f"{options.basename}.{key}"
+    special = {
+        PREVIEW_KEY: "preview.png",
+        VIEWER_KEY: "viewer.html",
+        MTL_KEY: f"{options.basename}.mtl",
+        TEXTURE_KEY: f"{options.basename}_texture.png",
+        SPRITES_KEY: f"{options.basename}_sprites.png",
+        SPRITES_META_KEY: f"{options.basename}_sprites.json",
+    }
+    return special.get(key, f"{options.basename}.{key}")
 
 
-def check_result(result, out_dir, options: ExportOptions | None = None) -> None:
+def check_result(result, out_dir, options: ExportOptions | None = None, mesh: Mesh | None = None) -> None:
     """The ExportResult itself: keys, absolute paths inside out_dir, files exist."""
     options = ExportOptions() if options is None else options
     assert isinstance(result, ExportResult), f"export must return an ExportResult, got {type(result).__name__}"
@@ -650,8 +1206,8 @@ def check_result(result, out_dir, options: ExportOptions | None = None) -> None:
     assert folder.is_absolute(), "ExportResult.out_dir must be absolute"
     assert folder.is_dir()
     assert os.path.samefile(folder, os.fspath(out_dir)), "ExportResult.out_dir must be the folder that was asked for"
-    assert set(result.files) == expected_keys(options), (
-        f"files has keys {sorted(result.files)}, asked for {sorted(expected_keys(options))}"
+    assert set(result.files) == expected_keys(options, mesh), (
+        f"files has keys {sorted(result.files)}, expected {sorted(expected_keys(options, mesh))}"
     )
     for key, path in result.files.items():
         path = Path(path)
@@ -663,9 +1219,9 @@ def check_result(result, out_dir, options: ExportOptions | None = None) -> None:
 
 
 def check_everything(result, mesh: Mesh, out_dir, options: ExportOptions | None = None, normals: str = "unit", directions: bool = True) -> None:
-    """Result + every file that was asked for (E1-E6, structural)."""
+    """Result + every file that was asked for (E1-E6 and E10, structural)."""
     options = ExportOptions() if options is None else options
-    check_result(result, out_dir, options)
+    check_result(result, out_dir, options, mesh)
     files = result.files
     if "glb" in files:
         check_glb(files["glb"], mesh, normals=normals)
@@ -679,6 +1235,15 @@ def check_everything(result, mesh: Mesh, out_dir, options: ExportOptions | None 
         check_preview(files[PREVIEW_KEY], options.preview_size)
     if VIEWER_KEY in files:
         check_viewer(files[VIEWER_KEY])
+    if SPRITES_KEY in files:
+        check_sprites(files[SPRITES_KEY], files[SPRITES_META_KEY], mesh, options)
+
+
+def small_options(**changes) -> ExportOptions:
+    """The options most tests use: a small preview (64) and a small sprite
+    sheet (4 frames of 32 pixels) unless told otherwise, to keep the runs
+    quick.  The contract's own defaults are tested with ``options=None``."""
+    return ExportOptions(**{"preview_size": 64, "sprite_frames": 4, "sprite_size": 32, **changes})
 
 
 def folder_listing(folder) -> dict:
@@ -838,4 +1403,21 @@ def kit():
         reference_stl=reference_stl,
         reference_ply=reference_ply,
         reference_obj=reference_obj,
+        SIDE_ORDER=SIDE_ORDER,
+        SPRITE_META_KEYS=SPRITE_META_KEYS,
+        side_texture=side_texture,
+        textured_cube=textured_cube,
+        with_texture=with_texture,
+        decode_png=decode_png,
+        read_obj_lines=read_obj_lines,
+        sprite_layout=sprite_layout,
+        sprite_axes=sprite_axes,
+        sprite_projection=sprite_projection,
+        read_sprites=read_sprites,
+        sprite_frame=sprite_frame,
+        check_sprites=check_sprites,
+        reference_sprites=reference_sprites,
+        reference_obj_textured=reference_obj_textured,
+        reference_glb_textured=reference_glb_textured,
+        small_options=small_options,
     )

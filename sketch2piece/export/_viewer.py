@@ -1,16 +1,27 @@
 """The 3D viewer page: one web page with the model inside it.
 
 The page draws with the browser's own WebGL and asks the network for
-nothing - there is no address of any kind in it, and a content-security rule
-in the page tells the browser to refuse any load anyway.
+nothing - there is no network address of any kind in it, and a
+content-security rule in the page tells the browser to refuse any load from
+outside the page anyway.
 
 WHAT IS EMBEDDED (as base64 text in data blocks that the browser does not run)
-    positions   float32 x, y, z per vertex, already moved and scaled so the
+    positions   float32 x, y, z per point, already moved and scaled so the
                 model sits in a ball of radius 1 around the origin
-    normals     float32 x, y, z per vertex
-    colours     one byte each for red, green, blue per vertex (sRGB)
-    indices     three vertex numbers per triangle (16-bit when the model has
-                fewer than 65 535 vertices, otherwise 32-bit)
+    normals     float32 x, y, z per point
+    indices     three point numbers per triangle (16-bit when the model has
+                fewer than 65 535 points, otherwise 32-bit)
+  and for the surface colour either
+    colours     one byte each for red, green, blue per point (sRGB)
+  or, for a model with a texture,
+    uvs         float32 u, v per point: its spot in the texture picture
+                (u to the right, v down from the top-left corner)
+    texture     the texture picture as a PNG file
+
+    The browser unpacks the PNG itself (it is handed over as a "data:"
+    address, which is the picture's own bytes written out - not a place on
+    any network), and the drawing program looks the colour of every pixel up
+    in it.  The content-security rule allows pictures from such data only.
 
 THE TITLE
     The title is the only text on the page that comes from outside.  It is
@@ -38,7 +49,7 @@ _HEAD = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>"""
 
@@ -84,39 +95,6 @@ _SCRIPT = r"""<script>
 (function () {
   "use strict";
 
-  var VERTEX_SHADER = [
-    "attribute vec3 aPosition;",
-    "attribute vec3 aNormal;",
-    "attribute vec3 aColor;",
-    "uniform mat3 uRotation;",
-    "uniform float uDistance;",
-    "uniform vec2 uScale;",
-    "uniform vec2 uDepth;",
-    "varying vec3 vNormal;",
-    "varying vec3 vColor;",
-    "void main() {",
-    "  vec3 p = uRotation * aPosition;",
-    "  p.z -= uDistance;",
-    "  vNormal = uRotation * aNormal;",
-    "  vColor = aColor;",
-    "  gl_Position = vec4(p.x * uScale.x, p.y * uScale.y, uDepth.x * p.z + uDepth.y, -p.z);",
-    "}"
-  ].join("\n");
-
-  var FRAGMENT_SHADER = [
-    "precision mediump float;",
-    "uniform vec3 uLight;",
-    "varying vec3 vNormal;",
-    "varying vec3 vColor;",
-    "void main() {",
-    "  vec3 n = normalize(vNormal);",
-    "  if (!gl_FrontFacing) { n = -n; }",
-    "  float h = 0.5 + 0.5 * dot(n, uLight);",
-    "  float shade = 0.50 + 0.56 * h * h;",
-    "  gl_FragColor = vec4(min(vColor * shade, vec3(1.0)), 1.0);",
-    "}"
-  ].join("\n");
-
   var START_YAW = -35 * Math.PI / 180;    // model turned so its right side shows
   var START_PITCH = 20 * Math.PI / 180;   // and tipped so the top shows
   var START_DISTANCE = 3.9;               // the model fills a ball of radius 1
@@ -160,9 +138,13 @@ _SCRIPT = r"""<script>
 
   function start() {
     var info = JSON.parse(document.getElementById("model-info").textContent);
+    var textured = info.textured === true;
     var positions = new Float32Array(bytesOf("model-positions").buffer);
     var normals = new Float32Array(bytesOf("model-normals").buffer);
-    var colors = bytesOf("model-colors");
+    // the surface colour: a spot in the texture picture per point (u, v),
+    // or a colour per point (red, green, blue)
+    var paint = textured ? new Float32Array(bytesOf("model-uvs").buffer) : bytesOf("model-colors");
+    var paintSize = textured ? 2 : 3;
     var indexBytes = bytesOf("model-indices");
     var indices = info.indexBytes === 2 ? new Uint16Array(indexBytes.buffer) : new Uint32Array(indexBytes.buffer);
 
@@ -185,6 +167,45 @@ _SCRIPT = r"""<script>
       return;
     }
 
+    var vertexShader = [
+      "attribute vec3 aPosition;",
+      "attribute vec3 aNormal;",
+      textured ? "attribute vec2 aPaint;" : "attribute vec3 aPaint;",
+      "uniform mat3 uRotation;",
+      "uniform float uDistance;",
+      "uniform vec2 uScale;",
+      "uniform vec2 uDepth;",
+      "varying vec3 vNormal;",
+      textured ? "varying vec2 vPaint;" : "varying vec3 vPaint;",
+      "void main() {",
+      "  vec3 p = uRotation * aPosition;",
+      "  p.z -= uDistance;",
+      "  vNormal = uRotation * aNormal;",
+      "  vPaint = aPaint;",
+      "  gl_Position = vec4(p.x * uScale.x, p.y * uScale.y, uDepth.x * p.z + uDepth.y, -p.z);",
+      "}"
+    ].join("\n");
+
+    var fragmentShader = [
+      "#ifdef GL_FRAGMENT_PRECISION_HIGH",
+      "precision highp float;",
+      "#else",
+      "precision mediump float;",
+      "#endif",
+      "uniform vec3 uLight;",
+      textured ? "uniform sampler2D uTexture;" : "",
+      "varying vec3 vNormal;",
+      textured ? "varying vec2 vPaint;" : "varying vec3 vPaint;",
+      "void main() {",
+      "  vec3 n = normalize(vNormal);",
+      "  if (!gl_FrontFacing) { n = -n; }",
+      "  float h = 0.5 + 0.5 * dot(n, uLight);",
+      "  float shade = 0.50 + 0.56 * h * h;",
+      textured ? "  vec3 base = texture2D(uTexture, vPaint).rgb;" : "  vec3 base = vPaint;",
+      "  gl_FragColor = vec4(min(base * shade, vec3(1.0)), 1.0);",
+      "}"
+    ].join("\n");
+
     function compile(type, source) {
       var shader = gl.createShader(type);
       gl.shaderSource(shader, source);
@@ -196,11 +217,11 @@ _SCRIPT = r"""<script>
     }
 
     var program = gl.createProgram();
-    gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX_SHADER));
-    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, FRAGMENT_SHADER));
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, vertexShader));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fragmentShader));
     gl.bindAttribLocation(program, 0, "aPosition");
     gl.bindAttribLocation(program, 1, "aNormal");
-    gl.bindAttribLocation(program, 2, "aColor");
+    gl.bindAttribLocation(program, 2, "aPaint");
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
       throw new Error("program: " + gl.getProgramInfoLog(program));
@@ -213,21 +234,25 @@ _SCRIPT = r"""<script>
     if (info.indexBytes === 4 && !isWebGL2 && !gl.getExtension("OES_element_index_uint")) {
       positions = unshare(positions, 3, indices, Float32Array);
       normals = unshare(normals, 3, indices, Float32Array);
-      colors = unshare(colors, 3, indices, Uint8Array);
+      paint = unshare(paint, paintSize, indices, textured ? Float32Array : Uint8Array);
       useIndices = false;
     }
     var cornerCount = indices.length;
 
-    function attribute(location, data, type, normalized) {
+    function attribute(location, data, size, type, normalized) {
       var buffer = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
       gl.enableVertexAttribArray(location);
-      gl.vertexAttribPointer(location, 3, type, normalized, 0, 0);
+      gl.vertexAttribPointer(location, size, type, normalized, 0, 0);
     }
-    attribute(0, positions, gl.FLOAT, false);
-    attribute(1, normals, gl.FLOAT, false);
-    attribute(2, colors, gl.UNSIGNED_BYTE, true);
+    attribute(0, positions, 3, gl.FLOAT, false);
+    attribute(1, normals, 3, gl.FLOAT, false);
+    if (textured) {
+      attribute(2, paint, 2, gl.FLOAT, false);
+    } else {
+      attribute(2, paint, 3, gl.UNSIGNED_BYTE, true);
+    }
     if (useIndices) {
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
@@ -384,6 +409,49 @@ _SCRIPT = r"""<script>
       requestDraw();
     });
 
+    if (textured) {
+      var texture = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      // one grey pixel stands in until the browser has unpacked the picture
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+        new Uint8Array([200, 200, 200, 255]));
+      // blend neighbouring texture pixels, never wrap round the picture's edge
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.uniform1i(gl.getUniformLocation(program, "uTexture"), 0);
+
+      var picture = new Image();
+      picture.onload = function () {
+        var source = picture;
+        var limit = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
+        if (picture.width > limit || picture.height > limit) {
+          // larger than this graphics card accepts: hand over a smaller copy
+          var shrink = Math.min(limit / picture.width, limit / picture.height);
+          var small = document.createElement("canvas");
+          small.width = Math.max(1, Math.floor(picture.width * shrink));
+          small.height = Math.max(1, Math.floor(picture.height * shrink));
+          small.getContext("2d").drawImage(picture, 0, 0, small.width, small.height);
+          source = small;
+        }
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        // row 0 of the picture is v = 0, and the colours are taken as they are
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+        requestDraw();
+      };
+      picture.onerror = function () {
+        showMessage("This browser could not unpack the model's colour picture, so the model is shown in plain grey. " +
+          "The picture preview.png in the same folder shows it in colour.");
+      };
+      // the picture's own bytes, written out as text - nothing is fetched
+      picture.src = "data:image/png;base64," + document.getElementById("model-texture").textContent;
+    }
+
     window.addEventListener("resize", requestDraw);
     requestDraw();
   }
@@ -430,35 +498,52 @@ def _block(name: str, data: bytes) -> list[bytes]:
 def viewer_chunks(
     vertices: np.ndarray,
     faces: np.ndarray,
-    colors: np.ndarray,
     normals: np.ndarray,
     title: str,
+    point_count: int,
+    colors: np.ndarray | None = None,
+    texcoords: np.ndarray | None = None,
+    texture_png: bytes | None = None,
 ) -> list[bytes]:
     """Return the pieces of ``viewer.html`` (UTF-8), in writing order.
 
-    vertices float32 (N, 3), faces int32 (M, 3), colors uint8 (N, 3), normals
-    float32 (N, 3).  ``title`` is untrusted plain text: it is escaped here and
-    shown as the heading; an empty or blank title shows "3D piece".  The
-    result depends only on the arguments.
+    vertices float32 (P, 3), faces (M, 3) holding point numbers below P,
+    normals float32 (P, 3).  The surface colour comes from exactly one of:
+
+        colors                    uint8 (P, 3), one colour per point
+        texcoords + texture_png   float32 (P, 2) texture spots (u right, v
+                                  down from the top-left corner) and the
+                                  bytes of the PNG picture
+
+    For a mesh with texture seams the caller passes the points already
+    repeated at the seams (see ``_geometry.split_at_seams``);
+    ``point_count`` is the number of points of the mesh itself, shown to the
+    reader.  ``title`` is untrusted plain text: it is escaped here and shown
+    as the heading; an empty or blank title shows "3D piece".  The result
+    depends only on the arguments.
     """
-    n = int(vertices.shape[0])
+    textured = texture_png is not None
+    count = int(vertices.shape[0])
     m = int(faces.shape[0])
     points, _centre, _radius = unit_ball(vertices, faces)
 
-    # In WebGL 2 the largest 16-bit number is a "restart" marker, not a vertex
-    # number, so 16-bit indices are used only below 65 535 vertices.
-    index_bytes = 2 if n <= 65535 else 4
+    # In WebGL 2 the largest 16-bit number is a "restart" marker, not a point
+    # number, so 16-bit indices are used only below 65 535 points.
+    index_bytes = 2 if count <= 65535 else 4
     indices = np.ascontiguousarray(faces, dtype="<u2" if index_bytes == 2 else "<u4")
 
     lo = vertices.astype(np.float64).min(axis=0)
     hi = vertices.astype(np.float64).max(axis=0)
     size = hi - lo
     facts = (
-        f"{n:,} points, {m:,} triangles, about "
+        f"{int(point_count):,} points, {m:,} triangles, about "
         f"{_length(float(size[0]))} &times; {_length(float(size[1]))} &times; {_length(float(size[2]))} mm "
         "(wide &times; tall &times; deep)"
     )
-    info = json.dumps({"vertices": n, "triangles": m, "indexBytes": index_bytes}, separators=(",", ":"))
+    details: dict = {"vertices": count, "triangles": m, "indexBytes": index_bytes}
+    if textured:
+        details["textured"] = True
+    info = json.dumps(details, separators=(",", ":"))
 
     heading = _display_text(title).encode("utf-8", "replace")
     chunks: list[bytes] = [
@@ -473,7 +558,12 @@ def viewer_chunks(
     ]
     chunks += _block("model-positions", np.ascontiguousarray(points, dtype="<f4").tobytes())
     chunks += _block("model-normals", np.ascontiguousarray(normals, dtype="<f4").tobytes())
-    chunks += _block("model-colors", np.ascontiguousarray(colors, dtype="u1").tobytes())
+    if textured:
+        chunks += _block("model-uvs", np.ascontiguousarray(texcoords, dtype="<f4").tobytes())
+    else:
+        chunks += _block("model-colors", np.ascontiguousarray(colors, dtype="u1").tobytes())
     chunks += _block("model-indices", indices.tobytes())
+    if textured:
+        chunks += _block("model-texture", texture_png)
     chunks.append(_SCRIPT.encode("ascii"))
     return chunks

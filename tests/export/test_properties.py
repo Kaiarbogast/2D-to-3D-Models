@@ -7,7 +7,12 @@ exists and has the promised structure, or raises one of its documented errors
 (ExportInputError, ExportIOError).  Nothing else may escape.
 
 Random meshes include zero-area triangles, repeated triangles, coincident and
-unused points - a Mesh "makes no promise about being closed or tidy".
+unused points - a Mesh "makes no promise about being closed or tidy" - and
+about one in three carries a texture with made-up UVs (seams everywhere).
+
+TEST DEFAULTS: in this file ``ExportOptions(...)`` asks for the smallest
+preview and for no sprite sheet unless told otherwise; ``ContractOptions`` is
+the contract's own class with its own defaults.
 
 The runs are derandomised and keep no example database, so every run tries
 exactly the same inputs.  Every file goes below pytest's temporary folder.
@@ -24,16 +29,25 @@ from hypothesis import strategies as st
 from hypothesis.extra import numpy as hnp
 from pydantic import ValidationError
 
+from contracts.common import is_safe_name
 from contracts.export import (
     PREVIEW_KEY,
+    SPRITES_KEY,
+    SPRITES_META_KEY,
     VIEWER_KEY,
     ExportError,
     ExportFormat,
     ExportInputError,
-    ExportOptions,
     ExportResult,
 )
+from contracts.export import ExportOptions as ContractOptions
 from contracts.mesh import Mesh
+
+
+def ExportOptions(**changes) -> ContractOptions:  # noqa: N802 - stands in for the class
+    """The contract's options with this file's TEST DEFAULTS (see above)."""
+    return ContractOptions(**{"preview_size": 64, "sprite_frames": 0, **changes})
+
 
 COMMON = dict(
     deadline=None,
@@ -54,7 +68,28 @@ coordinate = st.one_of(
 
 
 @st.composite
-def meshes(draw, coordinates=coordinate, scales=(1.0, 1.0, 1.0, 1e-4, 1e4, 1e9)):
+def textures(draw, m: int):
+    """(corner_uvs, texture) for a mesh of ``m`` triangles.  The picture is
+    made from a drawn seed; the UVs are random, all on the picture's corners
+    and edges, all one spot, or on a coarse grid."""
+    rng = np.random.default_rng(draw(st.integers(0, 2**32 - 1)))
+    height, width = draw(st.sampled_from([16, 17, 32, 40])), draw(st.sampled_from([16, 24, 33]))
+    picture = rng.integers(0, 256, size=(height, width, 3)).astype(np.uint8)
+    kind = draw(st.sampled_from(["random", "random", "corners", "one spot", "grid"]))
+    if kind == "random":
+        uvs = rng.random((m, 3, 2))
+    elif kind == "corners":
+        uvs = rng.integers(0, 2, size=(m, 3, 2)).astype(np.float64)  # exactly 0 or 1
+    elif kind == "one spot":
+        uvs = np.broadcast_to(rng.random(2), (m, 3, 2))
+    else:
+        uvs = rng.integers(0, 9, size=(m, 3, 2)) / 8.0
+    return np.asarray(uvs, dtype=np.float32), picture
+
+
+@st.composite
+def meshes(draw, coordinates=coordinate, scales=(1.0, 1.0, 1.0, 1e-4, 1e4, 1e9), textured=None):
+    """``textured``: True / False, or None for "about one in three"."""
     n = draw(st.integers(3, 24))
     points = draw(st.lists(st.tuples(coordinates, coordinates, coordinates), min_size=n, max_size=n))
     scale = draw(st.sampled_from(list(scales)))
@@ -63,27 +98,36 @@ def meshes(draw, coordinates=coordinate, scales=(1.0, 1.0, 1.0, 1e-4, 1e4, 1e9))
     faces = draw(st.lists(corner_triple, min_size=m, max_size=m))
     colours = draw(st.lists(st.tuples(byte, byte, byte), min_size=n, max_size=n))
     vertices = (np.asarray(points, dtype=np.float64) * scale).astype(np.float32)
-    return Mesh(vertices=vertices, faces=faces, colors=colours)
+    if textured is None:
+        textured = draw(st.sampled_from([False, False, True]))
+    if not textured:
+        return Mesh(vertices=vertices, faces=faces, colors=colours)
+    uvs, picture = draw(textures(m))
+    return Mesh(vertices=vertices, faces=faces, colors=colours, corner_uvs=uvs, texture=picture)
 
 
-def _no_address(text: str) -> bool:
-    """The contract forbids any http(s):// in viewer.html and also shows the
-    title as text; a title that itself contains such an address is a case the
-    contract does not settle, so the generators leave it out."""
-    low = text.lower()
-    return "http://" not in low and "https://" not in low
+# Names Windows keeps for devices - written out here by hand, as the oracle.
+_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+_SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
-basenames = st.from_regex(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", fullmatch=True)
+def _is_safe(name) -> bool:
+    """The rule of contracts/common.py, written a second time."""
+    return isinstance(name, str) and _SAFE.fullmatch(name) is not None and name.upper() not in _RESERVED
+
+
+basenames = st.from_regex(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", fullmatch=True).filter(_is_safe)
+ADDRESSES = ["http://", "https://", "HTTP://", "hTTps://", "http://example.com/a?b=1&c=2#d", "https://例え.jp/", "http:/", "http:", "://", "//"]
 nasty_bits = st.lists(
     st.sampled_from(
         ["<", ">", "&", '"', "'", "</script>", "<script>", "<!--", "-->", "]]>", "\\", "\n", "\r", "\t", "</title>",
          "<img src=x onerror=alert(1)>", "&lt;", "&#60;", "${", "`", "\u2028", "\u2029", "\x00", "a", " ", "</h1>",
-         "<style>", "</style>", "javascript:", "%3C", "\\u003c", "🐉", "שלום", "<svg/onload=alert(1)>"]
+         "<style>", "</style>", "javascript:", "%3C", "\\u003c", "🐉", "שלום", "<svg/onload=alert(1)>", "&#58;", "\\x3a", ":"]
+        + ADDRESSES
     ),
     max_size=14,
 ).map("".join)
-titles = st.one_of(st.text(max_size=120), nasty_bits).filter(lambda t: len(t) <= 120 and _no_address(t))
+titles = st.one_of(st.text(max_size=120), nasty_bits).filter(lambda t: len(t) <= 120)
 
 
 @st.composite
@@ -95,6 +139,9 @@ def option_sets(draw):
         preview_size=draw(st.sampled_from([64, 64, 64, 65, 80, 96])),
         viewer=draw(st.booleans()),
         title=draw(titles),
+        sprite_frames=draw(st.sampled_from([0, 0, 1, 2, 3, 5])),
+        sprite_size=draw(st.sampled_from([32, 32, 33, 48])),
+        sprite_tilt_deg=draw(st.one_of(st.sampled_from([0.0, 20.0, 90.0]), st.floats(0.0, 90.0))),
     )
 
 
@@ -108,16 +155,18 @@ def test_property_any_mesh_and_options_write_valid_files(export, kit, fresh_dir,
     result = export(mesh, folder, options)
     # E1-E6 for whatever was asked for; untidy meshes may have triangles without a direction
     kit.check_everything(result, mesh, folder, options, normals="finite", directions=False)
-    names = {kit.expected_name(key, options) for key in kit.expected_keys(options)}
-    assert set(kit.folder_listing(folder)) == names, "only the files asked for are written"
+    names = {kit.expected_name(key, options) for key in kit.expected_keys(options, mesh)}
+    assert set(kit.folder_listing(folder)) == names, "E7: only the files listed in the result are created"
 
 
-@settings(max_examples=25, **COMMON)
+@settings(max_examples=12, **COMMON)
 @given(mesh=meshes(), options=st.none())
 def test_property_any_mesh_with_default_options(export, kit, fresh_dir, mesh, options):
+    """The contract's own defaults: 1024-pixel preview, sixteen 256-pixel sprites."""
     folder = fresh_dir()
     result = export(mesh, str(folder), options)
     kit.check_everything(result, mesh, folder, None, normals="finite", directions=False)
+    assert {SPRITES_KEY, SPRITES_META_KEY, PREVIEW_KEY, VIEWER_KEY} <= set(result.files)
 
 
 @settings(max_examples=20, **COMMON)
@@ -142,8 +191,10 @@ def test_property_E7_a_new_export_replaces_the_old_one_and_spares_other_files(ex
     result = export(mesh, folder, options)
     kit.check_everything(result, mesh, folder, options, normals="finite", directions=False)
     assert (folder / "keep.txt").read_bytes() == b"not ours"
-    names = {kit.expected_name(key, options) for key in kit.expected_keys(options)}
-    assert set(kit.folder_listing(folder)) == names | {"keep.txt"}
+    names = {kit.expected_name(key, options) for key in kit.expected_keys(options, mesh)}
+    left_by_the_first = {kit.expected_name(key, options) for key in kit.expected_keys(options, other)}
+    # the first export's texture files stay when the second mesh has no texture: E7 removes nothing
+    assert set(kit.folder_listing(folder)) == names | left_by_the_first | {"keep.txt"}
 
 
 @settings(max_examples=25, **COMMON)
@@ -157,7 +208,7 @@ def test_property_extreme_coordinates_give_valid_files_or_a_typed_error(export, 
     """Any finite float32 is a valid coordinate.  Nothing but the module's
     own errors may escape, and what is written must still be well-formed."""
     folder = fresh_dir()
-    options = ExportOptions(preview_size=64)
+    options = ExportOptions(preview_size=64, sprite_frames=3, sprite_size=32)
     try:
         result = export(mesh, folder, options)
     except ExportError:
@@ -165,12 +216,73 @@ def test_property_extreme_coordinates_give_valid_files_or_a_typed_error(export, 
     kit.check_everything(result, mesh, folder, options, normals="any", directions=False)
 
 
+def _bytes_of(mesh: Mesh) -> tuple:
+    arrays = [mesh.vertices, mesh.faces, mesh.colors] + ([mesh.corner_uvs, mesh.texture] if mesh.has_texture else [])
+    return tuple(array.tobytes() for array in arrays)
+
+
 @settings(max_examples=40, **COMMON)
 @given(mesh=meshes())
 def test_property_mesh_is_never_modified(export, fresh_dir, mesh):
-    before = (mesh.vertices.tobytes(), mesh.faces.tobytes(), mesh.colors.tobytes())
-    export(mesh, fresh_dir(), ExportOptions(preview_size=64))
-    assert (mesh.vertices.tobytes(), mesh.faces.tobytes(), mesh.colors.tobytes()) == before
+    before = _bytes_of(mesh)
+    export(mesh, fresh_dir(), ExportOptions(preview_size=64, sprite_frames=2, sprite_size=32))
+    assert _bytes_of(mesh) == before
+
+
+# --------------------------------------------------------------------------
+# E1 / E4 with a texture, E10
+# --------------------------------------------------------------------------
+@settings(max_examples=40, **COMMON)
+@given(mesh=meshes(textured=True), basename=basenames)
+def test_property_textured_meshes_keep_every_corner_s_uv_in_glb_and_obj(export, kit, fresh_dir, mesh, basename):
+    """Seams everywhere, repeated triangles with different UVs, UVs exactly on
+    0 and 1: every triangle corner keeps its own spot of the picture."""
+    folder = fresh_dir()
+    options = ExportOptions(formats=("glb", "obj"), basename=basename, preview=False, viewer=False)
+    result = export(mesh, folder, options)
+    assert set(result.files) == {"glb", "obj", "mtl", "texture"}
+    kit.check_glb(result.files["glb"], mesh, normals="finite")
+    kit.check_obj(result.files["obj"], mesh)
+    assert set(kit.folder_listing(folder)) == {f"{basename}.glb", f"{basename}.obj", f"{basename}.mtl", f"{basename}_texture.png"}
+
+
+@st.composite
+def boxes(draw):
+    """A solid box with one colour per side, anywhere near the axis."""
+    stretch = [draw(st.floats(5.0, 30.0)) for _ in range(3)]
+    shift = [draw(st.floats(-12.0, 12.0)), draw(st.floats(-5.0, 25.0)), draw(st.floats(-12.0, 12.0))]
+    return stretch, shift
+
+
+@settings(max_examples=40, **COMMON)
+@given(
+    box=boxes(),
+    frames=st.integers(1, 12),
+    size=st.sampled_from([48, 64, 96]),
+    tilt=st.one_of(st.sampled_from([0.0, 20.0, 45.0, 90.0]), st.floats(0.0, 90.0)),
+)
+def test_property_E10_sprites_of_a_solid_box_match_its_geometry(export, kit, fresh_dir, box, frames, size, tilt):
+    """By the JSON's one anchor and one scale, the picture in EVERY frame is
+    where the box's corners say it must be: that pins down the camera's walk
+    (direction and step), its tilt, the scale and the anchor."""
+    stretch, shift = box
+    cube = kit.cube(1.0)
+    mesh = Mesh(vertices=cube.vertices * np.float32(stretch) + np.float32(shift), faces=cube.faces, colors=cube.colors)
+    options = ContractOptions(formats=(), preview=False, viewer=False, sprite_frames=frames, sprite_size=size, sprite_tilt_deg=tilt)
+    result = export(mesh, fresh_dir(), options)
+    assert set(result.files) == {SPRITES_KEY, SPRITES_META_KEY}
+    kit.check_sprites(result.files[SPRITES_KEY], result.files[SPRITES_META_KEY], mesh, options, exact=True)
+
+
+@settings(max_examples=25, **COMMON)
+@given(frames=st.integers(1, 64), mesh=meshes(scales=(1.0,)))
+def test_property_E10_sheet_layout_for_any_number_of_frames(export, kit, fresh_dir, frames, mesh):
+    options = ExportOptions(formats=(), preview=False, viewer=False, sprite_frames=frames, sprite_size=32)
+    result = export(mesh, fresh_dir(), options)
+    meta = kit.check_sprites(result.files[SPRITES_KEY], result.files[SPRITES_META_KEY], mesh, options)
+    columns, rows = kit.sprite_layout(frames)
+    assert (columns - 1) ** 2 < frames <= columns**2 and (rows - 1) * columns < frames <= rows * columns
+    assert (meta["columns"], meta["rows"]) == (columns, rows)
 
 
 # --------------------------------------------------------------------------
@@ -201,13 +313,41 @@ def test_property_E6_title_never_changes_the_structure_of_the_page(export, kit, 
     )
 
 
+_printable = st.text(
+    alphabet=st.characters(min_codepoint=32, max_codepoint=0x2FFF, exclude_categories=["Cs", "Cc", "Zs", "Zl", "Zp"]), max_size=120
+)
+
+
 @settings(max_examples=60, **COMMON)
-@given(title=st.text(alphabet=st.characters(min_codepoint=32, max_codepoint=0x2FFF, exclude_categories=["Cs", "Cc", "Zs", "Zl", "Zp"]), min_size=1, max_size=120).filter(_no_address))
+@given(title=_printable.filter(lambda t: len(t) >= 1))
 def test_property_E6_title_is_shown_as_the_text_it_is(export, kit, fresh_dir, title):
     """Printable titles without spaces (so nothing can be trimmed or folded):
     letters of many scripts, digits, punctuation, < > & and quotes."""
     text = _viewer_text(export, kit, fresh_dir, kit.triangle(), title)
     assert kit.title_is_shown(text, title), f"E6: the title {title!r} is not displayed as text"
+
+
+@settings(max_examples=60, **COMMON)
+@given(
+    parts=st.lists(st.one_of(_printable, st.sampled_from(ADDRESSES), st.sampled_from(ADDRESSES)), min_size=1, max_size=5),
+    address=st.sampled_from(["http://", "https://", "HTTP://", "Https://"]),
+    where=st.integers(0, 5),
+)
+def test_property_E6_title_with_a_web_address_is_shown_but_adds_no_address_to_the_file(export, kit, fresh_dir, parts, address, where):
+    """E6: no http(s):// appears anywhere in the file - a title that itself
+    contains one is written with its colon as a character code, so the reader
+    still sees the title as typed."""
+    parts.insert(min(where, len(parts)), address)
+    title = "".join(parts)[:120]
+    low_title = title.lower()
+    if "http://" not in low_title and "https://" not in low_title:
+        title = (address + title)[:120]
+    text = _viewer_text(export, kit, fresh_dir, kit.triangle(), title)  # check_viewer: no http(s):// anywhere
+    assert kit.title_is_shown(text, title), f"E6: the title {title!r} is not displayed as typed"
+    if not _HARMLESS:
+        _HARMLESS["titled"] = kit.parse_page(_viewer_text(export, kit, fresh_dir, kit.triangle(), "Plain title")).elements
+        _HARMLESS["untitled"] = kit.parse_page(_viewer_text(export, kit, fresh_dir, kit.triangle(), "")).elements
+    assert kit.parse_page(text).elements == _HARMLESS["titled"], f"E6: the title {title!r} changed the elements of the page"
 
 
 # --------------------------------------------------------------------------
@@ -268,11 +408,21 @@ def test_property_options_as_a_dict_are_not_options(export, fresh_dir, options, 
 # --------------------------------------------------------------------------
 # ExportOptions: the checks that keep unsafe values away from the exporter
 # --------------------------------------------------------------------------
-_SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+def _any_case(word: str):
+    return st.lists(st.booleans(), min_size=len(word), max_size=len(word)).map(
+        lambda ups: "".join(ch.upper() if up else ch.lower() for ch, up in zip(word, ups))
+    )
+
+
+reserved_names = st.sampled_from(sorted(_RESERVED)).flatmap(_any_case)
 name_like = st.one_of(
     st.text(max_size=70),
     st.text(alphabet="abcXYZ019_-. /\\:\n", max_size=70),
+    st.text(alphabet="CONPRAUXLMT0123456789conprauxlmt", min_size=3, max_size=5),  # device names and their near misses
     basenames,
+    reserved_names,
+    reserved_names.map(lambda s: s + "\n"),
+    reserved_names.flatmap(lambda s: st.sampled_from([s + "0", s + "_", "_" + s, s + s, s + "-1", s[:-1], " " + s, s + " ", s + ".txt"])),
     basenames.map(lambda s: s + "\n"),
     basenames.map(lambda s: "../" + s),
     basenames.map(lambda s: s + ".glb"),
@@ -280,16 +430,40 @@ name_like = st.one_of(
 )
 
 
-@settings(max_examples=400, **COMMON)
+@settings(max_examples=500, **COMMON)
 @given(name=name_like)
 def test_property_basename_is_accepted_exactly_when_it_is_safe(name):
     """Letters, digits, '-' and '_' only; 1 to 64 characters; starts with a
-    letter or digit."""
-    if _SAFE.fullmatch(name):
+    letter or digit; not a name Windows keeps for a device, in any case."""
+    assert is_safe_name(name) is _is_safe(name), f"is_safe_name({name!r})"
+    if _is_safe(name):
         assert ExportOptions(basename=name).basename == name
     else:
         with pytest.raises(ValidationError):
             ExportOptions(basename=name)
+
+
+@settings(max_examples=200, **COMMON)
+@given(thing=st.one_of(st.none(), st.booleans(), st.integers(), st.floats(allow_nan=True), st.binary(max_size=8), st.lists(st.text(max_size=4), max_size=3), st.builds(object), name_like))
+def test_property_is_safe_name_never_raises(thing):
+    answer = is_safe_name(thing)
+    assert answer is _is_safe(thing)
+
+
+@settings(max_examples=200, **COMMON)
+@given(frames=st.one_of(st.integers(-5, 70), st.integers()), size=st.one_of(st.integers(20, 1040), st.integers()), tilt=st.floats(allow_nan=True, allow_infinity=True) | st.floats(-5.0, 95.0))
+def test_property_sprite_settings_are_accepted_exactly_inside_their_limits(frames, size, tilt):
+    """sprite_frames 0..64, sprite_size 32..1024, sprite_tilt_deg 0..90."""
+    for field, value, ok in (
+        ("sprite_frames", frames, 0 <= frames <= 64),
+        ("sprite_size", size, 32 <= size <= 1024),
+        ("sprite_tilt_deg", tilt, 0.0 <= tilt <= 90.0),
+    ):
+        if ok:
+            assert getattr(ContractOptions(**{field: value}), field) == value
+        else:
+            with pytest.raises(ValidationError):
+                ContractOptions(**{field: value})
 
 
 @settings(max_examples=200, **COMMON)
@@ -369,10 +543,15 @@ def test_property_mesh_is_sane_or_refused(vertices, faces, colors):
 @settings(max_examples=100, **COMMON)
 @given(mesh=meshes())
 def test_property_valid_meshes_survive_a_round_trip_through_lists(mesh):
-    twin = Mesh(vertices=mesh.vertices.tolist(), faces=mesh.faces.tolist(), colors=mesh.colors.tolist())
+    extra = {"corner_uvs": mesh.corner_uvs.tolist(), "texture": mesh.texture.tolist()} if mesh.has_texture else {}
+    twin = Mesh(vertices=mesh.vertices.tolist(), faces=mesh.faces.tolist(), colors=mesh.colors.tolist(), **extra)
     assert np.array_equal(twin.vertices, mesh.vertices)
     assert np.array_equal(twin.faces, mesh.faces)
     assert np.array_equal(twin.colors, mesh.colors)
+    assert twin.has_texture == mesh.has_texture
+    if mesh.has_texture:
+        assert np.array_equal(twin.corner_uvs, mesh.corner_uvs) and np.array_equal(twin.texture, mesh.texture)
+        assert twin.corner_uvs.dtype == np.float32 and twin.texture.dtype == np.uint8
 
 
 def test_exports_return_an_export_result_type(export, kit, fresh_dir):

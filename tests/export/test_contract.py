@@ -25,22 +25,36 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
-from contracts.common import Sketch2PieceError
+from contracts.common import RESERVED_NAMES, Sketch2PieceError, is_safe_name
 from contracts.export import (
+    MTL_KEY,
     PREVIEW_KEY,
+    SPRITES_KEY,
+    SPRITES_META_KEY,
+    TEXTURE_KEY,
     VIEWER_KEY,
     ExportError,
     ExportFormat,
     ExportInputError,
     ExportIOError,
-    ExportOptions,
     ExportResult,
 )
+from contracts.export import ExportOptions as ContractOptions
 from contracts.mesh import MAX_FACES, MAX_VERTICES, Mesh
 
 SAMPLES = ["triangle", "tetrahedron", "cube", "ball"]
 ALL_FORMATS = tuple(ExportFormat)
 SMALL = 64  # smallest allowed preview_size: keeps the many small exports quick
+
+
+def ExportOptions(**changes) -> ContractOptions:  # noqa: N802 - stands in for the class
+    """TEST DEFAULTS.  In this file ``ExportOptions(...)`` asks for the
+    smallest preview and for NO sprite sheet unless a test says otherwise, so
+    that the many small exports stay quick and a test about one file is not
+    cluttered with others.  The contract's own defaults (preview 512, sixteen
+    256-pixel sprites) are what ``options=None`` and ``ContractOptions()``
+    give, and they have their own tests."""
+    return ContractOptions(**{"preview_size": SMALL, "sprite_frames": 0, **changes})
 
 
 # ==========================================================================
@@ -68,7 +82,7 @@ def sample(export, kit, tmp_path_factory):
 def big(export, kit, tmp_path_factory):
     """Rule E9's large mesh (about 300 000 triangles), exported once."""
     mesh = kit.big_ball()
-    options = ExportOptions(preview_size=128, title="Large ball")
+    options = ExportOptions(preview_size=128, title="Large ball", sprite_frames=4, sprite_size=64)
     folder = tmp_path_factory.mktemp("big") / "out"
     return types.SimpleNamespace(mesh=mesh, options=options, folder=folder, result=export(mesh, folder, options))
 
@@ -175,14 +189,14 @@ def test_result_lists_exactly_what_was_written(sample, kit, name):
 
 def test_result_with_default_options(export, kit, tmp_path):
     """options None = ExportOptions(): four model files named 'piece', a
-    768 x 768 preview and the viewer."""
+    1024 x 1024 preview, the viewer and a sheet of sixteen sprites."""
     mesh = kit.tetrahedron()
     result = export(mesh, tmp_path / "out")
     assert isinstance(result, ExportResult)
-    kit.check_everything(result, mesh, tmp_path / "out", ExportOptions())
-    assert set(result.files) == {"glb", "stl", "ply", "obj", "preview", "viewer"}
-    assert kit.check_preview(result.files["preview"], 384).shape[:2] == (768, 768)
-    explicit = export(mesh, tmp_path / "explicit", ExportOptions())
+    kit.check_everything(result, mesh, tmp_path / "out", ContractOptions())
+    assert set(result.files) == {"glb", "stl", "ply", "obj", "preview", "viewer", "sprites", "sprites_meta"}
+    assert kit.check_preview(result.files["preview"], 512).shape[:2] == (1024, 1024)
+    explicit = export(mesh, tmp_path / "explicit", ContractOptions())
     assert kit.folder_listing(tmp_path / "out") == kit.folder_listing(tmp_path / "explicit")
 
 
@@ -504,9 +518,10 @@ def test_E5_preview_views_are_front_right_back_three_quarter(sample, kit):
     }
     assert "front" in seen["front"] and "back" not in seen["front"], f"top-left must be the front view, shows {seen['front']}"
     assert "back" in seen["back"] and "front" not in seen["back"], f"bottom-left must be the back view, shows {seen['back']}"
-    sides = seen["right"] & {"right", "left"}
-    assert len(sides) == 1, f"top-right must be a side view (exactly one of the two side faces), shows {seen['right']}"
-    assert "front" not in seen["right"] or "back" not in seen["right"]
+    assert "right" in seen["right"] and "left" not in seen["right"], (
+        f"top-right must be the right-side view, seen from +X (the green side), shows {seen['right']}"
+    )
+    assert "front" not in seen["right"] and "back" not in seen["right"]
     assert len(seen["three_quarter"]) >= 2, f"bottom-right must show at least two sides, shows {seen['three_quarter']}"
 
 
@@ -726,7 +741,7 @@ def test_E9_tiny_mesh_of_one_triangle_works(sample, kit):
     assert Path(s.result.files["stl"]).stat().st_size == 134
 
 
-def test_E9_large_mesh_result_lists_all_six_files(big, kit):
+def test_E9_large_mesh_result_lists_all_its_files(big, kit):
     assert big.mesh.face_count > 300_000
     kit.check_result(big.result, big.folder, big.options)
 
@@ -936,7 +951,9 @@ def test_error_options_of_the_wrong_type_is_an_export_input_error(export, kit, t
         0,
         False,
         [],
+        ContractOptions,  # the class itself, not one of its objects
         ExportOptions,
+        ContractOptions().model_dump(),
         object(),
     ]
     for number, bad in enumerate(bad_options):
@@ -1031,12 +1048,13 @@ def test_mesh_is_never_modified(export, kit, tmp_path):
 # ExportOptions (validated data: bad values never reach the exporter)
 # ==========================================================================
 def test_options_defaults():
-    options = ExportOptions()
+    options = ContractOptions()
     assert options.formats == (ExportFormat.GLB, ExportFormat.STL, ExportFormat.PLY, ExportFormat.OBJ)
     assert options.basename == "piece"
     assert options.preview is True and options.viewer is True
-    assert options.preview_size == 384
+    assert options.preview_size == 512
     assert options.title == ""
+    assert options.sprite_frames == 16 and options.sprite_size == 256 and options.sprite_tilt_deg == 20.0
 
 
 @pytest.mark.parametrize(
@@ -1055,7 +1073,7 @@ def test_options_basename_must_be_text(basename):
         ExportOptions(basename=basename)
 
 
-@pytest.mark.parametrize("basename", ["a", "Z", "0", "piece", "A-b_9", "x" * 64, "con", "9-_-_"])
+@pytest.mark.parametrize("basename", ["a", "Z", "0", "piece", "A-b_9", "x" * 64, "cone", "9-_-_"])
 def test_options_safe_basename_is_accepted(basename):
     assert ExportOptions(basename=basename).basename == basename
 
@@ -1091,7 +1109,7 @@ def test_options_unknown_fields_are_refused():
     with pytest.raises(ValidationError):
         ExportOptions(format=("glb",))
     with pytest.raises(ValidationError):
-        ExportOptions.model_validate({"basename": "piece", "colour": "red"})
+        ContractOptions.model_validate({"basename": "piece", "colour": "red"})
 
 
 def test_options_cannot_be_changed_after_creation():
@@ -1253,3 +1271,640 @@ def test_mesh_invariant_makes_no_promise_about_being_closed_or_tidy():
     Mesh(vertices=_V, faces=[[0, 1, 2], [0, 1, 2], [2, 1, 0]], colors=_C)  # the same triangle three times
     Mesh(vertices=[[0, 0, 0]] * 3, faces=[[0, 1, 2]], colors=_C[:3])  # all points in one place
     Mesh(vertices=[[0, 0, 0], [1, 0, 0], [2, 0, 0]], faces=[[0, 1, 2]], colors=_C[:3])  # points on one line
+
+
+# ==========================================================================
+# Revision 2 - the new checks themselves, tried on hand-made reference files
+# ==========================================================================
+def _lopsided(kit) -> Mesh:
+    """A tetrahedron well off the axis and above the ground: nothing about it
+    is symmetric, so a camera walking the wrong way shows."""
+    t = kit.tetrahedron(8.0)
+    return Mesh(vertices=t.vertices + np.float32([7.0, 12.0, 3.0]), faces=t.faces, colors=t.colors)
+
+
+@pytest.mark.parametrize("welded", [False, True], ids=["own points per side", "welded"])
+def test_selfcheck_textured_reference_files_pass_and_broken_ones_are_rejected(kit, tmp_path, welded):
+    mesh = kit.textured_cube(welded=welded)
+    (tmp_path / "piece.glb").write_bytes(kit.reference_glb_textured(mesh))
+    kit.check_glb(tmp_path / "piece.glb", mesh)
+    glb_defects = ["v_flipped", "triangles_reordered", "picture_upside_down", "with_color_0", "picture_in_another_file", "no_material"]
+    for defect in glb_defects + (["flat_normals"] if welded else []):
+        (tmp_path / "bad.glb").write_bytes(kit.reference_glb_textured(mesh, **{defect: True}))
+        with pytest.raises(AssertionError):
+            kit.check_glb(tmp_path / "bad.glb", mesh)
+    for name, data in kit.reference_obj_textured(mesh).items():
+        (tmp_path / name).write_bytes(data)
+    kit.check_obj(tmp_path / "piece.obj", mesh)
+    for defect in ("v_not_flipped", "uvs_shuffled", "picture_upside_down", "mtl_names_another_picture"):
+        folder = tmp_path / defect
+        folder.mkdir()
+        for name, data in kit.reference_obj_textured(mesh, **{defect: True}).items():
+            (folder / name).write_bytes(data)
+        with pytest.raises(AssertionError):
+            kit.check_obj(folder / "piece.obj", mesh)
+    (tmp_path / "plain.obj").write_bytes(kit.reference_obj(mesh))
+    with pytest.raises(AssertionError):
+        kit.check_obj(tmp_path / "plain.obj", mesh)  # a textured mesh needs 'f a/ta ...' and its companions
+
+
+@pytest.mark.parametrize("frames, size, tilt", [(1, 32, 0.0), (4, 48, 20.0), (5, 64, 35.0), (16, 32, 0.0), (7, 40, 90.0)])
+def test_selfcheck_reference_sprite_sheets_pass(kit, tmp_path, frames, size, tilt):
+    options = ContractOptions(sprite_frames=frames, sprite_size=size, sprite_tilt_deg=tilt)
+    for number, mesh in enumerate((_lopsided(kit), kit.cube(), kit.textured_cube(), kit.ball(8, 12))):
+        png, meta = kit.reference_sprites(mesh, options)
+        (tmp_path / f"{number}.png").write_bytes(png)
+        (tmp_path / f"{number}.json").write_bytes(meta.replace(b"piece_sprites.png", f"{number}.png".encode()))
+        kit.check_sprites(tmp_path / f"{number}.png", tmp_path / f"{number}.json", mesh, options, exact=True)
+
+
+@pytest.mark.parametrize(
+    "defect",
+    ["one_row", "opaque_background", "walks_the_other_way", "no_tilt", "dirty_unused_cell", "no_alpha", "anchor_off", "scale_off", "extra_key", "missing_key"],
+)
+def test_selfcheck_broken_sprite_sheets_are_rejected(kit, tmp_path, defect):
+    mesh = _lopsided(kit)
+    options = ContractOptions(sprite_frames=5, sprite_size=64, sprite_tilt_deg=25.0)
+    png, meta = kit.reference_sprites(mesh, options, **{defect: True})
+    (tmp_path / "piece_sprites.png").write_bytes(png)
+    (tmp_path / "piece_sprites.json").write_bytes(meta)
+    with pytest.raises(AssertionError):
+        kit.check_sprites(tmp_path / "piece_sprites.png", tmp_path / "piece_sprites.json", mesh, options, exact=True)
+
+
+def test_selfcheck_sprite_grid_arithmetic(kit):
+    """columns = ceil(sqrt(F)), rows = ceil(F / columns)."""
+    table = {1: (1, 1), 2: (2, 1), 3: (2, 2), 4: (2, 2), 5: (3, 2), 6: (3, 2), 7: (3, 3), 9: (3, 3), 10: (4, 3), 16: (4, 4), 17: (5, 4), 20: (5, 4), 21: (5, 5), 63: (8, 8), 64: (8, 8)}
+    for frames, layout in table.items():
+        assert kit.sprite_layout(frames) == layout, frames
+    for frames in range(1, 65):
+        columns, rows = kit.sprite_layout(frames)
+        assert (columns - 1) ** 2 < frames <= columns**2 and (rows - 1) * columns < frames <= rows * columns
+
+
+# ==========================================================================
+# The result's keys with a texture and with sprites
+# ==========================================================================
+ALL_KEYS = {"glb", "stl", "ply", "obj", "mtl", "texture", "preview", "viewer", "sprites", "sprites_meta"}
+
+
+def test_result_keys_are_the_contract_s_words():
+    assert (PREVIEW_KEY, VIEWER_KEY, MTL_KEY, TEXTURE_KEY, SPRITES_KEY, SPRITES_META_KEY) == (
+        "preview", "viewer", "mtl", "texture", "sprites", "sprites_meta",
+    )
+
+
+def test_result_with_default_options_and_a_textured_mesh_lists_all_ten_files(export, kit, tmp_path):
+    mesh = kit.textured_cube()
+    result = export(mesh, tmp_path / "out")
+    kit.check_everything(result, mesh, tmp_path / "out", ContractOptions())
+    assert set(result.files) == ALL_KEYS
+    assert set(kit.folder_listing(tmp_path / "out")) == {
+        "piece.glb", "piece.stl", "piece.ply", "piece.obj", "piece.mtl", "piece_texture.png",
+        "preview.png", "viewer.html", "piece_sprites.png", "piece_sprites.json",
+    }
+
+
+@pytest.mark.parametrize("textured", [False, True], ids=["plain", "textured"])
+@pytest.mark.parametrize("formats", [(), ("glb",), ("obj",), ("stl", "ply"), ("glb", "stl", "ply", "obj")], ids=lambda f: "+".join(f) or "none")
+@pytest.mark.parametrize("frames", [0, 3])
+def test_result_mtl_texture_and_sprite_keys_are_present_exactly_when_those_files_are_written(export, kit, tmp_path, textured, formats, frames):
+    mesh = kit.textured_cube() if textured else kit.cube()
+    options = quick(formats=formats, preview=False, viewer=False, sprite_frames=frames, sprite_size=32, basename="thing")
+    result = export(mesh, tmp_path, options)
+    kit.check_everything(result, mesh, tmp_path, options)
+    expected = set(formats)
+    if textured and "obj" in formats:
+        expected |= {"mtl", "texture"}
+    if frames:
+        expected |= {"sprites", "sprites_meta"}
+    assert set(result.files) == expected
+    names = {Path(path).name for path in result.files.values()}
+    assert set(kit.folder_listing(tmp_path)) == names, "E7: only the files listed in the result are created"
+    assert ("thing.mtl" in names) == ("thing_texture.png" in names) == (textured and "obj" in formats)
+    assert ("thing_sprites.png" in names) == ("thing_sprites.json" in names) == bool(frames)
+
+
+# ==========================================================================
+# E1 - GLB with a texture
+# ==========================================================================
+def _only(export, tmp_path, mesh, fmt: str, **more):
+    options = quick(formats=(fmt,), preview=False, viewer=False, **more)
+    return export(mesh, tmp_path, options)
+
+
+@pytest.mark.parametrize("welded", [False, True], ids=["own points per side", "welded"])
+def test_E1_glb_with_a_texture(export, kit, tmp_path, welded):
+    mesh = kit.textured_cube(welded=welded)
+    result = _only(export, tmp_path, mesh, "glb")
+    doc, _ = kit.check_glb(result.files["glb"], mesh)
+    primitive = doc["meshes"][0]["primitives"][0]
+    assert "TEXCOORD_0" in primitive["attributes"] and "COLOR_0" not in primitive["attributes"]
+    assert doc["accessors"][primitive["indices"]]["count"] == 3 * mesh.face_count
+    assert set(kit.folder_listing(tmp_path)) == {"piece.glb"}, "the texture is INSIDE the GLB: no picture file beside it"
+
+
+def test_E1_glb_with_a_texture_repeats_points_at_seams(export, kit, tmp_path):
+    """Eight points, but every corner of the cube lies on three differently
+    textured sides: P > N in the file, while each triangle keeps the mesh's
+    positions and its own corner UVs."""
+    mesh = kit.textured_cube(welded=True)
+    assert mesh.vertex_count == 8
+    result = _only(export, tmp_path, mesh, "glb")
+    doc, _ = kit.check_glb(result.files["glb"], mesh)
+    glb = kit.read_glb(result.files["glb"])
+    attributes = doc["meshes"][0]["primitives"][0]["attributes"]
+    count = doc["accessors"][attributes["POSITION"]]["count"]
+    assert count >= 24, f"each cube corner needs three different UVs: at least 24 points, the file has {count}"
+    assert doc["accessors"][attributes["NORMAL"]]["count"] == count == doc["accessors"][attributes["TEXCOORD_0"]]["count"]
+    _, positions = kit.glb_accessor(doc, glb.chunks[1][2], attributes["POSITION"])
+    assert {tuple(row) for row in positions.tolist()} == {tuple(row) for row in mesh.vertices.tolist()}
+
+
+def test_E1_glb_texture_is_an_embedded_png_named_by_the_material(export, kit, tmp_path):
+    mesh = kit.textured_cube()
+    result = _only(export, tmp_path, mesh, "glb")
+    doc, _ = kit.check_glb(result.files["glb"], mesh)
+    material = doc["materials"][doc["meshes"][0]["primitives"][0]["material"]]
+    texture = doc["textures"][material["pbrMetallicRoughness"]["baseColorTexture"]["index"]]
+    image = doc["images"][texture["source"]]
+    assert image["mimeType"] == "image/png" and "bufferView" in image and "uri" not in image
+    raw = Path(result.files["glb"]).read_bytes()
+    assert b"http://" not in raw.lower() and b"https://" not in raw.lower()
+
+
+def test_E1_glb_without_a_texture_is_as_before(export, kit, tmp_path):
+    mesh = kit.cube()
+    result = _only(export, tmp_path, mesh, "glb")
+    doc, _ = kit.check_glb(result.files["glb"], mesh)
+    attributes = doc["meshes"][0]["primitives"][0]["attributes"]
+    assert "COLOR_0" in attributes
+    assert doc["accessors"][attributes["POSITION"]]["count"] == mesh.vertex_count
+    assert not doc.get("images"), "no texture, no picture in the file"
+
+
+def test_E1_glb_texture_that_is_not_square_and_of_the_largest_colours(export, kit, tmp_path):
+    """A 16 x 40 texture with every byte value: decoded back exactly."""
+    plain = kit.ball(6, 8)
+    mesh = kit.with_texture(plain, height=16, width=40, seed=3)
+    result = _only(export, tmp_path, mesh, "glb")
+    kit.check_glb(result.files["glb"], mesh)
+
+
+# ==========================================================================
+# E4 - OBJ with a texture, and the exact colour numbers
+# ==========================================================================
+@pytest.mark.parametrize("welded", [False, True], ids=["own points per side", "welded"])
+def test_E4_obj_with_a_texture_writes_vt_lines_material_file_and_picture(export, kit, tmp_path, welded):
+    mesh = kit.textured_cube(welded=welded)
+    result = _only(export, tmp_path, mesh, "obj", basename="shield")
+    kit.check_obj(result.files["obj"], mesh)
+    assert set(result.files) == {"obj", "mtl", "texture"}
+    assert {Path(p).name for p in result.files.values()} == {"shield.obj", "shield.mtl", "shield_texture.png"}
+    lines = kit.read_obj_lines(result.files["obj"])
+    assert ["shield.mtl"] in lines["mtllib"] and lines["usemtl"]
+    assert all("/" in word for words in lines["f"] for word in words)
+    assert len(lines["v"]) == mesh.vertex_count and len(lines["f"]) == mesh.face_count
+    mtl = Path(result.files["mtl"]).read_text(encoding="utf-8")
+    assert any(line.split() == ["map_Kd", "shield_texture.png"] for line in mtl.splitlines())
+    mode, pixels = kit.decode_png(Path(result.files["texture"]).read_bytes())
+    assert np.array_equal(pixels, mesh.texture)
+
+
+def test_E4_obj_vt_lines_hold_one_minus_v(export, kit, tmp_path):
+    """One triangle whose corners use the top-left, top-right and bottom-left
+    of the picture: (u, v) = (0, 0), (1, 0), (0, 1) -> vt (0, 1), (1, 1), (0, 0)."""
+    mesh = Mesh(
+        vertices=[[0, 0, 0], [10, 0, 0], [0, 10, 0]],
+        faces=[[0, 1, 2]],
+        colors=[[9, 9, 9]] * 3,
+        corner_uvs=[[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]],
+        texture=np.zeros((16, 16, 3), dtype=np.uint8),
+    )
+    result = _only(export, tmp_path, mesh, "obj")
+    kit.check_obj(result.files["obj"], mesh)
+    lines = kit.read_obj_lines(result.files["obj"])
+    vt = np.array([words[:2] for words in lines["vt"]], dtype=np.float64)
+    corners = {}
+    for word in lines["f"][0]:
+        a, ta = (int(part) for part in word.split("/"))
+        corners[a] = tuple(np.round(vt[ta - 1], 4))
+    assert corners == {1: (0.0, 1.0), 2: (1.0, 1.0), 3: (0.0, 0.0)}
+
+
+def test_E4_obj_without_a_texture_has_plain_faces_and_no_companion_files(export, kit, tmp_path):
+    mesh = kit.cube()
+    result = _only(export, tmp_path, mesh, "obj")
+    kit.check_obj(result.files["obj"], mesh)
+    assert set(result.files) == {"obj"} and set(kit.folder_listing(tmp_path)) == {"piece.obj"}
+    lines = kit.read_obj_lines(result.files["obj"])
+    assert all(len(words) == 3 and all(word.isdigit() for word in words) for words in lines["f"])
+
+
+def test_E4_obj_colours_are_the_colour_numbers_divided_by_255(export, kit, tmp_path):
+    """No conversion to linear light: 128 is written as 0.502, not 0.216."""
+    mesh = Mesh(
+        vertices=[[0, 0, 0], [10, 0, 0], [0, 10, 0], [10, 10, 0]],
+        faces=[[0, 1, 2], [1, 3, 2]],
+        colors=[[128, 64, 1], [255, 0, 254], [51, 102, 204], [0, 0, 0]],
+    )
+    result = _only(export, tmp_path, mesh, "obj")
+    numbers, _ = kit.check_obj(result.files["obj"], mesh)
+    assert numbers[:, 3:] == pytest.approx(np.array(mesh.colors, dtype=np.float64) / 255.0, abs=0.002)
+    assert numbers[0, 3] == pytest.approx(0.502, abs=0.002)
+
+
+# ==========================================================================
+# E5 / E6 with a texture
+# ==========================================================================
+def test_E5_default_preview_size_is_512(export, kit, tmp_path):
+    assert ContractOptions().preview_size == 512
+    result = export(kit.tetrahedron(), tmp_path, ContractOptions(formats=(), viewer=False, sprite_frames=0))
+    assert kit.check_preview(result.files[PREVIEW_KEY], 512).shape[:2] == (1024, 1024)
+
+
+@pytest.mark.parametrize("welded", [False, True], ids=["own points per side", "welded"])
+def test_E5_preview_shows_the_texture_s_colours_for_a_textured_mesh(export, kit, tmp_path, welded):
+    """Every point of the textured cube is grey; the side colours exist only
+    in the texture.  Front view red, right-side view green (+X), back blue."""
+    mesh = kit.textured_cube(welded=welded)
+    options = ExportOptions(formats=(), viewer=False, preview_size=128)
+    result = export(mesh, tmp_path, options)
+    views = kit.quarters(kit.check_preview(result.files[PREVIEW_KEY], 128))
+    seen = {
+        view: {side for side, (_, colour) in kit.CUBE_SIDES.items() if kit.hue_mask(quarter, colour).sum() >= 20}
+        for view, quarter in views.items()
+    }
+    assert "front" in seen["front"] and "back" not in seen["front"], f"E5: the front view of the textured cube shows {seen['front']}"
+    assert "right" in seen["right"] and not seen["right"] & {"left", "front", "back"}, f"E5: the right-side view shows {seen['right']}"
+    assert "back" in seen["back"] and "front" not in seen["back"], f"E5: the back view shows {seen['back']}"
+    assert len(seen["three_quarter"]) >= 2, f"E5: the three-quarter view shows {seen['three_quarter']}"
+
+
+def test_E5_right_side_view_is_seen_from_plus_x(sample, kit):
+    """The camera stands on the +X side: it sees the green side (+X), never
+    the magenta one (-X)."""
+    s = sample("cube")
+    views = kit.quarters(kit.check_preview(s.result.files[PREVIEW_KEY], s.options.preview_size))
+    assert kit.hue_mask(views["right"], kit.GREEN).sum() >= 12
+    assert kit.hue_mask(views["right"], kit.MAGENTA).sum() < 12
+
+
+@pytest.mark.parametrize("welded", [False, True], ids=["own points per side", "welded"])
+def test_E6_viewer_with_a_texture_is_still_self_contained(export, kit, tmp_path, welded):
+    mesh = kit.textured_cube(welded=welded)
+    options = ExportOptions(formats=(), preview=False, title="Shield")
+    result = export(mesh, tmp_path / "textured", options)
+    text = kit.check_viewer(result.files[VIEWER_KEY])  # no http(s):// anywhere, WebGL, no outside files
+    assert set(kit.folder_listing(tmp_path / "textured")) == {"viewer.html"}, "the texture is embedded in the page, not put beside it"
+    assert kit.title_is_shown(text, "Shield")
+
+
+def test_E6_viewer_embeds_the_texture(export, kit, tmp_path):
+    """Two meshes that differ ONLY in their texture picture give different
+    pages - the picture is part of the page."""
+    plain = kit.ball(6, 8)
+    first = kit.with_texture(plain, height=32, width=32, seed=1)
+    second = Mesh(vertices=first.vertices, faces=first.faces, colors=first.colors, corner_uvs=first.corner_uvs, texture=255 - first.texture)
+    options = ExportOptions(formats=(), preview=False)
+    one = Path(export(first, tmp_path / "one", options).files[VIEWER_KEY]).read_bytes()
+    two = Path(export(second, tmp_path / "two", options).files[VIEWER_KEY]).read_bytes()
+    assert one != two, "E6: the viewer page does not change with the texture, so the texture is not embedded in it"
+    again = Path(export(first, tmp_path / "again", options).files[VIEWER_KEY]).read_bytes()
+    assert one == again
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "http://example.com",
+        "https://example.com/path?x=1&y=2#top",
+        "See HTTPS://EXAMPLE.COM now",
+        "two: http://a.example and https://b.example",
+        "<a href=\"http://x.example\">click</a>",
+        "http://",
+        "ftp://files.example/readme.txt",
+        "ratio 16:9 // not an address",
+    ],
+)
+def test_E6_viewer_title_containing_a_web_address(export, kit, tmp_path, title):
+    """No http:// or https:// appears anywhere in the file, yet the reader
+    still sees the title as typed (its colon is written as a character code)."""
+    text = _viewer(export, kit, tmp_path, title)
+    low = text.lower()
+    assert "http://" not in low and "https://" not in low
+    assert kit.title_is_shown(text, title), f"E6: the title {title!r} is not displayed as typed"
+    harmless = _viewer(export, kit, tmp_path / "plain", "Plain title")
+    assert kit.parse_page(text).elements == kit.parse_page(harmless).elements, "the title must not add elements to the page"
+
+
+# ==========================================================================
+# E7 / E8 with the new files
+# ==========================================================================
+def test_E7_companion_and_sprite_files_are_overwritten_and_nothing_else_is_touched(export, kit, tmp_path):
+    ours = ["piece.obj", "piece.mtl", "piece_texture.png", "piece_sprites.png", "piece_sprites.json"]
+    for name in ours:
+        (tmp_path / name).write_bytes(b"old " + name.encode())
+    others = {"other.mtl": b"x", "other_texture.png": b"y", "other_sprites.png": b"z", "other_sprites.json": b"{}", "piece_sprites.txt": b"w", "piece.glb": b"an older model"}
+    for name, data in others.items():
+        (tmp_path / name).write_bytes(data)
+    mesh = kit.textured_cube()
+    options = quick(formats=("obj",), preview=False, viewer=False, sprite_frames=2, sprite_size=32)
+    result = export(mesh, tmp_path, options)
+    kit.check_everything(result, mesh, tmp_path, options)
+    after = kit.folder_listing(tmp_path)
+    assert set(after) == set(ours) | set(others), "E7: only the files listed in the result are created"
+    for name in ours:
+        assert not after[name].startswith(b"old "), f"E7: {name} was not overwritten"
+    for name, data in others.items():
+        assert after[name] == data, f"E7: {name} was changed"
+
+
+def test_E7_only_the_listed_files_are_created(export, kit, tmp_path):
+    """No temporary or extra file is left behind, whatever is asked for."""
+    for number, (mesh, options) in enumerate(
+        [
+            (kit.textured_cube(), ContractOptions(preview_size=64, sprite_frames=5, sprite_size=32)),
+            (kit.cube(), ContractOptions(preview_size=64, sprite_frames=1, sprite_size=32)),
+            (kit.textured_cube(welded=True), ContractOptions(formats=("glb", "stl", "ply"), preview_size=64, sprite_frames=0)),
+            (kit.triangle(), ContractOptions(formats=(), preview=False, viewer=False, sprite_frames=0)),
+        ]
+    ):
+        folder = tmp_path / f"case{number}"
+        result = export(mesh, folder, options)
+        kit.check_result(result, folder, options, mesh)
+        assert set(kit.folder_listing(folder)) == {Path(path).name for path in result.files.values()}
+        assert [p for p in folder.iterdir() if p.is_dir()] == []
+
+
+@pytest.mark.parametrize("textured", [False, True], ids=["plain", "textured"])
+def test_E8_same_mesh_and_options_give_byte_identical_files_with_texture_and_sprites(export, kit, tmp_path, textured):
+    make = (lambda: kit.textured_cube(welded=True)) if textured else kit.cube
+    options = ContractOptions(preview_size=64, sprite_frames=6, sprite_size=48, sprite_tilt_deg=30.0, title="Twice")
+    export(make(), tmp_path / "a", options)
+    export(make(), tmp_path / "b", ContractOptions(preview_size=64, sprite_frames=6, sprite_size=48, sprite_tilt_deg=30.0, title="Twice"))
+    first, second = kit.folder_listing(tmp_path / "a"), kit.folder_listing(tmp_path / "b")
+    assert set(first) == set(second) and len(first) == (10 if textured else 8)
+    for name in first:
+        assert first[name] == second[name], f"E8: {name} differs between two identical exports"
+    export(make(), tmp_path / "a", options)
+    assert kit.folder_listing(tmp_path / "a") == first, "E8: exporting again into the same folder changes nothing"
+
+
+# ==========================================================================
+# E9 with the new files
+# ==========================================================================
+def test_E9_tiny_mesh_with_default_options_writes_sprites_too(export, kit, tmp_path):
+    mesh = kit.triangle()
+    result = export(mesh, tmp_path)
+    kit.check_everything(result, mesh, tmp_path, ContractOptions())
+    assert {"sprites", "sprites_meta"} <= set(result.files)
+
+
+def test_E9_large_mesh_sprites_are_valid(big, kit):
+    assert big.options.sprite_frames > 0
+    kit.check_sprites(big.result.files[SPRITES_KEY], big.result.files[SPRITES_META_KEY], big.mesh, big.options, exact=True)
+
+
+def test_E9_large_textured_mesh_works(export, kit, tmp_path):
+    """About 80 000 triangles with a 512-pixel texture: GLB and OBJ."""
+    mesh = kit.with_texture(kit.ball(200, 200, radius=20.0), height=512, width=512, seed=9)
+    options = quick(formats=("glb", "obj"), viewer=False, sprite_frames=2, sprite_size=64)
+    result = export(mesh, tmp_path, options)
+    kit.check_everything(result, mesh, tmp_path, options)
+
+
+# ==========================================================================
+# E10 - sprites
+# ==========================================================================
+def _sprites(export, kit, folder, mesh, **settings):
+    options = ContractOptions(formats=(), preview=False, viewer=False, **settings)
+    result = export(mesh, folder, options)
+    assert set(result.files) == {SPRITES_KEY, SPRITES_META_KEY}
+    meta = kit.check_sprites(result.files[SPRITES_KEY], result.files[SPRITES_META_KEY], mesh, options, exact=True)
+    _, rgba = kit.read_sprites(result.files[SPRITES_KEY])
+    return options, result, meta, rgba
+
+
+def test_E10_default_options_write_a_sheet_of_16_frames_of_256_pixels(export, kit, tmp_path):
+    options = ContractOptions()
+    assert (options.sprite_frames, options.sprite_size, options.sprite_tilt_deg) == (16, 256, 20.0)
+    mesh = kit.cube()
+    result = export(mesh, tmp_path, ContractOptions(formats=(), preview=False, viewer=False))
+    meta = kit.check_sprites(result.files[SPRITES_KEY], result.files[SPRITES_META_KEY], mesh, options, exact=True)
+    _, rgba = kit.read_sprites(result.files[SPRITES_KEY])
+    assert rgba.shape == (1024, 1024, 4)
+    assert (meta["frames"], meta["columns"], meta["rows"], meta["frame_width"], meta["frame_height"]) == (16, 4, 4, 256, 256)
+    assert meta["step_deg"] == pytest.approx(22.5) and meta["tilt_deg"] == pytest.approx(20.0)
+    assert Path(result.files[SPRITES_KEY]).name == "piece_sprites.png" and meta["image"] == "piece_sprites.png"
+    assert Path(result.files[SPRITES_META_KEY]).name == "piece_sprites.json"
+
+
+@pytest.mark.parametrize("frames", [1, 2, 3, 4, 5, 7, 8, 9, 10, 16, 17, 33, 64])
+def test_E10_grid_arithmetic_and_unused_cells(export, kit, tmp_path, frames):
+    options, result, meta, rgba = _sprites(export, kit, tmp_path, kit.cube(), sprite_frames=frames, sprite_size=32, basename="tok")
+    columns, rows = kit.sprite_layout(frames)
+    assert rgba.shape == (rows * 32, columns * 32, 4)
+    assert (meta["columns"], meta["rows"], meta["frames"]) == (columns, rows, frames)
+    assert meta["image"] == "tok_sprites.png" == Path(result.files[SPRITES_KEY]).name
+    assert Path(result.files[SPRITES_META_KEY]).name == "tok_sprites.json"
+    for k in range(frames, columns * rows):
+        assert not kit.sprite_frame(rgba, k, frames, 32)[..., 3].any(), f"E10: unused cell {k} is not fully transparent"
+    for k in range(frames):
+        assert (kit.sprite_frame(rgba, k, frames, 32)[..., 3] > 0).sum() >= 16, f"E10: frame {k} does not show the piece"
+
+
+@pytest.mark.parametrize("size", [32, 47, 128])
+@pytest.mark.parametrize("tilt", [0.0, 20.0, 60.0, 90.0])
+def test_E10_frame_size_and_tilt(export, kit, tmp_path, size, tilt):
+    for mesh in (_lopsided(kit), kit.ball(8, 12)):
+        folder = tmp_path / f"m{mesh.vertex_count}"
+        options, result, meta, rgba = _sprites(export, kit, folder, mesh, sprite_frames=6, sprite_size=size, sprite_tilt_deg=tilt)
+        assert meta["frame_width"] == size == meta["frame_height"] and meta["tilt_deg"] == pytest.approx(tilt)
+        assert rgba.shape == (2 * size, 3 * size, 4)
+
+
+def test_E10_background_is_fully_transparent_and_the_piece_is_plainly_drawn(export, kit, tmp_path):
+    options, result, meta, rgba = _sprites(export, kit, tmp_path, kit.ball(10, 14), sprite_frames=8, sprite_size=64)
+    alpha = rgba[..., 3]
+    for k in range(8):
+        cell = kit.sprite_frame(alpha, k, 8, 64)
+        assert cell[0, 0] == 0 and cell[0, -1] == 0 and cell[-1, 0] == 0 and cell[-1, -1] == 0, "the corners of a frame are background"
+        assert (cell == 0).mean() >= 0.15, "a ball leaves a good part of its frame empty"
+        assert (cell >= 128).sum() >= 50, f"E10: the piece is not visible in frame {k}"
+
+
+def _hues(kit, cell) -> set:
+    """The cube sides that take up a real part of a sprite frame (at least 3 %
+    of it - a side seen edge-on may leave a sliver, which does not count)."""
+    solid = cell[..., 3] >= 128
+    rgb = np.where(solid[..., None], cell[..., :3], 0)
+    least = 0.03 * cell.shape[0] * cell.shape[1]
+    return {side for side, (_, colour) in kit.CUBE_SIDES.items() if kit.hue_mask(rgb, colour).sum() >= least}
+
+
+@pytest.mark.parametrize("textured", [False, True], ids=["plain", "textured"])
+def test_E10_frame_0_is_the_front_and_the_quarter_turn_shows_the_right_side(export, kit, tmp_path, textured):
+    """Level camera, four frames: front (+Z, red), then the camera stands on
+    +X (green), then behind (blue), then on -X (magenta).  With the textured
+    cube the colours can only come from the texture."""
+    mesh = kit.textured_cube() if textured else kit.cube()
+    options, result, meta, rgba = _sprites(export, kit, tmp_path, mesh, sprite_frames=4, sprite_size=64, sprite_tilt_deg=0.0)
+    seen = [_hues(kit, kit.sprite_frame(rgba, k, 4, 64)) for k in range(4)]
+    assert seen == [{"front"}, {"right"}, {"back"}, {"left"}], f"E10: the four frames show {seen}"
+
+
+def test_E10_camera_sets_off_toward_plus_x(export, kit, tmp_path):
+    """Eight frames: after an eighth of the way round the camera sees the
+    front AND the right side (+X) - not the left one."""
+    options, result, meta, rgba = _sprites(export, kit, tmp_path, kit.cube(), sprite_frames=8, sprite_size=64, sprite_tilt_deg=0.0)
+    seen = [_hues(kit, kit.sprite_frame(rgba, k, 8, 64)) for k in range(8)]
+    assert seen[0] == {"front"} and seen[1] == {"front", "right"} and seen[2] == {"right"}, f"E10: frames 0-2 show {seen[:3]}"
+    assert seen[3] == {"right", "back"} and seen[4] == {"back"} and seen[6] == {"left"} and seen[7] == {"left", "front"}, f"E10: {seen}"
+
+
+def test_E10_camera_looks_down_by_the_tilt(export, kit, tmp_path):
+    """Tilted 45 degrees the top of the cube (yellow) is seen in every frame;
+    level, it never is; from straight above only the top is seen."""
+    mesh = kit.cube()
+    for tilt, check in ((0.0, lambda s: "top" not in s), (45.0, lambda s: "top" in s and "bottom" not in s), (90.0, lambda s: s == {"top"})):
+        folder = tmp_path / f"tilt{int(tilt)}"
+        options, result, meta, rgba = _sprites(export, kit, folder, mesh, sprite_frames=4, sprite_size=64, sprite_tilt_deg=tilt)
+        for k in range(4):
+            seen = _hues(kit, kit.sprite_frame(rgba, k, 4, 64))
+            assert check(seen), f"E10: tilt {tilt}, frame {k} shows {seen}"
+
+
+def test_E10_same_scale_and_anchor_in_every_frame(export, kit, tmp_path):
+    """A piece far off its axis swings round the anchor: by the JSON's single
+    scale and anchor every frame's picture is where the geometry says."""
+    mesh = _lopsided(kit)
+    options, result, meta, rgba = _sprites(export, kit, tmp_path, mesh, sprite_frames=12, sprite_size=96, sprite_tilt_deg=20.0)
+    widths = []
+    for k in range(12):
+        xy = kit.sprite_projection(mesh.vertices, k, 12, 20.0, meta["anchor"], meta["mm_per_pixel"])
+        ys, xs = np.nonzero(kit.sprite_frame(rgba, k, 12, 96)[..., 3])
+        assert abs(xs.min() - xy[:, 0].min()) <= 2.0 and abs(xs.max() + 1 - xy[:, 0].max()) <= 2.0, f"frame {k}"
+        assert abs(ys.min() - xy[:, 1].min()) <= 2.0 and abs(ys.max() + 1 - xy[:, 1].max()) <= 2.0, f"frame {k}"
+        widths.append(xs.max() + 1 - xs.min())
+    assert 0 <= meta["anchor"][0] <= 96 and 0 <= meta["anchor"][1] <= 96
+    assert max(widths) > min(widths), "the lopsided piece looks different from different sides"
+
+
+def test_E10_mm_per_pixel_is_the_scale_of_the_frames(export, kit, tmp_path):
+    """A ball of radius 15 mm is 30 mm wide from every side: its picture is
+    30 / mm_per_pixel pixels wide, in every frame."""
+    mesh = kit.ball(16, 24, radius=15.0, center=(0.0, 15.0, 0.0))
+    options, result, meta, rgba = _sprites(export, kit, tmp_path, mesh, sprite_frames=5, sprite_size=96, sprite_tilt_deg=0.0)
+    for k in range(5):
+        ys, xs = np.nonzero(kit.sprite_frame(rgba, k, 5, 96)[..., 3])
+        assert (xs.max() + 1 - xs.min()) * meta["mm_per_pixel"] == pytest.approx(30.0, abs=3.0 * meta["mm_per_pixel"] + 0.6)
+        assert ys.max() + 1 == pytest.approx(meta["anchor"][1], abs=2.0), "the ball stands on the ground: its lowest pixel row is the anchor's"
+        assert (xs.min() + xs.max() + 1) / 2.0 == pytest.approx(meta["anchor"][0], abs=2.0), "the ball is centred on the axis"
+
+
+def test_E10_json_has_exactly_the_contract_s_keys_and_values(export, kit, tmp_path):
+    options, result, meta, rgba = _sprites(export, kit, tmp_path, kit.cube(), sprite_frames=10, sprite_size=40, sprite_tilt_deg=12.5, basename="knight-2")
+    raw = json.loads(Path(result.files[SPRITES_META_KEY]).read_text(encoding="utf-8"))
+    assert set(raw) == {"image", "frames", "columns", "rows", "frame_width", "frame_height", "step_deg", "tilt_deg", "anchor", "mm_per_pixel"}
+    assert raw["image"] == "knight-2_sprites.png"
+    assert (raw["frames"], raw["columns"], raw["rows"], raw["frame_width"], raw["frame_height"]) == (10, 4, 3, 40, 40)
+    assert raw["step_deg"] == pytest.approx(36.0) and raw["tilt_deg"] == pytest.approx(12.5)
+    assert isinstance(raw["anchor"], list) and len(raw["anchor"]) == 2
+    assert raw["mm_per_pixel"] > 0
+
+
+def test_E10_zero_frames_writes_neither_file_and_reports_neither_key(export, kit, tmp_path):
+    (tmp_path / "piece_sprites.png").write_bytes(b"an older sheet")
+    options = ContractOptions(preview_size=64, sprite_frames=0)
+    result = export(kit.cube(), tmp_path, options)
+    assert SPRITES_KEY not in result.files and SPRITES_META_KEY not in result.files
+    listing = kit.folder_listing(tmp_path)
+    assert listing["piece_sprites.png"] == b"an older sheet", "E7: with sprite_frames 0 an older sheet is left alone"
+    assert "piece_sprites.json" not in listing
+
+
+def test_E10_single_triangle_and_flat_pieces_do_not_break_the_sheet(export, kit, tmp_path):
+    """Seen edge-on a flat piece has no area; the sheet is still well-formed."""
+    mesh = kit.triangle()
+    options = ContractOptions(formats=(), preview=False, viewer=False, sprite_frames=8, sprite_size=48, sprite_tilt_deg=0.0)
+    result = export(mesh, tmp_path, options)
+    kit.check_sprites(result.files[SPRITES_KEY], result.files[SPRITES_META_KEY], mesh, options)
+    _, rgba = kit.read_sprites(result.files[SPRITES_KEY])
+    assert (kit.sprite_frame(rgba, 0, 8, 48)[..., 3] > 0).sum() >= 20, "from the front the triangle is plainly visible"
+
+
+# ==========================================================================
+# Options and names (revision 2)
+# ==========================================================================
+@pytest.mark.parametrize("frames", [0, 1, 16, 64])
+def test_options_sprite_frames_inside_the_limits(frames):
+    assert ContractOptions(sprite_frames=frames).sprite_frames == frames
+
+
+@pytest.mark.parametrize("frames", [-1, 65, 1000, 2.5, "many", None])
+def test_options_sprite_frames_outside_the_limits_are_refused(frames):
+    with pytest.raises(ValidationError):
+        ContractOptions(sprite_frames=frames)
+
+
+@pytest.mark.parametrize("size, ok", [(32, True), (1024, True), (256, True), (31, False), (1025, False), (0, False), (-64, False), (64.5, False), ("big", False), (None, False)])
+def test_options_sprite_size_limits(size, ok):
+    if ok:
+        assert ContractOptions(sprite_size=size).sprite_size == size
+    else:
+        with pytest.raises(ValidationError):
+            ContractOptions(sprite_size=size)
+
+
+@pytest.mark.parametrize("tilt, ok", [(0, True), (0.0, True), (20, True), (89.99, True), (90, True), (-0.01, False), (90.01, False), (float("nan"), False), (float("inf"), False), ("steep", False), (None, False)])
+def test_options_sprite_tilt_limits(tilt, ok):
+    if ok:
+        assert ContractOptions(sprite_tilt_deg=tilt).sprite_tilt_deg == pytest.approx(float(tilt))
+    else:
+        with pytest.raises(ValidationError):
+            ContractOptions(sprite_tilt_deg=tilt)
+
+
+_RESERVED = ["CON", "PRN", "AUX", "NUL"] + [f"COM{i}" for i in range(1, 10)] + [f"LPT{i}" for i in range(1, 10)]
+
+
+@pytest.mark.parametrize("name", _RESERVED + ["con", "Nul", "prn", "aUx", "com1", "Com9", "lpt1", "LpT9"])
+def test_options_windows_device_names_are_refused_as_basename(name):
+    """common.py: names Windows keeps for devices are refused on every
+    system, in any letter case."""
+    assert name.upper() in RESERVED_NAMES and not is_safe_name(name)
+    with pytest.raises(ValidationError):
+        ContractOptions(basename=name)
+
+
+@pytest.mark.parametrize("name", ["COM0", "COM10", "LPT0", "LPT10", "CONSOLE", "NUL_", "AUX1", "con-1", "PRN2", "COM", "LPT", "NULL", "icon", "a", "x" * 64])
+def test_options_names_that_only_look_like_device_names_are_accepted(name):
+    assert is_safe_name(name)
+    assert ContractOptions(basename=name).basename == name
+
+
+@pytest.mark.parametrize("thing", [None, 5, 1.5, b"piece", ["piece"], ("piece",), {"piece": 1}, object(), True], ids=repr)
+def test_is_safe_name_never_raises_and_refuses_anything_but_text(thing):
+    assert is_safe_name(thing) is False
+
+
+@pytest.mark.parametrize("name", ["piece\n", "piece\r\n", "\npiece", "pie ce", "piece.glb", "", "-piece", "_piece", "x" * 65, "é", "a/b", "a\\b", "..", "con", "NUL"])
+def test_is_safe_name_refuses_unsafe_text(name):
+    """In particular a trailing line break does NOT pass."""
+    assert is_safe_name(name) is False
+    with pytest.raises(ValidationError):
+        ContractOptions(basename=name)
+
+
+def test_reserved_names_are_exactly_the_windows_device_names():
+    assert RESERVED_NAMES == frozenset(_RESERVED) and len(RESERVED_NAMES) == 22
+
+
+def test_mesh_with_a_texture_is_never_modified(export, kit, tmp_path):
+    mesh = kit.textured_cube(welded=True)
+    before = tuple(a.tobytes() for a in (mesh.vertices, mesh.faces, mesh.colors, mesh.corner_uvs, mesh.texture))
+    export(mesh, tmp_path, ContractOptions(preview_size=64, sprite_frames=3, sprite_size=32))
+    assert tuple(a.tobytes() for a in (mesh.vertices, mesh.faces, mesh.colors, mesh.corner_uvs, mesh.texture)) == before
+    for array in (mesh.vertices, mesh.faces, mesh.colors, mesh.corner_uvs, mesh.texture):
+        assert not array.flags.writeable

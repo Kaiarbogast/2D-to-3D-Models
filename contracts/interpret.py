@@ -457,9 +457,14 @@ class Interpreter(Protocol):
                 ``<think>`` tag is just removed).  The answer is then the
                 first Markdown code fence (``` or ```json) whose content
                 parses as a JSON object, or failing that the first balanced
-                ``{ ... }`` in the text that parses as a JSON object.  If
+                ``{ ... }`` in the text that parses as a JSON object - but
+                never an object that is a value inside an unfinished one (a
+                ``{`` that is never closed): a finished part inside a cut-off
+                answer is not the answer; R10 reads that answer instead.  If
                 there is none: R10 is tried, and failing that the baseline is
-                returned with a warning.
+                returned with a warning.  (When a complete object follows the
+                place where an unfinished one breaks off - a model that
+                starts over - either may be taken; only R1 is promised.)
             R3  TOLERANCES while parsing: a trailing comma before ``}`` or
                 ``]``; Python-style ``True`` / ``False`` / ``None``.
             R4  FIELD BY FIELD.  Keys are matched ignoring case.  For each of

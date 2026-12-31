@@ -317,17 +317,32 @@ def _load_recipe(path: Path) -> Recipe:
         ) from exc
 
 
-def _with_height(recipe: Recipe, height_mm: float) -> Recipe:
-    """The same recipe with another total height, checked again as a whole."""
+def _with_overrides(recipe: Recipe, request: BuildRequest) -> Recipe:
+    """The recipe with the request's overrides applied, checked again as a whole.
+
+    ``request.height_mm`` replaces ``tuning.height_mm`` and
+    ``request.mesh_step`` replaces ``tuning.mesh_step`` when they are given;
+    every other setting is kept.  With no override the recipe is returned as
+    it is.  A combination the recipe cannot hold (for example a stand that is
+    now more than half the height) raises PipelineInputError.
+    """
+    changes: dict[str, Any] = {}
+    asked: list[str] = []
+    if request.height_mm is not None:
+        changes["height_mm"] = float(request.height_mm)
+        asked.append(f"a height of {float(request.height_mm):g} mm")
+    if request.mesh_step is not None:
+        changes["mesh_step"] = request.mesh_step
+        asked.append(f"a mesh step of {request.mesh_step}")
+    if not changes:
+        return recipe
     data = recipe.model_dump()
-    tuning = dict(data.get("tuning") or {})
-    tuning["height_mm"] = height_mm
-    data["tuning"] = tuning
+    data["tuning"] = {**(data.get("tuning") or {}), **changes}
     try:
         return Recipe.model_validate(data)
     except ValidationError as exc:
         raise PipelineInputError(
-            f"A height of {height_mm:g} mm does not fit this recipe: "
+            f"The requested change ({' and '.join(asked)}) does not fit this recipe: "
             f"{explain_validation(exc, model=Recipe)}."
         ) from exc
 
@@ -381,8 +396,8 @@ def build_piece(request: BuildRequest, deps: Deps | None = None) -> BuildReport:
 
     Inputs: a BuildRequest and None or a Deps.  Output: a BuildReport.
     Errors: PipelineInputError for a wrong request / deps / recipe file /
-    output folder / height; stage errors pass through unchanged; PipelineError
-    if one of the pipeline's own files cannot be written.
+    output folder / override; stage errors pass through unchanged;
+    PipelineError if one of the pipeline's own files cannot be written.
     """
     request, deps = _check_arguments(request, deps)
     started = time.perf_counter()
@@ -391,12 +406,10 @@ def build_piece(request: BuildRequest, deps: Deps | None = None) -> BuildReport:
     warnings: list[str] = []
 
     # An unusable request is refused before any work is done: an edited recipe
-    # file is read and checked (with the height override, if any) up front.
+    # file is read and checked (with the overrides, if any) up front.
     file_recipe: Recipe | None = None
     if request.recipe_file is not None:
-        file_recipe = _load_recipe(request.recipe_file)
-        if request.height_mm is not None:
-            file_recipe = _with_height(file_recipe, float(request.height_mm))
+        file_recipe = _with_overrides(_load_recipe(request.recipe_file), request)
 
     # 1. sketch - read the drawing
     clock = time.perf_counter()
@@ -428,8 +441,7 @@ def build_piece(request: BuildRequest, deps: Deps | None = None) -> BuildReport:
         origin = RecipeOrigin(interpreted.source.value)
         raw_response = interpreted.raw_response
         warnings += _prefixed("interpret", interpreted.warnings)
-        if request.height_mm is not None:
-            recipe = _with_height(recipe, float(request.height_mm))
+        recipe = _with_overrides(recipe, request)
 
     recipe_path = _write(out_dir / RECIPE_FILE, _model_json(recipe))
     response_path = None
@@ -442,7 +454,7 @@ def build_piece(request: BuildRequest, deps: Deps | None = None) -> BuildReport:
     timings["shape"] = _since(clock)
     warnings += _prefixed("shape", shaped.warnings)
 
-    # 5. export - model files, preview picture, viewer page
+    # 5. export - model files, preview picture, viewer page, sprite sheet
     try:
         export_options = ExportOptions(
             formats=request.formats,
@@ -450,6 +462,7 @@ def build_piece(request: BuildRequest, deps: Deps | None = None) -> BuildReport:
             preview=True,
             viewer=True,
             title=recipe.subject if recipe.subject != "" else request.name,
+            sprite_frames=request.sprite_frames,
         )
     except ValidationError as exc:
         raise PipelineInputError(f"The request cannot be exported: {explain_validation(exc)}.") from exc

@@ -25,6 +25,7 @@ from faker import Faker
 from PIL import Image
 
 from contracts.blender import BlenderNotFoundError, BlenderRunError
+from contracts.common import is_safe_name
 from contracts.export import ExportFormat
 from contracts.interpret import InterpretResult, RecipeSource
 from contracts.pipeline import (
@@ -69,7 +70,7 @@ def folder_name(fake: Faker, index: int) -> str:
 
 def piece_name(fake: Faker) -> str:
     slug = re.sub(r"[^A-Za-z0-9_-]", "_", fake["en_US"].slug())[:24]
-    return slug if slug and slug[0].isalnum() else "p" + slug
+    return slug if is_safe_name(slug) else "p" + slug
 
 
 def description(fake: Faker, index: int) -> str:
@@ -104,6 +105,8 @@ def faker_recipe(fake: Faker, rng: random.Random, index: int) -> Recipe:
             thickness_scale=round(rng.uniform(0.1, 3.0), 3),
             smooth=rng.randint(0, 10),
             paint_outlines=rng.choice([True, False]),
+            mesh_step=rng.randint(1, 8),
+            texture_size=rng.choice([256, 512, 1024, 2048, 4096]),
         ),
     )
 
@@ -129,9 +132,14 @@ def test_bulk_many_pieces_through_build_piece(kit, sketch_file, tmp_path, fake, 
     outcomes = {"built": 0, "with blender": 0, "blender missing": 0, "blender failed": 0, "from file": 0}
     for index in range(100):
         world = kit.World()
+        textured = index % 4 != 3
+        if not textured:
+            world.use_mesh(kit.plain_mesh())
         out_dir = tmp_path / f"n{index:03d}" / folder_name(fake, index)
         out_dir.parent.mkdir()
         formats = tuple(rng.sample(all_formats, rng.randint(1, 4)))
+        mesh_step = rng.choice([None, None, 1, 2, 3, 4, 5, 6, 7, 8])
+        sprite_frames = rng.choice([16, 16, 0, 1, 8, 24, 64])
         mode = rng.choice(list(BlenderMode))
         found = rng.random() < 0.6
         fails = rng.random() < 0.25
@@ -150,6 +158,8 @@ def test_bulk_many_pieces_through_build_piece(kit, sketch_file, tmp_path, fake, 
                 [None, None, round(rng.uniform(max(5.0, 2 * (recipe.tuning.base_height_mm or 0) + 0.2), 500.0), 1)]
             ),
             blender=mode if index % 2 else mode.value,
+            mesh_step=mesh_step,
+            sprite_frames=sprite_frames,
         )
         if from_file:
             recipe_file = out_dir.parent / "saved recipe.json"
@@ -185,12 +195,20 @@ def test_bulk_many_pieces_through_build_piece(kit, sketch_file, tmp_path, fake, 
 
         report = build_piece(request, world.deps())
 
-        wanted = recipe
+        changes = {}
         if request.height_mm is not None:
-            wanted = recipe.model_copy(update={"tuning": recipe.tuning.model_copy(update={"height_mm": request.height_mm})})
+            changes["height_mm"] = request.height_mm
+        if mesh_step is not None:
+            changes["mesh_step"] = mesh_step
+        wanted = recipe.model_copy(update={"tuning": recipe.tuning.model_copy(update=changes)})
         assert report.recipe == wanted, f"piece {index}"
+        assert world.call("build_shape").args["recipe"] == wanted, f"piece {index}"
         assert report.recipe_origin is (RecipeOrigin.FILE if from_file else RecipeOrigin(world.interpret_result.source.value))
-        assert world.call("export").args["options"].basename == request.name
+        export_options = world.call("export").args["options"]
+        assert export_options.basename == request.name
+        assert export_options.sprite_frames == sprite_frames, f"piece {index}"
+        assert ("sprites" in report.files) is (sprite_frames > 0), f"piece {index}"
+        assert ("texture" in report.files) is (textured and ExportFormat.OBJ in formats), f"piece {index}"
         kit.check_report(
             report, request, world,
             blender_ran=runs_blender and not fails,
@@ -288,6 +306,9 @@ def test_bulk_cli_builds_drawings_of_every_picture_type(kit, tmp_path, fake):
         out = tmp_path / "pieces" / f"{index} {folder_name(fake, index + 3)}"
         argv = ["build", "--sketch", str(sketch), "--out", str(out), "--name", f"piece-{extension}",
                 "--work-size", "32", "--blender", "off"]
+        with_sprites = index == 0  # the first one as the tool does it by default, the rest without a sprite sheet
+        if not with_sprites:
+            argv += ["--sprites", "0"]
         if index % 2:
             # the description read from a text file ...
             words_file = tmp_path / f"words {index}.txt"
@@ -300,9 +321,16 @@ def test_bulk_cli_builds_drawings_of_every_picture_type(kit, tmp_path, fake):
         assert run.error is None and run.code == 0, f"{extension}: {run.code} {run.error!r} {run.err[-300:]}"
         assert TRACEBACK not in run.out + run.err
         report = kit.load_report(out)
-        for key in ("glb", "stl", "ply", "obj", "preview", "viewer", "recipe", "regions", "prompt", "schema", "report"):
+        expected = {"glb", "stl", "ply", "obj", "mtl", "texture", "preview", "viewer",
+                    "recipe", "regions", "prompt", "schema", "report"}
+        if with_sprites:
+            expected |= {"sprites", "sprites_meta"}
+        assert set(report["files"]) == expected, f"{extension}"
+        for key in expected:
             assert Path(report["files"][key]).stat().st_size > 0, f"{extension}: {key}"
         assert (out / f"piece-{extension}.glb").is_file()
+        assert (out / f"piece-{extension}_texture.png").is_file()
+        assert report["stats"]["watertight"] is True and report["stats"]["pixel_mm"] > 0
         assert kit.contains_text(out / PROMPT_FILE, words), f"{extension}: the description is not in prompt.txt"
         assert report["stats"]["face_count"] >= 1
 
@@ -311,12 +339,17 @@ def test_bulk_cli_descriptions_in_many_languages(kit, sketch_file, tmp_path, fak
     for index in range(5):
         words = description(fake, index)[:60].strip()
         out = tmp_path / "pieces" / f"{index} {folder_name(fake, index)}"
-        run = kit.run_cli(["build", "--sketch", str(sketch_file), "--out", str(out), "--work-size", "24",
-                           "--blender", "off", "--formats", "glb", "--desc", words])
+        run = kit.run_cli(["build", "--sketch", str(sketch_file), "--out", str(out), "--work-size", "32",
+                           "--sprites", str(index % 3), "--blender", "off", "--formats", "glb", "--desc", words])
         assert run.error is None and run.code == 0, f"{words!r}: {run.code} {run.error!r} {run.err[-300:]}"
         assert kit.contains_text(out / PROMPT_FILE, words), f"{words!r} is not in prompt.txt"
         recipe = Recipe.model_validate_json((out / RECIPE_FILE).read_bytes())
-        assert recipe == Recipe.model_validate(kit.load_report(out)["recipe"])
+        report = kit.load_report(out)
+        assert recipe == Recipe.model_validate(report["recipe"])
+        assert ("sprites" in report["files"]) is (index % 3 > 0), f"--sprites {index % 3}"
+        assert set(report["files"]) - {"sprites", "sprites_meta"} == {
+            "glb", "preview", "viewer", "recipe", "regions", "prompt", "schema", "report"
+        }
         for name in (REGIONS_FILE, SCHEMA_FILE, "preview.png", "viewer.html"):
             assert (out / name).stat().st_size > 0, name
 
@@ -326,6 +359,10 @@ def test_bulk_cli_nonsense_command_lines_never_crash(kit, fake):
         argv = fake[LOCALES[index % len(LOCALES)]].sentence(nb_words=index % 7 + 1).rstrip(".\u3002").split()
         if index % 4 == 0:
             argv = [fake["en_US"].word(), "--" + fake["en_US"].word(), *argv]
+        if argv and argv[0].lower() == "serve":
+            # that word starts the network service, which is handed over before
+            # ``main`` is called (contracts/pipeline.py) - not ``main``'s business
+            argv[0] = "serving"
         run = kit.run_cli(argv)
         assert run.error is None, f"main({argv!r}) raised {run.error!r}"
         assert run.code in (0, 1, 2), f"main({argv!r}) returned {run.code!r}"

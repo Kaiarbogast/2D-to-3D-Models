@@ -6,18 +6,21 @@ Black box: only ``build_piece``, ``write_prompt`` and ``main`` are used.
   conftest.py (``world``), so each numbered rule L1-L8 can be checked on its
   own.  Test names carry the rule.
 * ``main`` has no way to inject stand-ins: those tests are real, small runs
-  of the whole tool (a tiny sketch, ``--work-size 32``, ``--blender off``).
+  of the whole tool (a tiny sketch, ``--work-size 32``, ``--blender off`` and,
+  where the sprite sheet is not the subject, ``--sprites 0``).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 from pydantic import ValidationError
 
 from contracts.blender import (
@@ -27,7 +30,7 @@ from contracts.blender import (
     BlenderOptions,
     BlenderRunError,
 )
-from contracts.common import Sketch2PieceError
+from contracts.common import RESERVED_NAMES, Sketch2PieceError, is_safe_name
 from contracts.export import ExportFormat, ExportInputError, ExportIOError, ExportOptions
 from contracts.interpret import (
     MODEL_UNAVAILABLE_PREFIX,
@@ -80,6 +83,8 @@ class TestBuildRequest:
         assert request.model.kind is BackendKind.NONE
         assert request.recipe_file is None
         assert request.height_mm is None
+        assert request.mesh_step is None
+        assert request.sprite_frames == 16
         assert request.sketch_options == SketchOptions()
         assert request.formats == (ExportFormat.GLB, ExportFormat.STL, ExportFormat.PLY, ExportFormat.OBJ)
         assert request.blender is BlenderMode.AUTO
@@ -104,6 +109,41 @@ class TestBuildRequest:
     def test_request_name_rejects_unsafe_names(self, tmp_path, name):
         with pytest.raises(ValidationError):
             BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path, name=name)
+
+    @pytest.mark.parametrize("name", ["piece\n", "a\n", "dragon-2\r\n", "x" * 64 + "\n"])
+    def test_request_name_rejects_a_line_break_at_the_very_end(self, tmp_path, name):
+        assert not is_safe_name(name)
+        with pytest.raises(ValidationError):
+            BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path, name=name)
+
+    @pytest.mark.parametrize("name", sorted(RESERVED_NAMES))
+    def test_request_name_rejects_windows_device_names_in_any_letter_case(self, tmp_path, name):
+        for spelling in (name, name.lower(), name.capitalize()):
+            assert not is_safe_name(spelling)
+            with pytest.raises(ValidationError):
+                BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path, name=spelling)
+
+    @pytest.mark.parametrize("name", ["CON1", "console", "nul_", "NULL", "COM0", "COM10", "lpt10", "aux-2"])
+    def test_request_name_accepts_names_that_only_resemble_device_names(self, tmp_path, name):
+        assert BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path, name=name).name == name
+
+    @pytest.mark.parametrize("step", [1, 2, 5, 8])
+    def test_request_mesh_step_accepts_1_to_8(self, tmp_path, step):
+        assert BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path, mesh_step=step).mesh_step == step
+
+    @pytest.mark.parametrize("step", [0, -1, 9, 100, 2.5, "fine"])
+    def test_request_mesh_step_rejects_out_of_range(self, tmp_path, step):
+        with pytest.raises(ValidationError):
+            BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path, mesh_step=step)
+
+    @pytest.mark.parametrize("frames", [0, 1, 16, 64])
+    def test_request_sprite_frames_accepts_0_to_64(self, tmp_path, frames):
+        assert BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path, sprite_frames=frames).sprite_frames == frames
+
+    @pytest.mark.parametrize("frames", [-1, 65, 1000, 7.5, "many", None])
+    def test_request_sprite_frames_rejects_out_of_range(self, tmp_path, frames):
+        with pytest.raises(ValidationError):
+            BuildRequest(sketch=tmp_path / "s.png", out_dir=tmp_path, sprite_frames=frames)
 
     @pytest.mark.parametrize("height", [5.0, 40, 499.5, 500.0])
     def test_request_height_accepts_5_to_500(self, tmp_path, height):
@@ -295,6 +335,8 @@ class TestHeight:
         assert report.recipe.tuning.thickness_scale == 1.2
         assert report.recipe.tuning.smooth == 4
         assert report.recipe.tuning.paint_outlines is False
+        assert report.recipe.tuning.mesh_step == 3
+        assert report.recipe.tuning.texture_size == 1024
         saved = Recipe.model_validate_json((request.out_dir / RECIPE_FILE).read_bytes())
         assert saved == expected
         assert json.loads(kit.read_text(request.out_dir / REPORT_FILE))["recipe"]["tuning"]["height_mm"] == 77.5
@@ -326,8 +368,89 @@ class TestHeight:
 
 
 # ==========================================================================
+# build_piece - L3 the mesh_step override
+# ==========================================================================
+def with_tuning(recipe: Recipe, **changes) -> Recipe:
+    return recipe.model_copy(update={"tuning": recipe.tuning.model_copy(update=changes)})
+
+
+class TestMeshStep:
+    def test_L3_mesh_step_replaces_the_recipes_mesh_step_and_keeps_the_rest(self, world, make_request, kit):
+        assert world.recipe.tuning.mesh_step == 3
+        request = make_request(mesh_step=6)
+        report = build_piece(request, world.deps())
+        expected = with_tuning(world.recipe, mesh_step=6)
+        assert world.call("build_shape").args["recipe"] == expected, "the shape builder must get the overridden recipe"
+        assert report.recipe == expected
+        tuning = report.recipe.tuning
+        assert tuning.mesh_step == 6
+        assert (tuning.height_mm, tuning.base_height_mm, tuning.base_scale, tuning.thickness_scale) == (40.0, 3.0, 1.3, 1.2)
+        assert (tuning.smooth, tuning.paint_outlines, tuning.texture_size) == (4, False, 1024)
+        assert report.recipe.model_copy(update={"tuning": world.recipe.tuning}) == world.recipe, "only tuning may differ"
+        kit.check_report(report, request, world)
+
+    def test_L3_the_saved_and_the_reported_recipe_carry_the_mesh_step_that_was_used(self, world, make_request, kit):
+        request = make_request(mesh_step=7)
+        report = build_piece(request, world.deps())
+        expected = with_tuning(world.recipe, mesh_step=7)
+        assert Recipe.model_validate_json((request.out_dir / RECIPE_FILE).read_bytes()) == expected
+        data = json.loads(kit.read_text(request.out_dir / REPORT_FILE))
+        assert data["recipe"]["tuning"]["mesh_step"] == 7
+        assert Recipe.model_validate(data["recipe"]) == expected == report.recipe
+
+    def test_L3_mesh_step_overrides_a_recipe_file_whatever_it_says(self, world, make_request, tmp_path, kit):
+        saved = kit.standin_recipe().model_copy(update={"tuning": Tuning(height_mm=120.0, smooth=6, mesh_step=8)})
+        request = make_request(recipe_file=write_recipe(tmp_path / "saved.json", saved), mesh_step=1)
+        report = build_piece(request, world.deps())
+        expected = saved.model_copy(update={"tuning": Tuning(height_mm=120.0, smooth=6, mesh_step=1)})
+        assert world.call("build_shape").args["recipe"] == expected
+        assert report.recipe == expected
+        assert Recipe.model_validate_json((request.out_dir / RECIPE_FILE).read_bytes()) == expected
+        kit.check_report(report, request, world)
+
+    def test_L3_height_and_mesh_step_can_be_overridden_together(self, world, make_request, kit):
+        request = make_request(height_mm=66.0, mesh_step=5)
+        report = build_piece(request, world.deps())
+        expected = with_tuning(world.recipe, height_mm=66.0, mesh_step=5)
+        assert world.call("build_shape").args["recipe"] == expected
+        assert report.recipe == expected
+        assert Recipe.model_validate_json((request.out_dir / RECIPE_FILE).read_bytes()) == expected
+        kit.check_report(report, request, world)
+
+    def test_L3_without_mesh_step_the_recipe_is_used_as_it_came(self, world, make_request, tmp_path):
+        report = build_piece(make_request(mesh_step=None), world.deps())
+        assert report.recipe == world.recipe
+        assert report.recipe.tuning.mesh_step == 3
+        other = type(world)()
+        saved = Recipe(tuning=Tuning(mesh_step=7))
+        from_file = build_piece(make_request(recipe_file=write_recipe(tmp_path / "saved.json", saved)), other.deps())
+        assert from_file.recipe.tuning.mesh_step == 7
+        assert other.call("build_shape").args["recipe"] == saved
+
+    @pytest.mark.parametrize("step", [1, 3, 8])
+    def test_L3_mesh_step_limits(self, world, make_request, step):
+        report = build_piece(make_request(mesh_step=step), world.deps())
+        assert report.recipe.tuning.mesh_step == step
+        assert world.call("build_shape").args["recipe"].tuning.mesh_step == step
+
+    def test_L3_mesh_step_does_not_change_the_interpret_result(self, world, make_request, kit):
+        build_piece(make_request(mesh_step=8), world.deps())
+        assert world.interpret_result.recipe == kit.standin_recipe()
+
+    def test_L3_mesh_step_does_not_touch_the_recipe_file(self, world, make_request, tmp_path, kit):
+        recipe_file = write_recipe(tmp_path / "saved.json", kit.standin_recipe())
+        original = recipe_file.read_bytes()
+        build_piece(make_request(recipe_file=recipe_file, mesh_step=8, height_mm=50.0), world.deps())
+        assert recipe_file.read_bytes() == original
+
+
+# ==========================================================================
 # build_piece - L4 export options
 # ==========================================================================
+ALL_EXPORT_KEYS = {"glb", "stl", "ply", "obj", "mtl", "texture", "preview", "viewer", "sprites", "sprites_meta"}
+OWN_KEYS = {"recipe", "regions", "prompt", "schema", "report"}
+
+
 class TestExportOptions:
     def test_L4_export_options_name_formats_preview_viewer_title(self, world, make_request):
         request = make_request(name="green-dragon_01")
@@ -339,6 +462,65 @@ class TestExportOptions:
         assert options.preview is True
         assert options.viewer is True
         assert options.title == "stand-in dragon"
+        assert options.sprite_frames == 16
+
+    @pytest.mark.parametrize("frames", [0, 1, 7, 16, 64])
+    def test_L4_sprite_frames_are_passed_on_to_export(self, world, make_request, kit, frames):
+        request = make_request(sprite_frames=frames)
+        report = build_piece(request, world.deps())
+        assert world.call("export").args["options"].sprite_frames == frames
+        assert ("sprites" in report.files) is (frames > 0)
+        assert ("sprites_meta" in report.files) is (frames > 0)
+        assert (request.out_dir / "dragon_7_sprites.png").exists() is (frames > 0)
+        kit.check_report(report, request, world)
+
+    def test_L4_sprite_frames_also_reach_export_on_the_recipe_file_route(self, world, make_request, tmp_path, kit):
+        request = make_request(recipe_file=write_recipe(tmp_path / "saved.json", kit.standin_recipe()), sprite_frames=3)
+        report = build_piece(request, world.deps())
+        assert world.call("export").args["options"].sprite_frames == 3
+        kit.check_report(report, request, world)
+
+    def test_L4_every_key_export_reports_is_passed_on(self, world, make_request, kit):
+        request = make_request()
+        report = build_piece(request, world.deps())
+        assert set(world.exported) == ALL_EXPORT_KEYS, "the stand-in export reports all ten kinds of file here"
+        for key, path in world.exported.items():
+            assert key in report.files, f"export reported {key!r} but BuildReport.files does not have it"
+            assert kit.same_path(report.files[key], path)
+            assert Path(report.files[key]).is_absolute() and Path(report.files[key]).is_file()
+
+    @pytest.mark.parametrize(
+        "formats, textured, frames, reported",
+        [
+            (("glb", "stl", "ply", "obj"), True, 16, ALL_EXPORT_KEYS),
+            (("glb", "stl", "ply", "obj"), False, 16, ALL_EXPORT_KEYS - {"mtl", "texture"}),
+            (("glb", "stl", "ply", "obj"), True, 0, ALL_EXPORT_KEYS - {"sprites", "sprites_meta"}),
+            (("glb", "stl"), True, 4, {"glb", "stl", "preview", "viewer", "sprites", "sprites_meta"}),
+            (("obj",), True, 0, {"obj", "mtl", "texture", "preview", "viewer"}),
+            (("obj",), False, 0, {"obj", "preview", "viewer"}),
+            ((), True, 1, {"preview", "viewer", "sprites", "sprites_meta"}),
+            ((), False, 0, {"preview", "viewer"}),
+        ],
+        ids=["everything", "no-texture", "no-sprites", "glb-stl", "obj-only", "obj-plain", "sprites-only", "bare"],
+    )
+    def test_L4_files_are_what_export_reports_and_only_that(self, world, make_request, kit, formats, textured, frames, reported):
+        """BuildReport.files must follow what export actually wrote - not what
+        the pipeline expects export to write."""
+        if not textured:
+            world.use_mesh(kit.plain_mesh())
+        world.interpret_result = InterpretResult(recipe=Recipe(subject="no reply"), source=RecipeSource.BASELINE)
+        request = make_request(formats=formats, sprite_frames=frames)
+        report = build_piece(request, world.deps())
+        assert set(world.exported) == reported
+        assert set(report.files) == reported | OWN_KEYS
+        kit.check_report(report, request, world)
+
+    def test_L4_blender_files_are_added_to_what_export_reports(self, world, make_request, tmp_path, kit):
+        world.blender_found = tmp_path / "blender-program"
+        request = make_request(blender=BlenderMode.AUTO, formats=("glb",), sprite_frames=2)
+        report = build_piece(request, world.deps())
+        assert set(report.files) == {"glb", "preview", "viewer", "sprites", "sprites_meta", "blend", "render", "response"} | OWN_KEYS
+        kit.check_report(report, request, world, blender_ran=True)
 
     def test_L4_title_is_the_name_when_the_subject_is_empty(self, world, make_request):
         world.interpret_result = InterpretResult(recipe=Recipe(subject=""), source=RecipeSource.BASELINE)
@@ -506,7 +688,7 @@ class TestFiles:
         report = build_piece(request, world.deps())
         kit.check_report(report, request, world)
         assert set(report.files) == {
-            "glb", "stl", "ply", "obj", "preview", "viewer",
+            "glb", "stl", "ply", "obj", "mtl", "texture", "preview", "viewer", "sprites", "sprites_meta",
             "recipe", "regions", "prompt", "schema", "report", "response",
         }
 
@@ -914,19 +1096,52 @@ def failed_cleanly(run, code: int) -> None:
     assert run.err.strip(), "a failure must be explained on standard error"
 
 
-def build(sketch, out, *extra) -> list[str]:
-    return ["build", "--sketch", str(sketch), "--out", str(out), "--work-size", "32", *extra]
+def build(sketch, out, *extra, sprites: str | None = "0", work_size: str = "32") -> list[str]:
+    """The argument list of a small, quick build.  The sprite sheet is
+    switched off (``--sprites 0``) unless the test passes its own ``--sprites``
+    or asks for the tool's default with ``sprites=None``."""
+    argv = ["build", "--sketch", str(sketch), "--out", str(out), "--work-size", work_size]
+    if sprites is not None and "--sprites" not in extra:
+        argv += ["--sprites", sprites]
+    return [*argv, *extra]
 
 
 EXPECTED_BUILD_FILES = ("preview.png", "viewer.html", RECIPE_FILE, REGIONS_FILE, PROMPT_FILE, SCHEMA_FILE, REPORT_FILE)
+FULL_BUILD_KEYS = {
+    "glb", "stl", "ply", "obj", "mtl", "texture", "preview", "viewer", "sprites", "sprites_meta",
+    "recipe", "regions", "prompt", "schema", "report",
+}
 
 
-def assert_piece_folder(folder: Path, name: str, extensions=MODEL_EXTENSIONS) -> None:
+def assert_piece_folder(folder: Path, name: str, extensions=MODEL_EXTENSIONS, sprites: bool = False) -> None:
+    """The files of one built piece.  A built piece always carries a texture
+    (contracts/shape.py, G14), so the .obj comes with its two companion files
+    - and they are not written without the .obj; the sprite sheet and its
+    description come as a pair, or not at all with ``--sprites 0``."""
     for extension in MODEL_EXTENSIONS:
         assert (folder / f"{name}{extension}").is_file() is (extension in extensions), extension
+    for companion in (f"{name}.mtl", f"{name}_texture.png"):
+        assert (folder / companion).is_file() is (".obj" in extensions), companion
+    for sheet in (f"{name}_sprites.png", f"{name}_sprites.json"):
+        assert (folder / sheet).is_file() is sprites, sheet
     for filename in EXPECTED_BUILD_FILES:
         assert (folder / filename).is_file(), filename
         assert (folder / filename).stat().st_size > 0, filename
+
+
+def device_sketch(kit, path: Path) -> Path:
+    """A drawing whose file is called like a Windows device (con.png ...).
+    Older Windows versions cannot hold such a file at all; the test is
+    skipped there."""
+    try:
+        kit.draw_sketch(path)
+        with Image.open(path) as picture:
+            usable = path.is_file() and picture.size == (96, 96)
+    except (OSError, ValueError):
+        usable = False
+    if not usable:
+        pytest.skip(f"this Windows version cannot store a file called {path.name}")
+    return path
 
 
 class TestMainUsage:
@@ -936,6 +1151,21 @@ class TestMainUsage:
         run = kit.run_cli(argv)
         finished(run, 0)
         assert (run.out + run.err).strip(), "--help printed nothing"
+
+    def test_main_help_mentions_the_serve_command(self, kit):
+        run = kit.run_cli(["--help"])
+        finished(run, 0)
+        text = run.out + run.err
+        assert "serve" in text, "the help text must mention the 'serve' command (it belongs to the server module)"
+        for command in ("build", "prompt", "check"):
+            assert command in text, command
+
+    def test_main_build_help_names_the_new_options(self, kit):
+        run = kit.run_cli(["build", "--help"])
+        finished(run, 0)
+        text = run.out + run.err
+        for option in ("--think", "--mesh-step", "--sprites", "--sketch", "--height", "--formats"):
+            assert option in text, f"{option} is missing from the help of 'build'"
 
     def test_main_no_arguments_returns_2(self, kit):
         failed_cleanly(kit.run_cli([]), 2)
@@ -1013,6 +1243,23 @@ class TestMainBadInputs:
             ["--work-size", "big"],
             ["--name", "bad name!"],
             ["--name", "../escape"],
+            ["--name", "CON"],
+            ["--name", "nul"],
+            ["--name", "Com1"],
+            ["--name", "lpt9"],
+            ["--name", "piece\n"],
+            ["--mesh-step", "0"],
+            ["--mesh-step", "9"],
+            ["--mesh-step", "-2"],
+            ["--mesh-step", "1.5"],
+            ["--mesh-step", "fine"],
+            ["--mesh-step", ""],
+            ["--sprites", "-1"],
+            ["--sprites", "65"],
+            ["--sprites", "1000000"],
+            ["--sprites", "2.5"],
+            ["--sprites", "many"],
+            ["--sprites", ""],
             ["--blender", "maybe"],
             ["--model", "banana"],
             ["--model", "file"],
@@ -1022,11 +1269,15 @@ class TestMainBadInputs:
             ["--model", "openai", "--model-name", "tiny", "--model-url", "ftp://example.invalid/x"],
             ["--model", "openai", "--model-name", "tiny", "--api-key-env", "not a name!"],
         ],
-        ids=lambda extra: " ".join(extra),
+        ids=lambda extra: " ".join(extra).replace("\n", "<line break>"),
     )
     def test_main_invalid_value_returns_2(self, kit, sketch_file, tmp_path, extra):
         run = kit.run_cli(build(sketch_file, tmp_path / "o", "--blender", "off", *extra))
         failed_cleanly(run, 2)
+
+    @pytest.mark.parametrize("option", ["--mesh-step", "--sprites"])
+    def test_main_new_option_without_its_value_returns_2(self, kit, sketch_file, tmp_path, option):
+        failed_cleanly(kit.run_cli(["build", "--sketch", str(sketch_file), "--out", str(tmp_path / "o"), option]), 2)
 
     def test_main_desc_file_that_does_not_exist_returns_2(self, kit, sketch_file, tmp_path):
         run = kit.run_cli(build(sketch_file, tmp_path / "o", "--blender", "off", "--desc-file", str(tmp_path / "nope.txt")))
@@ -1071,7 +1322,8 @@ class TestMainBuild:
         finished(run, 0)
         folder = here / "out" / "My_Dragon__v2_"
         assert folder.is_dir(), sorted(p.name for p in here.rglob("*"))
-        assert_piece_folder(folder, "My_Dragon__v2_")
+        assert_piece_folder(folder, "My_Dragon__v2_", sprites=True)
+        assert set(kit.load_report(folder)["files"]) == FULL_BUILD_KEYS
         assert not (folder / RESPONSE_FILE).exists(), "no model was asked, so there is no response.txt"
         assert not list(folder.glob("*.blend"))
         assert sorted(p.name for p in here.iterdir()) == ["out"], "only out/ may appear in the current folder"
@@ -1091,16 +1343,57 @@ class TestMainBuild:
         here = tmp_path / "working folder"
         here.mkdir()
         monkeypatch.chdir(here)
-        finished(kit.run_cli(["build", "--sketch", str(sketch), "--work-size", "32", "--blender", "off"]), 0)
+        finished(kit.run_cli(["build", "--sketch", str(sketch), "--work-size", "32", "--sprites", "0", "--blender", "off"]), 0)
         assert_piece_folder(here / "out" / "piece", "piece")
+
+    @pytest.mark.parametrize("file_name", ["con.png", "NUL.png", "Com1.png", "lpt9.jpg", "aux.png", "PRN.bmp"])
+    def test_main_name_from_a_sketch_called_like_a_windows_device_is_still_a_safe_name(
+        self, kit, tmp_path, monkeypatch, file_name
+    ):
+        sketch = device_sketch(kit, tmp_path / "drawings" / file_name)
+        here = tmp_path / "working folder"
+        here.mkdir()
+        monkeypatch.chdir(here)
+        run = kit.run_cli(["prompt", "--sketch", str(sketch), "--work-size", "32"])
+        finished(run, 0)
+        folders = sorted(p.name for p in (here / "out").iterdir())
+        assert len(folders) == 1, folders
+        assert is_safe_name(folders[0]), f"the name made from {file_name} is {folders[0]!r}, which is not a safe name"
+        assert folders[0].upper() not in RESERVED_NAMES
+        for name in (PROMPT_FILE, REGIONS_FILE, SCHEMA_FILE):
+            assert (here / "out" / folders[0] / name).is_file(), name
+
+    def test_main_build_from_a_sketch_called_like_a_windows_device_names_the_files_safely(self, kit, tmp_path, monkeypatch):
+        sketch = device_sketch(kit, tmp_path / "drawings" / "nul.png")
+        here = tmp_path / "working folder"
+        here.mkdir()
+        monkeypatch.chdir(here)
+        run = kit.run_cli(["build", "--sketch", str(sketch), "--work-size", "32", "--sprites", "0", "--blender", "off"])
+        finished(run, 0)
+        folders = sorted(p.name for p in (here / "out").iterdir())
+        assert len(folders) == 1, folders
+        name = folders[0]
+        assert is_safe_name(name), f"the name made from nul.png is {name!r}, which is not a safe name"
+        assert_piece_folder(here / "out" / name, name)
+        report = kit.load_report(here / "out" / name)
+        assert Path(report["files"]["glb"]).name == f"{name}.glb"
+
+    def test_main_explicit_name_wins_over_a_device_like_sketch_name(self, kit, tmp_path):
+        sketch = device_sketch(kit, tmp_path / "drawings" / "con.png")
+        out = tmp_path / "o"
+        finished(kit.run_cli(build(sketch, out, "--blender", "off", "--name", "console-table")), 0)
+        assert_piece_folder(out, "console-table")
 
     def test_main_build_out_and_name_options(self, kit, sketch_file, tmp_path):
         out = tmp_path / "chosen folder" / "deeper"
-        run = kit.run_cli(build(sketch_file, out, "--blender", "off", "--name", "rook-2_b"))
+        run = kit.run_cli(build(sketch_file, out, "--blender", "off", "--name", "rook-2_b", sprites=None))
         finished(run, 0)
-        assert_piece_folder(out, "rook-2_b")
+        assert_piece_folder(out, "rook-2_b", sprites=True)
         report = kit.load_report(out)
-        assert {"glb", "stl", "ply", "obj", "preview", "viewer", "recipe", "regions", "prompt", "schema", "report"} == set(report["files"])
+        assert set(report["files"]) == FULL_BUILD_KEYS
+        for key, file_name in (("mtl", "rook-2_b.mtl"), ("texture", "rook-2_b_texture.png"),
+                               ("sprites", "rook-2_b_sprites.png"), ("sprites_meta", "rook-2_b_sprites.json")):
+            assert kit.same_path(report["files"][key], out / file_name), key
         for key, path in report["files"].items():
             assert Path(path).is_absolute() and Path(path).is_file(), key
             assert kit.inside(path, out), key
@@ -1139,6 +1432,17 @@ class TestMainBuild:
         files = kit.load_report(out)["files"]
         assert "glb" in files and "stl" in files
         assert "ply" not in files and "obj" not in files
+        assert "mtl" not in files and "texture" not in files, "the .obj's companion files come only with the .obj"
+
+    def test_main_build_obj_alone_brings_its_two_companion_files(self, kit, sketch_file, tmp_path):
+        out = tmp_path / "o"
+        finished(kit.run_cli(build(sketch_file, out, "--blender", "off", "--formats", "obj")), 0)
+        assert_piece_folder(out, "little_figure", extensions=(".obj",))
+        files = kit.load_report(out)["files"]
+        assert {"obj", "mtl", "texture"} <= set(files)
+        assert kit.same_path(files["mtl"], out / "little_figure.mtl")
+        assert kit.same_path(files["texture"], out / "little_figure_texture.png")
+        assert "little_figure_texture.png" in kit.read_text(out / "little_figure.mtl")
 
     def test_main_build_height_option(self, kit, sketch_file, tmp_path):
         out = tmp_path / "o"
@@ -1255,6 +1559,145 @@ class TestMainBuild:
         finished(kit.run_cli(build(sketch_file, out, "--blender", "off", "--height", "30")), 0)
         assert (out / "my notes.txt").read_text(encoding="utf-8") == "keep me"
         assert kit.load_report(out)["recipe"]["tuning"]["height_mm"] == 30
+
+
+class TestMainSprites:
+    def test_main_sprites_default_is_16_directions(self, kit, sketch_file, tmp_path):
+        out = tmp_path / "o"
+        finished(kit.run_cli(build(sketch_file, out, "--blender", "off", "--formats", "glb", sprites=None)), 0)
+        check_sprite_files(kit, out, "little_figure", 16)
+
+    @pytest.mark.parametrize("frames", [1, 5])
+    def test_main_sprites_option_sets_the_number_of_directions(self, kit, sketch_file, tmp_path, frames):
+        out = tmp_path / "o"
+        finished(kit.run_cli(build(sketch_file, out, "--blender", "off", "--formats", "glb", "--sprites", str(frames))), 0)
+        check_sprite_files(kit, out, "little_figure", frames)
+
+    def test_main_sprites_0_writes_no_sprite_sheet(self, kit, sketch_file, tmp_path):
+        out = tmp_path / "o"
+        finished(kit.run_cli(build(sketch_file, out, "--blender", "off", "--sprites", "0")), 0)
+        files = kit.load_report(out)["files"]
+        assert "sprites" not in files and "sprites_meta" not in files
+        assert not list(out.glob("*_sprites.*")), "--sprites 0 must write no sprite files"
+        assert_piece_folder(out, "little_figure", sprites=False)
+
+    def test_main_sprites_64_the_most_allowed_is_accepted(self, kit, sketch_file, tmp_path):
+        out = tmp_path / "o"
+        finished(kit.run_cli(build(sketch_file, out, "--blender", "off", "--formats", "glb", "--sprites", "64")), 0)
+        check_sprite_files(kit, out, "little_figure", 64)
+
+    def test_main_sprites_follow_the_name_option(self, kit, sketch_file, tmp_path):
+        out = tmp_path / "o"
+        finished(kit.run_cli(build(sketch_file, out, "--blender", "off", "--formats", "stl", "--sprites", "2",
+                                   "--name", "bishop_4")), 0)
+        check_sprite_files(kit, out, "bishop_4", 2)
+
+
+def check_sprite_files(kit, out: Path, name: str, frames: int) -> None:
+    """The sprite sheet and its description, as far as the number of
+    directions shows in them (contracts/export.py, E10)."""
+    files = kit.load_report(out)["files"]
+    assert kit.same_path(files["sprites"], out / f"{name}_sprites.png")
+    assert kit.same_path(files["sprites_meta"], out / f"{name}_sprites.json")
+    meta = json.loads(kit.read_text(out / f"{name}_sprites.json"))
+    assert meta["frames"] == frames
+    assert meta["image"] == f"{name}_sprites.png"
+    columns = math.ceil(math.sqrt(frames))
+    assert meta["columns"] == columns and meta["rows"] == math.ceil(frames / columns)
+    assert meta["step_deg"] == pytest.approx(360.0 / frames)
+    with Image.open(out / f"{name}_sprites.png") as sheet:
+        assert sheet.format == "PNG"
+        assert sheet.size == (meta["columns"] * meta["frame_width"], meta["rows"] * meta["frame_height"])
+
+
+class TestMainMeshStep:
+    """Real builds of one big filled circle, 64 working pixels across: round
+    and large enough that the shape builder promises a result at every
+    ``mesh_step`` from 1 to 8 (contracts/shape.py, G12)."""
+
+    @pytest.mark.parametrize("step", [1, 4, 8])
+    def test_main_mesh_step_option_reaches_the_recipe_that_is_used_and_saved(self, kit, disc_file, tmp_path, step):
+        out = tmp_path / "o"
+        finished(kit.run_cli(build(disc_file, out, "--blender", "off", "--formats", "glb", "--mesh-step", str(step),
+                                   work_size="64")), 0)
+        report = kit.load_report(out)
+        assert report["recipe"]["tuning"]["mesh_step"] == step
+        assert Recipe.model_validate_json((out / RECIPE_FILE).read_bytes()).tuning.mesh_step == step
+        assert report["stats"]["face_count"] >= 4 and report["stats"]["watertight"] is True
+
+    def test_main_mesh_step_is_the_recipes_default_when_not_given(self, kit, disc_file, tmp_path):
+        out = tmp_path / "o"
+        finished(kit.run_cli(build(disc_file, out, "--blender", "off", "--formats", "glb", work_size="64")), 0)
+        assert kit.load_report(out)["recipe"]["tuning"]["mesh_step"] == Tuning().mesh_step == 2
+
+    def test_main_mesh_step_overrides_a_recipe_file(self, kit, disc_file, tmp_path):
+        saved = tmp_path / "coarse recipe.json"
+        write_recipe(saved, Recipe(subject="coarse", tuning=Tuning(mesh_step=6, height_mm=33.0)))
+        kept = tmp_path / "kept"
+        finished(kit.run_cli(build(disc_file, kept, "--blender", "off", "--formats", "glb", "--recipe", str(saved),
+                                   work_size="64")), 0)
+        assert kit.load_report(kept)["recipe"]["tuning"]["mesh_step"] == 6
+        changed = tmp_path / "changed"
+        finished(kit.run_cli(build(disc_file, changed, "--blender", "off", "--formats", "glb", "--recipe", str(saved),
+                                   "--mesh-step", "3", work_size="64")), 0)
+        report = kit.load_report(changed)
+        assert report["recipe"]["tuning"]["mesh_step"] == 3
+        assert report["recipe"]["tuning"]["height_mm"] == 33.0, "the other settings of the recipe are kept"
+        assert report["recipe"]["subject"] == "coarse"
+        assert json.loads(kit.read_text(saved))["tuning"]["mesh_step"] == 6, "the recipe file itself is left alone"
+
+    def test_main_mesh_step_and_height_and_sprites_together(self, kit, disc_file, tmp_path):
+        out = tmp_path / "o"
+        finished(kit.run_cli(build(disc_file, out, "--blender", "off", "--formats", "glb", "--mesh-step", "5",
+                                   "--height", "48", "--sprites", "3", work_size="64")), 0)
+        report = kit.load_report(out)
+        assert report["recipe"]["tuning"]["mesh_step"] == 5
+        assert report["recipe"]["tuning"]["height_mm"] == 48
+        assert report["stats"]["size_mm"][1] == pytest.approx(48.0, rel=0.01)
+        check_sprite_files(kit, out, "green_disc", 3)
+
+
+class TestMainThink:
+    REPLY = '{"subject": "answered after thinking", "style": "token", "thickness": "thin"}'
+
+    def test_main_think_is_accepted_with_any_kind_of_model(self, kit, sketch_file, tmp_path):
+        out = tmp_path / "o"
+        finished(kit.run_cli(build(sketch_file, out, "--blender", "off", "--formats", "glb", "--think")), 0)
+        assert kit.load_report(out)["recipe_origin"] == "baseline"
+        reply = tmp_path / "reply.txt"
+        reply.write_text(self.REPLY, encoding="utf-8")
+        other = tmp_path / "from a file"
+        finished(kit.run_cli(build(sketch_file, other, "--blender", "off", "--formats", "glb", "--think",
+                                   "--model", "file", "--response", str(reply))), 0)
+        assert kit.load_report(other)["recipe"]["subject"] == "answered after thinking"
+
+    def test_main_think_takes_no_value_of_its_own(self, kit, sketch_file, tmp_path):
+        # "--think --height 31": the next word is the next option, not a value for --think
+        out = tmp_path / "o"
+        finished(kit.run_cli(build(sketch_file, out, "--blender", "off", "--formats", "glb", "--think", "--height", "31")), 0)
+        assert kit.load_report(out)["recipe"]["tuning"]["height_mm"] == 31
+
+    @pytest.mark.parametrize("think", [True, False], ids=["with --think", "without"])
+    def test_main_think_reaches_the_model_server(self, kit, sketch_file, tmp_path, model_server, think):
+        """``--think`` is passed to an Ollama server as "think": true, and
+        without the option as "think": false (contracts/interpret.py, I3)."""
+        server = model_server(self.REPLY)
+        out = tmp_path / "o"
+        extra = ["--think"] if think else []
+        run = kit.run_cli(build(sketch_file, out, "--blender", "off", "--formats", "glb", "--desc", "a round thing",
+                                "--model", "ollama", "--model-name", "tiny-thinker", "--model-url", server.url, *extra))
+        finished(run, 0)
+        report = kit.load_report(out)
+        assert report["recipe_origin"] == "model", report["warnings"]
+        assert report["recipe"]["subject"] == "answered after thinking"
+        assert report["recipe"]["style"] == "token"
+        chats = server.chats()
+        assert len(chats) == 1, f"the model server was asked {len(chats)} times: {[r.path for r in server.received]}"
+        body = chats[0].body
+        assert isinstance(body, dict), "the request to the model server was not a JSON object"
+        assert body.get("think") is think, f'"think" in the request was {body.get("think")!r}'
+        assert body.get("model") == "tiny-thinker"
+        assert kit.same_text(kit.read_text(out / RESPONSE_FILE), self.REPLY)
 
 
 class TestMainPrompt:

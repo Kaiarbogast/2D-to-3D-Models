@@ -31,27 +31,29 @@ def build_piece(request: "BuildRequest", deps: "Deps | None" = None) -> "BuildRe
     Inputs
         request  a ``contracts.pipeline.BuildRequest``: the sketch, the output
                  folder, the description, the name, the model settings, an
-                 optional recipe file, an optional height, the file formats
-                 and the Blender mode.
+                 optional recipe file, the optional overrides (height, mesh
+                 step), the number of sprite directions, the file formats and
+                 the Blender mode.
         deps     None to use the real modules, or a ``contracts.pipeline.Deps``
                  holding stand-in functions (used by tests).
 
     What happens, in this order, each step exactly once
         0. The request is checked first.  A recipe file, if given, is read
-           and validated (with the height override) before any step runs, so
-           an unusable request does no work and writes nothing.
+           and validated (with the overrides) before any step runs, so an
+           unusable request does no work and writes nothing.
         1. ``analyze(request.sketch, request.sketch_options)``
         2. ``build_prompt(description, analysis, True)`` - the question for a
            model is saved for every build, model or not
         3. the recipe: the one from ``request.recipe_file`` if given (then
            ``interpret`` is not called and the origin is FILE), otherwise
-           ``interpret(description, analysis, request.model)``.  If
-           ``request.height_mm`` is given it replaces the recipe's height and
-           the recipe is checked again as a whole.
+           ``interpret(description, analysis, request.model)``.  Overrides:
+           ``request.height_mm``, if given, replaces the recipe's height, and
+           ``request.mesh_step``, if given, replaces its mesh step; every
+           other setting is kept and the recipe is checked again as a whole.
         4. ``build_shape(analysis, recipe)``
-        5. ``export(mesh, out_dir, options)`` with the request's name and
-           formats, preview and viewer on, titled with the recipe's subject
-           (or the name when the subject is empty)
+        5. ``export(mesh, out_dir, options)`` with the request's name, formats
+           and number of sprite directions, preview and viewer on, titled
+           with the recipe's subject (or the name when the subject is empty)
         6. Blender, by mode: OFF - nothing is called.  AUTO -
            ``find_blender(request.blender_path)``; if found,
            ``finish_in_blender``; not found or a failed run becomes a
@@ -61,9 +63,11 @@ def build_piece(request: "BuildRequest", deps: "Deps | None" = None) -> "BuildRe
 
     Output
         A ``BuildReport``: the absolute output folder; every written file by
-        key ('glb', 'stl', 'ply', 'obj', 'preview', 'viewer', 'recipe',
-        'regions', 'prompt', 'schema', 'report', 'response' only when a model
-        answered, 'blend' / 'render' only when Blender ran); the recipe that
+        key (every key export reported, whatever it is - 'glb', 'stl', 'ply',
+        'obj', 'mtl', 'texture', 'preview', 'viewer', 'sprites',
+        'sprites_meta' - plus 'recipe', 'regions', 'prompt', 'schema',
+        'report', 'response' only when a model answered, 'blend' / 'render'
+        only when Blender ran); the recipe that
         was used and where it came from; the model's statistics; all warnings
         prefixed with their stage ('sketch: ', 'interpret: ', 'shape: ',
         'export: ', 'blender: ') in stage order; and the seconds spent per
@@ -76,7 +80,7 @@ def build_piece(request: "BuildRequest", deps: "Deps | None" = None) -> "BuildRe
                             Deps; the recipe file is missing, unreadable,
                             empty or not a valid recipe (the message names the
                             field that is wrong); the output folder exists as
-                            a file; the height makes the recipe invalid.
+                            a file; an override makes the recipe invalid.
         PipelineError       one of the pipeline's own files could not be
                             written, or a step returned something its
                             contract does not allow.

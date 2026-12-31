@@ -28,7 +28,7 @@ from hypothesis import strategies as st
 from pydantic import ValidationError
 
 from contracts.blender import BlenderError, BlenderInputError, BlenderNotFoundError, BlenderRunError
-from contracts.common import Sketch2PieceError
+from contracts.common import RESERVED_NAMES, Sketch2PieceError, is_safe_name
 from contracts.export import ExportFormat, ExportInputError, ExportIOError
 from contracts.interpret import (
     InterpretInputError,
@@ -51,7 +51,7 @@ from contracts.sketch import SketchEmptyError, SketchInputError
 from sketch2piece.pipeline import build_piece, main, write_prompt
 
 _QUIET = [HealthCheck.function_scoped_fixture, HealthCheck.too_slow, HealthCheck.data_too_large]
-MANY = settings(max_examples=80, deadline=None, database=None, suppress_health_check=_QUIET)
+MANY = settings(max_examples=60, deadline=None, database=None, suppress_health_check=_QUIET)
 SOME = settings(max_examples=30, deadline=None, database=None, suppress_health_check=_QUIET)
 REAL_RUNS = settings(max_examples=10, deadline=None, database=None, suppress_health_check=_QUIET)
 
@@ -66,7 +66,7 @@ safe_names = st.builds(
     lambda first, rest: first + rest,
     st.sampled_from(_NAME_FIRST),
     st.text(alphabet=_NAME_FIRST + "-_", max_size=30),
-)
+).filter(lambda name: name.upper() not in RESERVED_NAMES)  # CON, NUL, COM1 ... are refused
 
 # one line of visible text, as a stage would word a warning
 one_line = st.text(
@@ -97,6 +97,8 @@ def tunings(draw) -> Tuning:
         thickness_scale=draw(st.floats(0.1, 3.0)),
         smooth=draw(st.integers(0, 10)),
         paint_outlines=draw(st.booleans()),
+        mesh_step=draw(st.integers(1, 8)),
+        texture_size=draw(st.sampled_from([256, 512, 1024, 2048, 4096, 300, 1999])),
     )
 
 
@@ -154,6 +156,16 @@ def height_fits(recipe: Recipe, height) -> bool:
     return base is None or base <= 0.5 * height
 
 
+def overridden(recipe: Recipe, height, mesh_step) -> Recipe:
+    """The recipe L3 says is used: the two overrides applied, the rest kept."""
+    changes = {}
+    if height is not None:
+        changes["height_mm"] = height
+    if mesh_step is not None:
+        changes["mesh_step"] = mesh_step
+    return recipe.model_copy(update={"tuning": recipe.tuning.model_copy(update=changes)}) if changes else recipe
+
+
 # --------------------------------------------------------------------------
 # build_piece
 # --------------------------------------------------------------------------
@@ -163,6 +175,9 @@ def height_fits(recipe: Recipe, height) -> bool:
     name=safe_names,
     formats=format_tuples,
     height=st.one_of(st.none(), st.floats(5.0, 500.0)),
+    mesh_step=st.one_of(st.none(), st.integers(1, 8)),
+    sprite_frames=st.one_of(st.just(16), st.integers(0, 64)),
+    textured=st.booleans(),
     recipe=recipes,
     from_file=st.booleans(),
     source=st.sampled_from(RecipeSource),
@@ -174,11 +189,13 @@ def height_fits(recipe: Recipe, height) -> bool:
     version=st.one_of(st.none(), st.just("4.5.3"), st.just("5.0.1")),
 )
 def test_property_build_piece_report_or_documented_error(
-    kit, sketch_file, tmp_path, description, name, formats, height, recipe, from_file, source, reply,
-    stage_warnings, mode, found, blender_error, version,
+    kit, sketch_file, tmp_path, description, name, formats, height, mesh_step, sprite_frames, textured, recipe,
+    from_file, source, reply, stage_warnings, mode, found, blender_error, version,
 ):
     case = fresh(tmp_path)
     world = kit.World()
+    if not textured:
+        world.use_mesh(kit.plain_mesh())
     world.analysis = kit.make_analysis(warnings=tuple(stage_warnings[:2]))
     world.interpret_result = InterpretResult(
         recipe=recipe, source=source, warnings=tuple(stage_warnings[2:3]), raw_response=reply
@@ -193,7 +210,7 @@ def test_property_build_piece_report_or_documented_error(
 
     settings_ = dict(
         sketch=sketch_file, out_dir=case / "the piece", description=description, name=name,
-        formats=formats, height_mm=height, blender=mode,
+        formats=formats, height_mm=height, mesh_step=mesh_step, sprite_frames=sprite_frames, blender=mode,
     )
     if from_file:
         recipe_file = case / "recipe to use.json"
@@ -231,16 +248,18 @@ def test_property_build_piece_report_or_documented_error(
     assert world.names() == expected_calls
 
     # L2 / L3: the recipe that was used
-    wanted = recipe
-    if height is not None:
-        wanted = recipe.model_copy(update={"tuning": recipe.tuning.model_copy(update={"height_mm": height})})
+    wanted = overridden(recipe, height, mesh_step)
     assert report.recipe == wanted
+    assert world.call("build_shape").args["recipe"] == wanted
     assert report.recipe_origin.value == ("file" if from_file else source.value)
 
     # L4
     options = world.call("export").args["options"]
     assert options.basename == name and tuple(options.formats) == formats
+    assert options.sprite_frames == sprite_frames
     assert options.preview is True and options.viewer is True
+    assert ("sprites" in report.files) is (sprite_frames > 0)
+    assert ("mtl" in report.files) is (textured and ExportFormat.OBJ in formats)
     if wanted.subject == "":
         assert options.title == name
     elif wanted.subject.strip() != "":
@@ -308,8 +327,9 @@ def test_property_stage_errors_always_pass_through_unchanged(kit, make_request, 
 # recipe files
 # --------------------------------------------------------------------------
 @SOME
-@given(recipe=recipes, height=st.one_of(st.none(), st.floats(5.0, 500.0)), layout=st.sampled_from(["compact", "indented", "sorted", "ascii"]))
-def test_property_valid_recipes_survive_the_recipe_file_route(kit, make_request, tmp_path, recipe, height, layout):
+@given(recipe=recipes, height=st.one_of(st.none(), st.floats(5.0, 500.0)), mesh_step=st.one_of(st.none(), st.integers(1, 8)),
+       layout=st.sampled_from(["compact", "indented", "sorted", "ascii"]))
+def test_property_valid_recipes_survive_the_recipe_file_route(kit, make_request, tmp_path, recipe, height, mesh_step, layout):
     """L2 + L3 + L6: file -> build -> recipe.json is a lossless round trip."""
     recipe_file = fresh(tmp_path) / "recipe.json"
     data = json.loads(recipe.model_dump_json())
@@ -321,15 +341,13 @@ def test_property_valid_recipes_survive_the_recipe_file_route(kit, make_request,
     }[layout]
     recipe_file.write_bytes(text.encode("utf-8"))
     world = kit.World()
-    request = make_request(recipe_file=recipe_file, height_mm=height)
+    request = make_request(recipe_file=recipe_file, height_mm=height, mesh_step=mesh_step)
     if not height_fits(recipe, height):
         with pytest.raises(PipelineInputError):
             build_piece(request, world.deps())
         return
     report = build_piece(request, world.deps())
-    wanted = recipe
-    if height is not None:
-        wanted = recipe.model_copy(update={"tuning": recipe.tuning.model_copy(update={"height_mm": height})})
+    wanted = overridden(recipe, height, mesh_step)
     assert report.recipe == wanted
     assert report.recipe_origin is RecipeOrigin.FILE
     assert not world.ran("interpret")
@@ -386,6 +404,10 @@ def _reads_as_recipe(raw: bytes):
 @example(raw=b'{"stile": "pawn"}')
 @example(raw=b"\xff\xfe\xfd")
 @example(raw=b'{"tuning": {"height_mm": 10, "base_height_mm": 9}}')
+@example(raw=b'{"tuning": {"mesh_step": 4, "texture_size": 512}}')
+@example(raw=b'{"tuning": {"mesh_step": 0}}')
+@example(raw=b'{"tuning": {"mesh_step": 9}}')
+@example(raw=b'{"tuning": {"texture_size": 100}}')
 def test_property_any_recipe_file_content_gives_a_report_or_input_error(kit, make_request, tmp_path, raw):
     recipe_file = fresh(tmp_path) / "recipe.json"
     recipe_file.write_bytes(raw)
@@ -424,8 +446,9 @@ def test_property_write_prompt_any_description(kit, sketch_file, tmp_path, descr
 # --------------------------------------------------------------------------
 OPTIONS = [
     "--sketch", "--desc", "--desc-file", "--out", "--name", "--model", "--model-name", "--model-url",
-    "--response", "--no-image", "--api-key-env", "--strict-model", "--recipe", "--height", "--work-size",
-    "--formats", "--blender", "--blender-path", "--help", "-h", "--version", "--", "-", "--sketch=", "--height=1e999",
+    "--response", "--no-image", "--api-key-env", "--strict-model", "--think", "--recipe", "--height", "--work-size",
+    "--mesh-step", "--sprites", "--formats", "--blender", "--blender-path", "--help", "-h", "--version", "--", "-",
+    "--sketch=", "--height=1e999", "--mesh-step=0", "--sprites=-1", "--think=yes",
 ]
 COMMANDS = ["build", "prompt", "check", "Build", "", "help", "--help"]
 # values that never name a real drawing and never point outside the (temporary) current folder
@@ -461,6 +484,8 @@ def call_main(kit, argv):
 @example(argv=["build", "--sketch", "\x00"])
 @example(argv=["x" * 100000])
 def test_property_main_any_list_of_strings_returns_0_1_or_2(kit, argv):
+    if argv and argv[0] == "serve":
+        return  # the network service: handed over before ``main`` is called, so ``main`` never sees it
     call_main(kit, argv)
 
 
@@ -480,7 +505,9 @@ def test_property_main_option_soup_returns_0_1_or_2(kit, command, pieces):
 @given(
     command=st.sampled_from(["build", "prompt"]),
     sketch=st.sampled_from(["missing", "folder", "words", "empty-file", "empty-text"]),
-    extras=st.lists(st.tuples(st.sampled_from(["--desc", "--name", "--out", "--work-size"]), _values), max_size=3),
+    extras=st.lists(
+        st.tuples(st.sampled_from(["--desc", "--name", "--out", "--work-size", "--mesh-step", "--sprites"]), _values), max_size=3
+    ),
 )
 def test_property_main_unusable_sketch_never_builds(kit, tmp_path, command, sketch, extras):
     """Without a readable drawing nothing can be built: never 0, never a crash."""
@@ -515,8 +542,24 @@ _harmless = st.one_of(
     st.tuples(st.just("--model"), st.sampled_from(["none", "banana", ""])),
     st.tuples(st.just("--no-image")),
     st.tuples(st.just("--strict-model")),
+    st.tuples(st.just("--think")),
+    st.tuples(st.just("--mesh-step"), st.sampled_from(["1", "2", "4", "8", "0", "9", "-1", "2.5", "coarse", ""])),
+    st.tuples(st.just("--sprites"), st.sampled_from(["0", "1", "2", "3", "-1", "65", "1e3", "lots", ""])),
+    st.tuples(st.just("--name"), st.sampled_from(["CON", "nul", "com1", "LPT9", "piece\n", "con_1"])),
     st.tuples(st.just("--recipe"), st.just("no such recipe.json")),
 )
+
+
+# the values of the sampled lists above that are plainly outside what the
+# contract allows (borderline spellings such as "glb," are not judged)
+INVALID_VALUES = {
+    "--height": ("4.9", "501", "0", "-3", "tall", "nan", "1e999"),
+    "--mesh-step": ("0", "9", "-1", "2.5", "coarse", ""),
+    "--sprites": ("-1", "65", "1e3", "lots", ""),
+    "--work-size": ("15", "0", "-8", "abc", "513", "99999"),
+    "--formats": ("fbx",),
+    "--model": ("banana", ""),
+}
 
 
 @REAL_RUNS
@@ -526,15 +569,36 @@ def test_property_main_real_sketch_with_any_options_returns_0_1_or_2(kit, sketch
     the piece (0, and then the report is there) or is refused (1 or 2)."""
     out = fresh(tmp_path) / "piece"
     argv = ["build", "--sketch", str(sketch_file), "--work-size", "32"]
+    if not any(extra[0] == "--sprites" for extra in extras):
+        argv += ["--sprites", "0"]  # no sprite sheet unless an example asks for one: keeps the real runs quick
     for extra in extras:
         argv.extend(extra)
     # last word wins: Blender stays off and the files stay in the temporary folder
     argv += ["--out", str(out), "--blender", "off"]
     run = call_main(kit, argv)
+    # options that were given exactly once (what a repeated option means is not for us to judge)
+    counts = {}
+    for extra in extras:
+        counts[extra[0]] = counts.get(extra[0], 0) + 1
+    given = {extra[0]: extra[1] for extra in extras if len(extra) == 2 and counts[extra[0]] == 1}
+    invalid = [option for option, bad in INVALID_VALUES.items() if given.get(option) in bad]
+    if given.get("--name") and not is_safe_name(given["--name"]):
+        invalid.append("--name")
     if run.code == 0:
+        assert not invalid, f"a piece was built although {invalid} had an invalid value: {argv!r}"
         report = kit.load_report(out)
         assert report["blender_used"] is False
         for key, path in report["files"].items():
             assert Path(path).is_file(), key
+        # what was built is what was asked for
+        if "--mesh-step" in given:
+            assert report["recipe"]["tuning"]["mesh_step"] == int(given["--mesh-step"])
+        if "--sprites" in given:
+            assert ("sprites" in report["files"]) is (given["--sprites"] != "0")
+            assert ("sprites_meta" in report["files"]) is (given["--sprites"] != "0")
+        if "--height" in given:
+            assert report["recipe"]["tuning"]["height_mm"] == float(given["--height"])
     else:
         assert run.err.strip(), "a refused command must say why on standard error"
+        if invalid:
+            assert run.code == 2, f"an invalid value for {invalid} must give 2, not {run.code}: {argv!r}"

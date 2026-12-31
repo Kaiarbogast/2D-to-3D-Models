@@ -7,8 +7,9 @@ Two kinds of helpers live here:
   objects, so ``build_piece`` / ``write_prompt`` can be checked rule by rule
   (L1-L8) without any real image, AI or geometry work.
 * helpers for driving the real command line (``main``): tiny sketches drawn
-  with Pillow, a stand-in Blender program, and ``run_cli`` which calls
-  ``main`` and captures what it prints - and anything it wrongly raises.
+  with Pillow, a stand-in Blender program, a stand-in model server that
+  listens on this computer only, and ``run_cli`` which calls ``main`` and
+  captures what it prints - and anything it wrongly raises.
 
 Test files cannot import each other (pytest runs with
 ``--import-mode=importlib``), so everything shared is handed out as fixtures.
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import codecs
 import contextlib
+import http.server
 import io
 import itertools
 import json
@@ -27,6 +29,7 @@ import os
 import socket
 import stat
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,7 +39,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from contracts.blender import BLENDER_ENV_VAR, BlenderOptions, BlenderResult
-from contracts.export import ExportOptions, ExportResult
+from contracts.export import ExportFormat, ExportOptions, ExportResult
 from contracts.interpret import InterpretResult, PromptBundle, RecipeSource
 from contracts.mesh import Mesh
 from contracts.pipeline import (
@@ -144,12 +147,28 @@ def make_analysis(warnings=("SKETCH-WARN-1 the paper is grey", "SKETCH-WARN-2 ve
     )
 
 
-def tetra_mesh() -> Mesh:
+def plain_mesh() -> Mesh:
+    """A four-cornered solid with a colour per point and NO texture."""
     return Mesh(
         vertices=[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
         faces=[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
         colors=[[200, 30, 30], [200, 30, 30], [20, 20, 20], [58, 58, 64]],
     )
+
+
+def tetra_mesh() -> Mesh:
+    """The same solid carrying a texture picture, as every piece the real
+    shape builder makes does."""
+    plain = plain_mesh()
+    rows, cols = np.mgrid[0:16, 0:16]
+    texture = np.stack([rows * 15, cols * 15, (rows + cols) * 7], axis=2).astype(np.uint8)
+    corner_uvs = [
+        [[0.0, 0.0], [1.0, 0.25], [0.5, 1.0]],
+        [[0.125, 0.5], [0.75, 0.0], [0.25, 0.875]],
+        [[1.0, 1.0], [0.0, 0.75], [0.625, 0.125]],
+        [[0.375, 0.375], [0.875, 0.5], [0.5, 0.0625]],
+    ]
+    return Mesh(vertices=plain.vertices, faces=plain.faces, colors=plain.colors, corner_uvs=corner_uvs, texture=texture)
 
 
 def honest_stats(mesh: Mesh) -> ShapeStats:
@@ -163,7 +182,8 @@ def honest_stats(mesh: Mesh) -> ShapeStats:
         volume_mm3=abs(volume),
         components=1,
         watertight=True,
-        voxel_mm=1.25,
+        pixel_mm=0.4375,
+        voxel_mm=1.3125,
         parts_built=("wings",),
     )
 
@@ -180,7 +200,8 @@ def standin_recipe() -> Recipe:
         back=BackMode.MIRROR,
         parts=(Part(name="wings", regions=(2,), build=Build.SLAB, thickness=Thickness.FLAT, layer=Layer.BACK),),
         tuning=Tuning(
-            height_mm=40.0, base_height_mm=3.0, base_scale=1.3, thickness_scale=1.2, smooth=4, paint_outlines=False
+            height_mm=40.0, base_height_mm=3.0, base_scale=1.3, thickness_scale=1.2, smooth=4, paint_outlines=False,
+            mesh_step=3, texture_size=1024,
         ),
     )
 
@@ -205,6 +226,8 @@ class World:
             mesh=self.mesh, stats=honest_stats(self.mesh), warnings=("SHAPE-WARN-1 a part was too thin",)
         )
         self.export_warnings: tuple[str, ...] = ("EXPORT-WARN-1 the preview is small",)
+        self.exported: dict[str, Path] = {}
+        """What the stand-in ``export`` reported the last time it ran."""
         self.schema: dict = {
             "type": "object",
             "properties": {"subject": {"type": "string"}, "style": {"enum": ["figure", "pawn", "token"]}},
@@ -219,6 +242,11 @@ class World:
         self.delay_in: dict[str, float] = {}
         """Stage name -> seconds that stand-in takes."""
         self.prompts: list[PromptBundle] = []
+
+    def use_mesh(self, mesh: Mesh) -> None:
+        """Make the stand-in shape builder hand out this mesh from now on."""
+        self.mesh = mesh
+        self.shape_result = ShapeResult(mesh=mesh, stats=honest_stats(mesh), warnings=self.shape_result.warnings)
 
     # ---- book-keeping ----------------------------------------------------
     def _enter(self, name: str, **args) -> None:
@@ -273,15 +301,31 @@ class World:
         folder = Path(os.path.abspath(os.fspath(out_dir)))
         folder.mkdir(parents=True, exist_ok=True)
         files: dict[str, Path] = {}
-        for fmt in dict.fromkeys(options.formats):
+        formats = list(dict.fromkeys(options.formats))
+        for fmt in formats:
             files[fmt.value] = folder / f"{options.basename}.{fmt.value}"
             files[fmt.value].write_bytes(b"stand-in model file: " + fmt.value.encode())
+        if ExportFormat.OBJ in formats and isinstance(mesh, Mesh) and mesh.has_texture:
+            # the .obj's two companion files (contracts/export.py, E4)
+            files["mtl"] = folder / f"{options.basename}.mtl"
+            files["mtl"].write_text(f"newmtl stand_in\nmap_Kd {options.basename}_texture.png\n", encoding="utf-8")
+            files["texture"] = folder / f"{options.basename}_texture.png"
+            files["texture"].write_bytes(tiny_png((120, 40, 160)))
         if options.preview:
             files["preview"] = folder / "preview.png"
             files["preview"].write_bytes(tiny_png((30, 90, 200)))
         if options.viewer:
             files["viewer"] = folder / "viewer.html"
             files["viewer"].write_text("<html><body>stand-in viewer</body></html>", encoding="utf-8")
+        if options.sprite_frames > 0:
+            # the sprite sheet and its description (contracts/export.py, E10)
+            files["sprites"] = folder / f"{options.basename}_sprites.png"
+            files["sprites"].write_bytes(tiny_png((5, 150, 150)))
+            files["sprites_meta"] = folder / f"{options.basename}_sprites.json"
+            files["sprites_meta"].write_text(
+                json.dumps({"image": files["sprites"].name, "frames": options.sprite_frames}), encoding="utf-8"
+            )
+        self.exported = dict(files)
         return ExportResult(out_dir=folder, files=files, warnings=self.export_warnings)
 
     def _find_blender(self, explicit=None):
@@ -332,6 +376,10 @@ def same_analysis(a, b) -> bool:
     )
 
 
+def _same_array(a, b) -> bool:
+    return (a is None and b is None) or (a is not None and b is not None and np.array_equal(a, b))
+
+
 def same_mesh(a, b) -> bool:
     return a is b or (
         isinstance(a, Mesh)
@@ -339,6 +387,8 @@ def same_mesh(a, b) -> bool:
         and np.array_equal(a.vertices, b.vertices)
         and np.array_equal(a.faces, b.faces)
         and np.array_equal(a.colors, b.colors)
+        and _same_array(a.corner_uvs, b.corner_uvs)
+        and _same_array(a.texture, b.texture)
     )
 
 
@@ -401,14 +451,29 @@ def check_report(
     from_file = request.recipe_file is not None
     reply = None if from_file else world.interpret_result.raw_response
 
-    # L6 - which files, and where
-    expected = {fmt.value for fmt in request.formats}
-    expected |= {"preview", "viewer", "recipe", "regions", "prompt", "schema", "report"}
+    # L4 - what export was asked for
+    export_options = world.call("export").args["options"]
+    assert isinstance(export_options, ExportOptions)
+    assert export_options.basename == request.name
+    assert tuple(export_options.formats) == tuple(request.formats)
+    assert export_options.sprite_frames == request.sprite_frames
+    assert export_options.preview is True and export_options.viewer is True
+
+    # L4 / L6 - which files, and where: every key export reported, the
+    # pipeline's own five, the reply if there was one, Blender's two if it
+    # ran - and only those
+    expected = set(world.exported)
+    assert {fmt.value for fmt in request.formats} | {"preview", "viewer"} <= expected  # (the stand-in did its job)
+    expected |= {"recipe", "regions", "prompt", "schema", "report"}
     if reply is not None:
         expected.add("response")
     if blender_ran:
         expected |= {"blend", "render"}
-    assert set(report.files) == expected
+    assert set(report.files) == expected, (
+        f"missing {sorted(expected - set(report.files))}, unexpected {sorted(set(report.files) - expected)}"
+    )
+    for key, path in world.exported.items():
+        assert same_path(report.files[key], path), f"files[{key!r}] is not the file export reported"
     for key, path in report.files.items():
         path = Path(path)
         assert path.is_absolute(), f"files[{key!r}] is not absolute"
@@ -439,6 +504,8 @@ def check_report(
     assert Recipe.model_validate_json((out_dir / RECIPE_FILE).read_bytes()) == report.recipe
     if request.height_mm is not None:
         assert report.recipe.tuning.height_mm == request.height_mm
+    if request.mesh_step is not None:
+        assert report.recipe.tuning.mesh_step == request.mesh_step
 
     # L6 - the prompt files
     check_prompt_files(out_dir, world.prompts[-1])
@@ -456,6 +523,8 @@ def check_report(
     assert data["stats"]["face_count"] == report.stats.face_count
     assert data["stats"]["vertex_count"] == report.stats.vertex_count
     assert data["stats"]["watertight"] == report.stats.watertight
+    assert data["stats"]["pixel_mm"] == pytest.approx(report.stats.pixel_mm)
+    assert data["stats"]["voxel_mm"] == pytest.approx(report.stats.voxel_mm)
     assert data["blender_used"] == report.blender_used
     assert data.get("blender_version") == report.blender_version
     assert isinstance(data["timings_s"], dict) and "total" in data["timings_s"]
@@ -492,6 +561,9 @@ def draw_sketch(path: Path, kind: str = "figure", size: int = 96) -> Path:
     """A tiny rough drawing on white paper.  The file type follows the name.
 
     figure  a red round head on a blue body
+    disc    one big filled green circle (so round and so large that the
+            shape builder promises a result at every ``mesh_step``, see
+            contracts/shape.py, G12)
     blank   nothing at all (a white page)
     """
     path = Path(path)
@@ -502,6 +574,9 @@ def draw_sketch(path: Path, kind: str = "figure", size: int = 96) -> Path:
         pen = ImageDraw.Draw(image)
         pen.rectangle([33 * s, 42 * s, 63 * s, 86 * s], fill=(40, 110, 200))
         pen.ellipse([27 * s, 8 * s, 69 * s, 50 * s], fill=(210, 40, 40))
+    elif kind == "disc":
+        s = size / 96.0
+        ImageDraw.Draw(image).ellipse([8 * s, 8 * s, 88 * s, 88 * s], fill=(40, 150, 70))
     elif kind != "blank":
         raise ValueError(kind)
     image.save(path)
@@ -590,6 +665,48 @@ def load_report(out_dir) -> dict:
     return json.loads(read_text(Path(out_dir) / REPORT_FILE))
 
 
+def start_model_server(reply: str) -> SimpleNamespace:
+    """A stand-in for an Ollama model server.  It listens on this computer
+    only (127.0.0.1, a free port), remembers every request it is sent and
+    always answers with ``reply`` in Ollama's envelope
+    (contracts/interpret.py, I3)."""
+    received: list[SimpleNamespace] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - the name the standard library asks for
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                body = None
+            received.append(SimpleNamespace(path=self.path, body=body))
+            payload = json.dumps(
+                {"model": "stand-in", "message": {"role": "assistant", "content": reply}, "done": True}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):  # keep the test output clean
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def stop() -> None:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    def chats() -> list[SimpleNamespace]:
+        return [request for request in received if request.path.rstrip("/").endswith("/api/chat")]
+
+    return SimpleNamespace(url=f"http://127.0.0.1:{server.server_address[1]}", received=received, chats=chats, stop=stop)
+
+
 # --------------------------------------------------------------------------
 # fixtures
 # --------------------------------------------------------------------------
@@ -636,6 +753,7 @@ def kit():
         closed_port=closed_port,
         make_analysis=make_analysis,
         tetra_mesh=tetra_mesh,
+        plain_mesh=plain_mesh,
         honest_stats=honest_stats,
         standin_recipe=standin_recipe,
         same_analysis=same_analysis,
@@ -660,10 +778,35 @@ def world() -> World:
 
 
 @pytest.fixture
+def model_server(monkeypatch):
+    """``model_server('{"style": "pawn"}')`` -> a stand-in model server on this
+    computer that answers every question with that text."""
+    # the stand-in is reached directly, whatever proxy this computer is set up with
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+    running = []
+
+    def make(reply: str) -> SimpleNamespace:
+        server = start_model_server(reply)
+        running.append(server)
+        return server
+
+    yield make
+    for server in running:
+        server.stop()
+
+
+@pytest.fixture
 def sketch_file(tmp_path) -> Path:
     """A small real drawing (a PNG) - the stand-ins never open it, the real
     command line does."""
     return draw_sketch(tmp_path / "inputs" / "little figure.png")
+
+
+@pytest.fixture
+def disc_file(tmp_path) -> Path:
+    """A drawing of one big filled circle (see ``draw_sketch``)."""
+    return draw_sketch(tmp_path / "inputs" / "green disc.png", kind="disc")
 
 
 @pytest.fixture

@@ -43,6 +43,8 @@ _REQUEST_OPTIONS = {
     "name": "--name",
     "recipe_file": "--recipe",
     "height_mm": "--height",
+    "mesh_step": "--mesh-step",
+    "sprite_frames": "--sprites",
     "formats": "--formats",
     "blender": "--blender",
     "blender_path": "--blender-path",
@@ -53,6 +55,7 @@ _MODEL_OPTIONS = {
     "url": "--model-url",
     "response_file": "--response",
     "api_key_env": "--api-key-env",
+    "think": "--think",
 }
 _SKETCH_OPTIONS = {"work_size": "--work-size"}
 
@@ -63,14 +66,22 @@ _TOOL_PARTS = (
     ("shape", ("build",)),
     ("export", ("export",)),
     ("blender", ("find_blender", "finish")),
+    ("server", ("make_server", "main")),
 )
 
-# What each file is for, in the order they are listed after a build.
+# What each file is for, in the order they are listed after a build.  This
+# table only supplies the wording: a file under a key that is not listed here
+# is still shown (see _file_lines), so new kinds of export files appear by
+# themselves.
 _FILE_PURPOSE = (
-    ("glb", "the 3D model with colours (Blender, Windows 3D Viewer, PowerPoint, web viewers)"),
+    ("glb", "the 3D model in ONE file, colours included (Blender, game engines, Windows 3D Viewer, web viewers)"),
     ("stl", "the shape without colour, for 3D-printer software"),
-    ("ply", "the 3D model with colours (Blender, MeshLab)"),
-    ("obj", "the 3D model with colours (almost every 3D program)"),
+    ("ply", "the 3D model with a colour per point (Blender, MeshLab)"),
+    ("obj", "the 3D model for almost every 3D program"),
+    ("mtl", "the .obj's material file - keep it next to the .obj"),
+    ("texture", "the colour picture the .obj uses - keep it next to the .obj"),
+    ("sprites", "the piece pictured from all round on a see-through background, for games that draw flat pictures"),
+    ("sprites_meta", "describes the sprite sheet: frame size, layout, where the piece stands"),
     ("blend", "the piece as a Blender file, ready to edit"),
     ("render", "a lit picture of the piece, made by Blender"),
     ("preview", "four pictures of the piece: front, side, back, three-quarter"),
@@ -190,7 +201,8 @@ def _add_sketch_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--work-size", default=None, type=int, metavar="N",
-        help="level of detail, 16 to 512 (default 128); bigger is finer but much slower",
+        help="how finely the drawing is read, 16 to 512 (default 256); bigger gives crisper "
+        "colour edges but is slower and makes bigger files; 128 is a quick draft",
     )
 
 
@@ -209,7 +221,10 @@ def _build_parser() -> _Parser:
         f'  {PROG} prompt --sketch dragon.png --desc "a green dragon with red wings"\n'
         f"  {PROG} check\n"
         "\n"
-        f"For the options of one command:  {PROG} build --help",
+        f"For the options of one command:  {PROG} build --help\n"
+        "\n"
+        "also:\n"
+        "  serve: run as a service on the local network - see `python -m sketch2piece serve --help`",
     )
     commands = parser.add_subparsers(dest="command", title="commands", metavar="{build,prompt,check}")
 
@@ -252,12 +267,27 @@ def _build_parser() -> _Parser:
         "(default: carry on with the built-in rules)",
     )
     build.add_argument(
+        "--think", action="store_true",
+        help="with --model ollama: let a \"thinking\" model reason before it answers (slower)",
+    )
+    build.add_argument(
         "--recipe", default=None, metavar="FILE",
         help="rebuild from this (edited) recipe.json; no AI is used",
     )
     build.add_argument(
         "--height", default=None, type=float, metavar="MM",
         help="total height of the piece in millimetres, 5 to 500 (overrides the recipe)",
+    )
+    build.add_argument(
+        "--mesh-step", default=None, type=int, metavar="N",
+        help="how fine the 3D surface is, 1 to 8: 1 = finest and biggest files, larger = coarser "
+        "and smaller files (overrides the recipe, which normally says 2); the colours stay "
+        "sharp either way because they live in the texture picture",
+    )
+    build.add_argument(
+        "--sprites", default=None, type=int, metavar="N",
+        help="how many directions the sprite sheet shows the piece from, 0 to 64 (default 16); "
+        "0 writes no sprite sheet",
     )
     build.add_argument(
         "--formats", default="glb,stl,ply,obj", metavar="LIST",
@@ -311,11 +341,25 @@ def _path_option(value: str, option: str) -> Path:
 
 
 def _default_name(sketch: Path) -> str:
-    """The piece's name when ``--name`` is not given: the sketch's file name
-    without extension, unsafe characters replaced by '_', "piece" if nothing
-    usable is left."""
+    """The piece's name when ``--name`` is not given.
+
+    The sketch's file name without extension, every character that is not a
+    letter, digit, '-' or '_' replaced by '_', leading '_' / '-' dropped, cut
+    to 64 characters.  A result the name rule still refuses - a Windows
+    device name such as ``con`` or ``NUL`` - gets a '_' added (``con_``).
+    "piece" if nothing usable is left.  The result always passes
+    ``contracts.common.is_safe_name``.
+    """
+    from contracts.common import is_safe_name
+
     cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", sketch.stem).lstrip("_-")[:64]
-    return cleaned or "piece"
+    if is_safe_name(cleaned):
+        return cleaned
+    if cleaned:
+        padded = cleaned[:63] + "_"
+        if is_safe_name(padded):
+            return padded
+    return "piece"
 
 
 def _read_description(args: argparse.Namespace) -> str:
@@ -385,6 +429,7 @@ def _model_config(args: argparse.Namespace) -> Any:
             url=args.model_url,
             response_file=None if args.response is None else _path_option(args.response, "--response"),
             send_image=not args.no_image,
+            think=bool(args.think),
             api_key_env=args.api_key_env,
             on_failure=FailureMode.RAISE if args.strict_model else FailureMode.FALLBACK,
         )
@@ -431,6 +476,10 @@ def _make_request(args: argparse.Namespace, *, for_build: bool) -> Any:
             fields["recipe_file"] = _path_option(args.recipe, "--recipe")
         if args.height is not None:
             fields["height_mm"] = args.height
+        if args.mesh_step is not None:
+            fields["mesh_step"] = args.mesh_step
+        if args.sprites is not None:
+            fields["sprite_frames"] = args.sprites
         if args.blender_path is not None:
             fields["blender_path"] = _path_option(args.blender_path, "--blender-path")
     try:
@@ -510,13 +559,33 @@ def _shown_folder(request: Any) -> str:
         return "the output folder"
 
 
-def _file_lines(files: Any, out_dir: Any) -> list[tuple[str, str]]:
-    """(file name, what it is for) for every written file, in a helpful order."""
+def _file_lines(files: Any, out_dir: Any, request: Any = None) -> list[tuple[str, str]]:
+    """(file name, what it is for) for every written file, in a helpful order.
+
+    Every key in ``files`` gets a line: the known ones with a plain-language
+    purpose, any other with its key in brackets.
+    """
     remaining = dict(files)
+    wording = dict(_FILE_PURPOSE)
+    if "texture" in remaining or "mtl" in remaining:  # the model carries a texture picture
+        wording["glb"] = (
+            "the 3D model in ONE file with its colour texture packed inside "
+            "(Blender, game engines, Windows 3D Viewer, web viewers)"
+        )
+        wording["obj"] = (
+            "the 3D model for almost every 3D program - its colours are in the .mtl "
+            "and _texture.png files, which must stay next to it"
+        )
+    frames = getattr(request, "sprite_frames", None)
+    if isinstance(frames, int) and frames > 0:
+        wording["sprites"] = (
+            f"the piece pictured from {frames} directions on a see-through background, "
+            "for games that draw flat pictures"
+        )
     ordered: list[tuple[Any, str]] = []
-    for key, purpose in _FILE_PURPOSE:
+    for key, _ in _FILE_PURPOSE:
         if key in remaining:
-            ordered.append((remaining.pop(key), purpose))
+            ordered.append((remaining.pop(key), wording[key]))
     for key, path in remaining.items():
         ordered.append((path, f"({key})"))
     lines: list[tuple[str, str]] = []
@@ -529,11 +598,24 @@ def _file_lines(files: Any, out_dir: Any) -> list[tuple[str, str]]:
     return lines
 
 
-def _print_files(files: Any, out_dir: Any) -> None:
-    lines = _file_lines(files, out_dir)
+def _print_files(files: Any, out_dir: Any, request: Any = None) -> None:
+    lines = _file_lines(files, out_dir, request)
     width = min(32, max((len(name) for name, _ in lines), default=0))
     for name, purpose in lines:
         _say(f"  {name:<{width}}  {purpose}")
+
+
+def _size_text(path: Any) -> str:
+    """A file's size in everyday units ("" if it cannot be read)."""
+    try:
+        size = os.path.getsize(path)
+    except (OSError, ValueError, TypeError):
+        return ""
+    if size < 1024:
+        return f"{size} bytes"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.0f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
 
 
 def _print_build_summary(report: Any, request: Any) -> None:
@@ -541,7 +623,7 @@ def _print_build_summary(report: Any, request: Any) -> None:
     _say(f"Done. The piece is in this folder: {report.out_dir}")
     _say()
     _say("Files written:")
-    _print_files(report.files, report.out_dir)
+    _print_files(report.files, report.out_dir, request)
     _say()
 
     origin = getattr(report.recipe_origin, "value", str(report.recipe_origin))
@@ -558,6 +640,13 @@ def _print_build_summary(report: Any, request: Any) -> None:
 
     width, height, depth = report.stats.size_mm
     _say(f"Size:     {width:.1f} mm wide, {height:.1f} mm tall, {depth:.1f} mm deep")
+
+    model_line = f"Model:    {report.stats.face_count:,} triangles"
+    glb = report.files.get("glb")
+    glb_size = _size_text(glb) if glb is not None else ""
+    if glb_size:
+        model_line += f"; {Path(glb).name} is {glb_size}"
+    _say(model_line)
 
     if report.blender_used:
         version = f" (version {report.blender_version})" if report.blender_version else ""
@@ -580,6 +669,14 @@ def _print_build_summary(report: Any, request: Any) -> None:
         _say("No warnings.")
     _say()
     _say("To look at the piece, open viewer.html or preview.png in that folder.")
+    for_a_game = []
+    if glb is not None:
+        for_a_game.append(f"load {Path(glb).name} in a 3D program or renderer (the colours travel inside it)")
+    sprites = report.files.get("sprites")
+    if sprites is not None:
+        for_a_game.append(f"draw the pictures in {Path(sprites).name} (no 3D needed)")
+    if for_a_game:
+        _say("For a game: " + ", or ".join(for_a_game) + ".")
     _say("To change it, edit recipe.json and run build again with --recipe.")
 
 
@@ -607,6 +704,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
         return code
     if args.response is not None and args.model != "file":
         _say("Note: --response is only read with --model file; it is not used in this run.")
+    if args.think and args.model != "ollama":
+        _say("Note: --think only has an effect with --model ollama; it changes nothing in this run.")
     _say(f"Building '{request.name}' from the sketch {request.sketch} ...")
     pipeline = importlib.import_module("sketch2piece.pipeline")
     try:
@@ -712,6 +811,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
         _say(f"  Tool parts ready: {', '.join(ready) if ready else 'none'}")
         if broken:
             _say(f"             not available: {'; '.join(broken)}")
+        _say(
+            "  Textures and sprite sheets are made by the tool itself - "
+            "no extra software is needed for them"
+        )
 
         explicit = args.blender_path if args.blender_path else None
         try:
@@ -725,7 +828,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 where = f"not found at {explicit}" if explicit else "not found"
                 _say(
                     f"  Blender    {where} - it is optional: without it you still get the model "
-                    "files, preview.png and viewer.html"
+                    "files with their colours, the sprite sheet, preview.png and viewer.html"
                 )
             else:
                 version = _blender_version(blender, found)
@@ -755,6 +858,15 @@ def _dispatch(argv: Sequence[str] | None) -> int:
     words = list(sys.argv[1:]) if argv is None else _word_list(argv)
     if words is None:
         _complain("The arguments must be given as a list of words, such as ['build', '--sketch', 'dragon.png'].")
+        return 2
+    if words and words[0] == "serve":
+        # ``serve`` belongs to the server module; ``python -m sketch2piece``
+        # hands it over before this function is called.  Reaching this line
+        # means the tool was started some other way, so point at the right one.
+        _complain(
+            "The 'serve' command (run as a service on the local network) is started with: "
+            "python -m sketch2piece serve   - add --help to see its options."
+        )
         return 2
 
     parser = _build_parser()
@@ -786,6 +898,11 @@ def _dispatch(argv: Sequence[str] | None) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """The command line of sketch2piece: ``build``, ``prompt`` and ``check``.
+
+    A fourth command, ``serve``, belongs to the server module:
+    ``python -m sketch2piece serve`` hands it over before this function is
+    called.  If ``serve`` arrives here anyway, one line says how to start it
+    and 2 is returned.
 
     Inputs
         argv  the argument list without the program name, e.g.

@@ -1,0 +1,540 @@
+"""Property-based tests for the ``pipeline`` module (contracts/pipeline.py).
+
+Central properties:
+
+* ``build_piece`` / ``write_prompt``: for ANY input the call either returns a
+  report that satisfies L1-L8 or raises one of the documented errors
+  (``PipelineInputError``, or a stage's own error passed through unchanged) -
+  never anything else.
+* ``main``: whatever argument list it is given (random text, option soup,
+  unicode, empty strings, huge values) it NEVER raises and never exits the
+  interpreter; it returns 0, 1 or 2.
+
+The stage functions are the recording stand-ins from conftest.py, except in
+the ``main`` tests, which go through the real tool.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import string
+import uuid
+from pathlib import Path
+
+import pytest
+from hypothesis import HealthCheck, example, given, settings
+from hypothesis import strategies as st
+from pydantic import ValidationError
+
+from contracts.blender import BlenderError, BlenderInputError, BlenderNotFoundError, BlenderRunError
+from contracts.common import Sketch2PieceError
+from contracts.export import ExportFormat, ExportInputError, ExportIOError
+from contracts.interpret import (
+    InterpretInputError,
+    InterpretResult,
+    ModelUnavailableError,
+    RecipeSource,
+)
+from contracts.pipeline import (
+    REPORT_FILE,
+    BlenderMode,
+    BuildReport,
+    BuildRequest,
+    PipelineInputError,
+    PromptReport,
+    RecipeOrigin,
+)
+from contracts.recipe import BackMode, BaseShape, Build, Layer, Part, Recipe, Style, Thickness, Tuning
+from contracts.shape import ShapeEmptyError, ShapeInputError
+from contracts.sketch import SketchEmptyError, SketchInputError
+from sketch2piece.pipeline import build_piece, main, write_prompt
+
+_QUIET = [HealthCheck.function_scoped_fixture, HealthCheck.too_slow, HealthCheck.data_too_large]
+MANY = settings(max_examples=80, deadline=None, database=None, suppress_health_check=_QUIET)
+SOME = settings(max_examples=30, deadline=None, database=None, suppress_health_check=_QUIET)
+REAL_RUNS = settings(max_examples=10, deadline=None, database=None, suppress_health_check=_QUIET)
+
+TRACEBACK = "Traceback (most recent call last)"
+
+
+# --------------------------------------------------------------------------
+# strategies
+# --------------------------------------------------------------------------
+_NAME_FIRST = string.ascii_letters + string.digits
+safe_names = st.builds(
+    lambda first, rest: first + rest,
+    st.sampled_from(_NAME_FIRST),
+    st.text(alphabet=_NAME_FIRST + "-_", max_size=30),
+)
+
+# one line of visible text, as a stage would word a warning
+one_line = st.text(
+    alphabet=st.characters(blacklist_categories=("Cc", "Cs", "Zl", "Zp")), min_size=1, max_size=60
+).map(str.strip).filter(bool)
+
+colors = st.tuples(st.integers(0, 255), st.integers(0, 255), st.integers(0, 255))
+
+parts = st.builds(
+    Part,
+    name=st.text(min_size=1, max_size=40),
+    regions=st.lists(st.integers(1, 32), min_size=1, max_size=5, unique=True).map(tuple),
+    build=st.sampled_from(Build),
+    thickness=st.one_of(st.none(), st.sampled_from(Thickness)),
+    thickness_scale=st.floats(0.1, 3.0),
+    layer=st.sampled_from(Layer),
+)
+
+
+@st.composite
+def tunings(draw) -> Tuning:
+    height = draw(st.floats(5.0, 500.0))
+    base_height = draw(st.one_of(st.none(), st.floats(0.5, min(100.0, 0.5 * height))))
+    return Tuning(
+        height_mm=height,
+        base_height_mm=base_height,
+        base_scale=draw(st.floats(0.5, 3.0)),
+        thickness_scale=draw(st.floats(0.1, 3.0)),
+        smooth=draw(st.integers(0, 10)),
+        paint_outlines=draw(st.booleans()),
+    )
+
+
+recipes = st.builds(
+    Recipe,
+    subject=st.text(max_size=80),
+    style=st.sampled_from(Style),
+    thickness=st.sampled_from(Thickness),
+    base=st.sampled_from(BaseShape),
+    base_color=st.one_of(st.none(), colors),
+    back=st.sampled_from(BackMode),
+    parts=st.lists(parts, max_size=4).map(tuple),
+    tuning=tunings(),
+)
+
+format_tuples = st.lists(st.sampled_from(ExportFormat), unique=True, max_size=4).map(tuple)
+
+junk = st.one_of(
+    st.none(),
+    st.integers(),
+    st.floats(allow_nan=True),
+    st.booleans(),
+    st.text(max_size=20),
+    st.binary(max_size=20),
+    st.lists(st.text(max_size=5), max_size=3),
+    st.dictionaries(st.sampled_from(["sketch", "out_dir", "name", "analyze", "x"]), st.text(max_size=8), max_size=3),
+    st.builds(object),
+)
+
+STAGE_ERRORS = [
+    ("analyze", SketchInputError),
+    ("analyze", SketchEmptyError),
+    ("build_prompt", InterpretInputError),
+    ("interpret", ModelUnavailableError),
+    ("interpret", InterpretInputError),
+    ("build_shape", ShapeEmptyError),
+    ("build_shape", ShapeInputError),
+    ("export", ExportIOError),
+    ("export", ExportInputError),
+]
+ORDER = ["analyze", "build_prompt", "interpret", "build_shape", "export", "find_blender", "finish_in_blender"]
+
+
+def fresh(tmp_path: Path) -> Path:
+    """A folder not used by any earlier example of the same test."""
+    folder = tmp_path / f"case_{uuid.uuid4().hex[:10]}"
+    folder.mkdir()
+    return folder
+
+
+def height_fits(recipe: Recipe, height) -> bool:
+    if height is None:
+        return True
+    base = recipe.tuning.base_height_mm
+    return base is None or base <= 0.5 * height
+
+
+# --------------------------------------------------------------------------
+# build_piece
+# --------------------------------------------------------------------------
+@MANY
+@given(
+    description=st.text(max_size=200),
+    name=safe_names,
+    formats=format_tuples,
+    height=st.one_of(st.none(), st.floats(5.0, 500.0)),
+    recipe=recipes,
+    from_file=st.booleans(),
+    source=st.sampled_from(RecipeSource),
+    reply=st.one_of(st.none(), st.text(max_size=300).filter(lambda s: s.strip() != "")),
+    stage_warnings=st.lists(one_line, min_size=4, max_size=8, unique=True),
+    mode=st.sampled_from(BlenderMode),
+    found=st.booleans(),
+    blender_error=st.one_of(st.none(), st.sampled_from([BlenderRunError, BlenderNotFoundError, BlenderInputError, BlenderError])),
+    version=st.one_of(st.none(), st.just("4.5.3"), st.just("5.0.1")),
+)
+def test_property_build_piece_report_or_documented_error(
+    kit, sketch_file, tmp_path, description, name, formats, height, recipe, from_file, source, reply,
+    stage_warnings, mode, found, blender_error, version,
+):
+    case = fresh(tmp_path)
+    world = kit.World()
+    world.analysis = kit.make_analysis(warnings=tuple(stage_warnings[:2]))
+    world.interpret_result = InterpretResult(
+        recipe=recipe, source=source, warnings=tuple(stage_warnings[2:3]), raw_response=reply
+    )
+    world.shape_result = world.shape_result.model_copy(update={"warnings": tuple(stage_warnings[3:4])})
+    world.export_warnings = tuple(stage_warnings[4:])
+    world.blender_found = case / "blender-program" if found else None
+    world.blender_version = version
+    trouble = blender_error("STANDIN-BLENDER-TROUBLE") if blender_error is not None else None
+    if trouble is not None:
+        world.raise_in["finish_in_blender"] = trouble
+
+    settings_ = dict(
+        sketch=sketch_file, out_dir=case / "the piece", description=description, name=name,
+        formats=formats, height_mm=height, blender=mode,
+    )
+    if from_file:
+        recipe_file = case / "recipe to use.json"
+        recipe_file.write_bytes(recipe.model_dump_json(indent=2).encode("utf-8"))
+        settings_["recipe_file"] = recipe_file
+    request = BuildRequest(**settings_)
+
+    expected_calls = ["analyze", "build_prompt"] + ([] if from_file else ["interpret"]) + ["build_shape", "export"]
+    blender_runs = mode is not BlenderMode.OFF and found
+    if mode is not BlenderMode.OFF:
+        expected_calls.append("find_blender")
+        if found:
+            expected_calls.append("finish_in_blender")
+
+    try:
+        report = build_piece(request, world.deps())
+    except PipelineInputError:
+        assert not height_fits(recipe, height), "PipelineInputError for a request that is perfectly usable"
+        assert not world.ran("build_shape")
+        return
+    except BlenderNotFoundError as error:
+        if error is trouble:
+            assert mode is BlenderMode.REQUIRE and blender_runs
+        else:
+            assert mode is BlenderMode.REQUIRE and not found
+        assert (request.out_dir / REPORT_FILE).is_file(), "report.json must be written before the error is raised"
+        return
+    except BlenderError as error:
+        assert mode is BlenderMode.REQUIRE and blender_runs and error is trouble
+        assert (request.out_dir / REPORT_FILE).is_file(), "report.json must be written before the error is raised"
+        return
+
+    assert height_fits(recipe, height), "a recipe the height does not fit must be refused"
+    assert not (mode is BlenderMode.REQUIRE and (not found or trouble is not None)), "REQUIRE must fail without Blender"
+    assert world.names() == expected_calls
+
+    # L2 / L3: the recipe that was used
+    wanted = recipe
+    if height is not None:
+        wanted = recipe.model_copy(update={"tuning": recipe.tuning.model_copy(update={"height_mm": height})})
+    assert report.recipe == wanted
+    assert report.recipe_origin.value == ("file" if from_file else source.value)
+
+    # L4
+    options = world.call("export").args["options"]
+    assert options.basename == name and tuple(options.formats) == formats
+    assert options.preview is True and options.viewer is True
+    if wanted.subject == "":
+        assert options.title == name
+    elif wanted.subject.strip() != "":
+        # (blanks around the subject, or a subject of blanks only, are not judged)
+        assert options.title.strip() == wanted.subject.strip()
+
+    # L5
+    if blender_runs:
+        blender_options = world.call("finish_in_blender").args["options"]
+        assert blender_options.blender_path == world.blender_found and blender_options.basename == name
+    if mode is not BlenderMode.OFF and (not found or trouble is not None):
+        assert any(w.startswith("blender:") for w in report.warnings)
+
+    # L6 - L8
+    kit.check_report(
+        report, request, world,
+        blender_ran=blender_runs and trouble is None,
+        blender_failed=blender_runs and trouble is not None,
+    )
+
+
+@SOME
+@given(not_a_request=junk, with_deps=st.booleans())
+def test_property_build_piece_anything_but_a_request_raises_input_error(kit, not_a_request, with_deps):
+    world = kit.World()
+    with pytest.raises(PipelineInputError):
+        build_piece(not_a_request, world.deps() if with_deps else None)
+    with pytest.raises(PipelineInputError):
+        write_prompt(not_a_request, world.deps() if with_deps else None)
+    assert world.calls == []
+
+
+@SOME
+@given(not_deps=junk.filter(lambda value: value is not None))
+def test_property_build_piece_anything_but_deps_raises_input_error(kit, make_request, not_deps):
+    with pytest.raises(PipelineInputError):
+        build_piece(make_request(), not_deps)
+    with pytest.raises(PipelineInputError):
+        write_prompt(make_request(), not_deps)
+
+
+@SOME
+@given(pick=st.sampled_from(STAGE_ERRORS), message=st.text(max_size=80), from_file=st.booleans())
+def test_property_stage_errors_always_pass_through_unchanged(kit, make_request, tmp_path, pick, message, from_file):
+    stage, error_type = pick
+    world = kit.World()
+    trouble = error_type(message)
+    world.raise_in[stage] = trouble
+    settings_ = {}
+    if from_file:
+        recipe_file = fresh(tmp_path) / "saved.json"
+        recipe_file.write_text(kit.standin_recipe().model_dump_json(), encoding="utf-8")
+        settings_["recipe_file"] = recipe_file
+    if from_file and stage == "interpret":
+        # interpret is not called at all on this route, so nothing can fail there
+        assert isinstance(build_piece(make_request(**settings_), world.deps()), BuildReport)
+        return
+    with pytest.raises(Sketch2PieceError) as caught:
+        build_piece(make_request(**settings_), world.deps())
+    assert caught.value is trouble
+    assert world.names() == [name for name in ORDER[: ORDER.index(stage) + 1] if not (from_file and name == "interpret")]
+
+
+# --------------------------------------------------------------------------
+# recipe files
+# --------------------------------------------------------------------------
+@SOME
+@given(recipe=recipes, height=st.one_of(st.none(), st.floats(5.0, 500.0)), layout=st.sampled_from(["compact", "indented", "sorted", "ascii"]))
+def test_property_valid_recipes_survive_the_recipe_file_route(kit, make_request, tmp_path, recipe, height, layout):
+    """L2 + L3 + L6: file -> build -> recipe.json is a lossless round trip."""
+    recipe_file = fresh(tmp_path) / "recipe.json"
+    data = json.loads(recipe.model_dump_json())
+    text = {
+        "compact": recipe.model_dump_json(),
+        "indented": recipe.model_dump_json(indent=4),
+        "sorted": json.dumps(data, sort_keys=True, ensure_ascii=False, indent=1),
+        "ascii": json.dumps(data, ensure_ascii=True),
+    }[layout]
+    recipe_file.write_bytes(text.encode("utf-8"))
+    world = kit.World()
+    request = make_request(recipe_file=recipe_file, height_mm=height)
+    if not height_fits(recipe, height):
+        with pytest.raises(PipelineInputError):
+            build_piece(request, world.deps())
+        return
+    report = build_piece(request, world.deps())
+    wanted = recipe
+    if height is not None:
+        wanted = recipe.model_copy(update={"tuning": recipe.tuning.model_copy(update={"height_mm": height})})
+    assert report.recipe == wanted
+    assert report.recipe_origin is RecipeOrigin.FILE
+    assert not world.ran("interpret")
+    kit.check_report(report, request, world)
+
+
+_json_values = st.recursive(
+    st.one_of(st.none(), st.booleans(), st.integers(-10**6, 10**6), st.floats(allow_nan=False, allow_infinity=False),
+              st.text(max_size=12), st.sampled_from(["figure", "pawn", "token", "thin", "disc", "mirror", "skip"])),
+    lambda children: st.one_of(st.lists(children, max_size=3), st.dictionaries(st.text(max_size=8), children, max_size=3)),
+    max_leaves=8,
+)
+_recipe_like = st.dictionaries(
+    st.one_of(
+        st.sampled_from(["version", "subject", "style", "thickness", "base", "base_color", "back", "parts", "tuning"]),
+        st.text(max_size=10),
+    ),
+    _json_values,
+    max_size=5,
+)
+_file_contents = st.one_of(
+    st.binary(max_size=120),
+    st.text(max_size=120).map(lambda s: s.encode("utf-8")),
+    _json_values.map(lambda v: json.dumps(v).encode("utf-8")),
+    _recipe_like.map(lambda v: json.dumps(v).encode("utf-8")),
+    recipes.map(lambda r: r.model_dump_json().encode("utf-8")),
+).filter(lambda raw: not raw.startswith(b"\xef\xbb\xbf"))  # a byte-order mark: not for us to judge
+
+
+def _reads_as_recipe(raw: bytes):
+    """(strict, lenient): the recipe as the two natural ways of reading the
+    file give it, or None where that way refuses the file."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, None
+    try:
+        strict = Recipe.model_validate_json(text)
+    except ValueError:
+        strict = None
+    try:
+        lenient = Recipe.model_validate(json.loads(text))
+    except (ValueError, RecursionError):
+        lenient = None
+    return strict, lenient
+
+
+@MANY
+@given(raw=_file_contents)
+@example(raw=b"")
+@example(raw=b"{}")
+@example(raw=b"null")
+@example(raw=b'{"style": "pawn"')
+@example(raw=b'{"stile": "pawn"}')
+@example(raw=b"\xff\xfe\xfd")
+@example(raw=b'{"tuning": {"height_mm": 10, "base_height_mm": 9}}')
+def test_property_any_recipe_file_content_gives_a_report_or_input_error(kit, make_request, tmp_path, raw):
+    recipe_file = fresh(tmp_path) / "recipe.json"
+    recipe_file.write_bytes(raw)
+    world = kit.World()
+    strict, lenient = _reads_as_recipe(raw)
+    try:
+        report = build_piece(make_request(recipe_file=recipe_file), world.deps())
+    except PipelineInputError:
+        assert strict is None or lenient is None, "a file holding a valid recipe was refused"
+        return
+    assert isinstance(report, BuildReport)
+    assert strict is not None or lenient is not None, "a file that is not a valid recipe was accepted"
+    assert report.recipe in [r for r in (strict, lenient) if r is not None]
+    assert report.recipe_origin is RecipeOrigin.FILE
+
+
+# --------------------------------------------------------------------------
+# write_prompt
+# --------------------------------------------------------------------------
+@SOME
+@given(description=st.text(max_size=300), name=safe_names, mode=st.sampled_from(BlenderMode))
+def test_property_write_prompt_any_description(kit, sketch_file, tmp_path, description, name, mode):
+    world = kit.World()
+    request = BuildRequest(
+        sketch=sketch_file, out_dir=fresh(tmp_path) / "question", description=description, name=name, blender=mode
+    )
+    report = write_prompt(request, world.deps())
+    assert isinstance(report, PromptReport)
+    assert world.names() == ["analyze", "build_prompt"]
+    assert world.call("build_prompt").args["description"] == description
+    kit.check_prompt_report(report, request, world)
+
+
+# --------------------------------------------------------------------------
+# main - never raises, never exits, returns 0, 1 or 2
+# --------------------------------------------------------------------------
+OPTIONS = [
+    "--sketch", "--desc", "--desc-file", "--out", "--name", "--model", "--model-name", "--model-url",
+    "--response", "--no-image", "--api-key-env", "--strict-model", "--recipe", "--height", "--work-size",
+    "--formats", "--blender", "--blender-path", "--help", "-h", "--version", "--", "-", "--sketch=", "--height=1e999",
+]
+COMMANDS = ["build", "prompt", "check", "Build", "", "help", "--help"]
+# values that never name a real drawing and never point outside the (temporary) current folder
+_relative_garbage = st.text(
+    alphabet=st.characters(blacklist_characters="\\/:\x00", blacklist_categories=("Cs",)), max_size=30
+)
+_values = st.one_of(
+    _relative_garbage,
+    st.sampled_from(["", " ", "0", "-1", "1e999", "nan", "inf", "9" * 400, "none", "file", "ollama", "openai",
+                     "auto", "off", "require", "glb", "glb,stl", "glb,,", ",", "x" * 5000, "\u30c9\u30e9\u30b4\u30f3",
+                     "no such file.png", "http://", "http://127.0.0.1:1", "piece", "..", "."]),
+    st.integers(-10**12, 10**12).map(str),
+    st.floats(allow_nan=True, allow_infinity=True).map(str),
+)
+
+
+def call_main(kit, argv):
+    run = kit.run_cli(argv)
+    assert run.error is None, f"main({argv!r}) raised {run.error!r}"
+    assert type(run.code) is int and run.code in (0, 1, 2), f"main({argv!r}) returned {run.code!r}"
+    assert TRACEBACK not in run.out and TRACEBACK not in run.err, f"main({argv!r}) printed a traceback"
+    return run
+
+
+@MANY
+@given(argv=st.lists(st.text(max_size=40), max_size=8))
+@example(argv=[])
+@example(argv=[""])
+@example(argv=["--"])
+@example(argv=["-"])
+@example(argv=["build", ""])
+@example(argv=["\x00"])
+@example(argv=["build", "--sketch", "\x00"])
+@example(argv=["x" * 100000])
+def test_property_main_any_list_of_strings_returns_0_1_or_2(kit, argv):
+    call_main(kit, argv)
+
+
+@MANY
+@given(
+    command=st.sampled_from(COMMANDS),
+    pieces=st.lists(st.one_of(st.sampled_from(OPTIONS), _values, st.tuples(st.sampled_from(OPTIONS), _values)), max_size=10),
+)
+def test_property_main_option_soup_returns_0_1_or_2(kit, command, pieces):
+    argv = [command] if command else []
+    for piece in pieces:
+        argv.extend(piece if isinstance(piece, tuple) else [piece])
+    call_main(kit, argv)
+
+
+@SOME
+@given(
+    command=st.sampled_from(["build", "prompt"]),
+    sketch=st.sampled_from(["missing", "folder", "words", "empty-file", "empty-text"]),
+    extras=st.lists(st.tuples(st.sampled_from(["--desc", "--name", "--out", "--work-size"]), _values), max_size=3),
+)
+def test_property_main_unusable_sketch_never_builds(kit, tmp_path, command, sketch, extras):
+    """Without a readable drawing nothing can be built: never 0, never a crash."""
+    case = fresh(tmp_path)
+    if sketch == "missing":
+        given_sketch = str(case / "no such drawing.png")
+    elif sketch == "folder":
+        given_sketch = str(case)
+    elif sketch == "words":
+        (case / "words.png").write_text("only words here\n" * 10, encoding="utf-8")
+        given_sketch = str(case / "words.png")
+    elif sketch == "empty-file":
+        (case / "empty.png").write_bytes(b"")
+        given_sketch = str(case / "empty.png")
+    else:
+        given_sketch = ""
+    argv = [command, "--sketch", given_sketch, "--out", str(case / "out")]
+    for option, value in extras:
+        argv += [option, value]
+    if command == "build":
+        argv += ["--blender", "off"]
+    run = call_main(kit, argv)
+    assert run.code != 0, f"main({argv!r}) reported success without a drawing"
+
+
+_harmless = st.one_of(
+    st.tuples(st.just("--desc"), st.text(max_size=60).filter(lambda s: not s.startswith("-"))),
+    st.tuples(st.just("--name"), st.one_of(safe_names, _relative_garbage.filter(lambda s: not s.startswith("-")))),
+    st.tuples(st.just("--height"), st.sampled_from(["5", "40", "62.5", "500", "4.9", "501", "0", "-3", "tall", "nan", "1e999"])),
+    st.tuples(st.just("--formats"), st.sampled_from(["glb", "stl", "glb,stl", "obj,ply", "glb,stl,ply,obj", "fbx", "", ",", "glb,"])),
+    st.tuples(st.just("--work-size"), st.sampled_from(["16", "24", "32", "15", "0", "-8", "abc", "513", "99999"])),
+    st.tuples(st.just("--model"), st.sampled_from(["none", "banana", ""])),
+    st.tuples(st.just("--no-image")),
+    st.tuples(st.just("--strict-model")),
+    st.tuples(st.just("--recipe"), st.just("no such recipe.json")),
+)
+
+
+@REAL_RUNS
+@given(extras=st.lists(_harmless, max_size=4))
+def test_property_main_real_sketch_with_any_options_returns_0_1_or_2(kit, sketch_file, tmp_path, extras):
+    """With a real drawing: every combination of option values either builds
+    the piece (0, and then the report is there) or is refused (1 or 2)."""
+    out = fresh(tmp_path) / "piece"
+    argv = ["build", "--sketch", str(sketch_file), "--work-size", "32"]
+    for extra in extras:
+        argv.extend(extra)
+    # last word wins: Blender stays off and the files stay in the temporary folder
+    argv += ["--out", str(out), "--blender", "off"]
+    run = call_main(kit, argv)
+    if run.code == 0:
+        report = kit.load_report(out)
+        assert report["blender_used"] is False
+        for key, path in report["files"].items():
+            assert Path(path).is_file(), key
+    else:
+        assert run.err.strip(), "a refused command must say why on standard error"

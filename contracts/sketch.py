@@ -848,6 +848,31 @@ class SketchAnalyzer(Protocol):
                     (it is less only through covering and rubbing out);
                   * the warning about an opening treated as closed appears
                     only when one of the pictures on its own gives it.
+                A rubber is read like any other picture: it rubs wherever its
+                picture has drawing, and that includes the paper its own
+                outline encloses - on white paper and on a see-through sheet
+                alike.  A spot rubbed out of the middle of a piece is a hole
+                (background), not a patch of paper colour.
+            A10 THE PIECE KEEPS ITS REGIONS.  An item must not change how the
+                piece itself is read: a cape behind a piece must not make the
+                piece's eyes disappear or turn a solid shape into an outline.
+                When the base keeps its own resolution (A8, first case):
+                  * every region of ``analyze(base, options)`` of which no
+                    pixel is covered or rubbed out by an extra is in the stack
+                    with exactly the same pixels (moved by the raster's
+                    offset), the same colour and the same ``kind``;
+                  * so for the base's regions the smallest size of G5 is
+                    counted against the base alone, and their kind (G7) is
+                    judged within the base alone - a region of another
+                    picture lying next to them changes neither.  Regions of
+                    extras are measured against the whole stack as before;
+                  * ids and their order (G3) are those of the stack, so they
+                    may differ from the base's own - ``base_ids`` (A4) says
+                    which is which;
+                  * when G6's limit of MAX_REGIONS would be passed, regions
+                    of extras are given up before regions of the base.
+                (When the stack had to be scaled down - A8, second case -
+                only A4 is promised.)
 
         Errors
             SketchInputError  everything ``analyze`` refuses, for ``base`` and

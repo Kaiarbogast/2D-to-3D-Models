@@ -14,6 +14,22 @@ WHERE THE IMPLEMENTATION LIVES
         from sketch2piece.sketch import analyze
         analysis = analyze("dragon.png")
 
+    The module only READS the drawing.  It never tidies it up, recolours it
+    or fills anything in: the piece should look like what the player drew.
+    That is also why the player's own picture is carried along next to the
+    region map (``SketchAnalysis.picture``), so the model can be coloured with
+    the real strokes instead of flattened colours.
+
+MORE THAN ONE DRAWING
+    A piece can pick up items during a game - armour, a weapon, a hat.  Each
+    item is one more drawing.  ``analyze_layers`` stacks such extra drawings
+    on the base drawing and reads the stack as one drawing, remembering for
+    every region which drawing it came from (``Region.layer``).
+
+WHERE THE IMPLEMENTATION LIVES (both functions)
+    ``from sketch2piece.sketch import analyze, analyze_layers`` - with exactly
+    the signatures of the two :class:`SketchAnalyzer` methods.
+
 PICTURE COORDINATES
     Column 0 is the left edge, row 0 is the TOP edge (normal image layout).
     ``labels[row, col]`` holds the region id of that pixel; 0 means background.
@@ -23,7 +39,7 @@ from __future__ import annotations
 
 import os
 from enum import Enum
-from typing import Iterable, Protocol, Sequence, Union, runtime_checkable
+from typing import Any, Iterable, Protocol, Sequence, Union, runtime_checkable
 
 import numpy as np
 from pydantic import Field, field_serializer, field_validator, model_validator
@@ -34,10 +50,13 @@ __all__ = [
     "MAX_REGIONS",
     "MIN_RASTER",
     "MAX_RASTER",
+    "MAX_PICTURE_SCALE",
+    "MAX_LAYERS",
     "RegionKind",
     "Region",
     "SketchAnalysis",
     "SketchOptions",
+    "SketchLayer",
     "SketchSource",
     "SketchAnalyzer",
     "SketchError",
@@ -52,6 +71,12 @@ MAX_REGIONS = 32
 MIN_RASTER = 8
 MAX_RASTER = 512
 """Allowed width/height (in pixels) of the working region map."""
+
+MAX_PICTURE_SCALE = 4
+"""Most picture pixels kept per working pixel (see ``SketchAnalysis.picture``)."""
+
+MAX_LAYERS = 12
+"""Most extra drawings (items) that can be stacked on a base drawing."""
 
 
 # --------------------------------------------------------------------------
@@ -78,7 +103,8 @@ class RegionKind(str, Enum):
     FILL = "fill"
     """A solid area of colour - the body of something."""
     OUTLINE = "outline"
-    """Thin dark strokes drawn around or across the fills (line art)."""
+    """Thin strokes drawn around or across the fills (line art), dark or
+    coloured."""
     DETAIL = "detail"
     """A small mark sitting completely inside one other region (eye, button)."""
 
@@ -86,8 +112,8 @@ class RegionKind(str, Enum):
 class Region(ContractModel):
     """One colour area of the drawing.
 
-    Everything except ``color`` and ``kind`` is *derived* from the label map
-    (and, for ``inside``, from which regions are outlines) by
+    Everything except ``color``, ``kind`` and ``layer`` is *derived* from the
+    label map (and, for ``inside``, from which regions are outlines) by
     :func:`derive_regions`; a SketchAnalysis refuses to exist if the numbers
     here disagree with its label map.
     """
@@ -125,12 +151,18 @@ class Region(ContractModel):
     of OUTLINE regions it belongs to.  If the paper is touched by the region or
     by any such group -> None.  Otherwise, if exactly one non-OUTLINE region
     other than itself was collected -> that region's id; else None."""
+    layer: int = Field(0, ge=0, le=MAX_LAYERS)
+    """Which drawing the area came from: 0 = the base drawing, k = the k-th
+    extra drawing given to ``analyze_layers`` (an item).  Like ``color`` and
+    ``kind`` it is not worked out from the label map.  Always 0 for a single
+    drawing."""
 
 
 def derive_regions(
     labels: object,
     colors: Sequence[RGB],
     kinds: Sequence[RegionKind] | None = None,
+    layers: Sequence[int] | None = None,
 ) -> tuple[Region, ...]:
     """Compute the canonical Region records for a label map.
 
@@ -141,6 +173,8 @@ def derive_regions(
         labels  2-D array of region ids, 0 = background, ids 1..N with no gaps
         colors  N colours, ``colors[i]`` belongs to region id ``i + 1``
         kinds   N kinds, or None meaning "all FILL"
+        layers  N whole numbers 0..MAX_LAYERS saying which drawing each region
+                came from, or None meaning "all 0" (a single drawing)
 
     Output
         N Region records ordered by id.
@@ -151,6 +185,8 @@ def derive_regions(
         * an id between 1 and N never appears (gap)
         * ``colors`` / ``kinds`` do not have exactly N entries
         * an entry of ``kinds`` is not a RegionKind (or its text value)
+        * ``layers`` does not have exactly N entries, or an entry is not a
+          whole number 0..MAX_LAYERS
     """
     lab = as_array(labels, dtype=np.uint8, shape=(None, None), name="labels")
     n = int(lab.max()) if lab.size else 0
@@ -167,6 +203,19 @@ def derive_regions(
         raise ValueError("kinds: every entry must be 'fill', 'outline' or 'detail'") from None
     if len(kind_list) != n:
         raise ValueError(f"kinds: expected {n} entries (one per region), got {len(kind_list)}")
+    if layers is None:
+        layer_list = [0] * n
+    else:
+        try:
+            raw_layers = list(layers)
+        except TypeError:
+            raise ValueError("layers: expected a list of whole numbers, one per region") from None
+        if len(raw_layers) != n:
+            raise ValueError(f"layers: expected {n} entries (one per region), got {len(raw_layers)}")
+        for value in raw_layers:
+            if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or not 0 <= int(value) <= MAX_LAYERS:
+                raise ValueError(f"layers: every entry must be a whole number 0..{MAX_LAYERS}")
+        layer_list = [int(value) for value in raw_layers]
     counts = np.bincount(lab.ravel(), minlength=n + 1)
     if (counts[1:] == 0).any():
         missing = [i for i in range(1, n + 1) if counts[i] == 0]
@@ -245,6 +294,7 @@ def derive_regions(
                 touches_background=touches[i],
                 enclosed_by=enclosed,
                 inside=inside[i],
+                layer=layer_list[i - 1],
             )
         )
     return tuple(out)
@@ -259,9 +309,18 @@ class SketchAnalysis(ContractModel):
           appears in ``labels``
         * each Region's derived numbers equal ``derive_regions(labels, ...)``
         * at least one region has kind FILL
+        * ``picture`` is None, or uint8 with shape (height * s, width * s, 3)
+          for one whole number s from 1 to MAX_PICTURE_SCALE
+        * ``layer_boxes`` is empty or every region's ``layer`` is one of its
+          positions; every box lies inside the raster
+        * ``base_ids`` names only regions that exist and have ``layer`` 0
 
     Build one from scratch with :meth:`from_labels` - it fills in all derived
     numbers for you.
+
+    JSON: ``picture`` is left out when the analysis is written as JSON or as
+    a dict (it is large, and it is the player's drawing); reading such JSON
+    back gives an analysis whose ``picture`` is None.
     """
 
     width: int = Field(ge=MIN_RASTER, le=MAX_RASTER)
@@ -271,11 +330,39 @@ class SketchAnalysis(ContractModel):
     background_color: RGB = (255, 255, 255)
     warnings: tuple[str, ...] = ()
     """Plain-language notes about anything unusual in the picture."""
+    picture: np.ndarray | None = Field(None, exclude=True, repr=False)
+    """THE PLAYER'S OWN PICTURE, lined up with the region map: RGB, uint8,
+    shape (height * s, width * s, 3).  The block of s x s picture pixels
+    starting at ``picture[row * s, col * s]`` is what the player drew at
+    ``labels[row, col]``.  The shape builder colours the front of the model
+    with it, so the piece shows the real strokes.  None when it was not kept
+    (``SketchOptions.keep_picture`` False) or the analysis was made by hand
+    without one."""
+    layer_boxes: tuple[tuple[int, int, int, int] | None, ...] = Field((), max_length=MAX_LAYERS + 1)
+    """Only from ``analyze_layers``: for the base drawing (position 0) and each
+    extra drawing (position k), the box (col_min, row_min, col_max, row_max)
+    of everything that drawing put on the raster - or None if it put nothing
+    there.  Empty for a single drawing."""
+    base_ids: tuple[int | None, ...] = Field((), max_length=MAX_REGIONS)
+    """Only from ``analyze_layers``: how the regions of the base drawing READ
+    ON ITS OWN are numbered here.  Entry ``i`` belongs to region id ``i + 1``
+    of ``analyze(base, options)``: the id of the region of this analysis that
+    carries on that region, or None when nothing of it is left (covered or
+    rubbed out).  With this a recipe written for the base drawing can be
+    carried over to the piece with its items on.  Empty for a single
+    drawing."""
 
     @field_validator("labels", mode="before")
     @classmethod
     def _coerce_labels(cls, value: object) -> np.ndarray:
         return as_array(value, dtype=np.uint8, shape=(None, None), name="labels")
+
+    @field_validator("picture", mode="before")
+    @classmethod
+    def _coerce_picture(cls, value: object) -> np.ndarray | None:
+        if value is None:
+            return None
+        return as_array(value, dtype=np.uint8, shape=(None, None, 3), name="picture")
 
     @field_serializer("labels", when_used="json")
     def _labels_to_json(self, value: np.ndarray) -> list[list[int]]:
@@ -288,7 +375,10 @@ class SketchAnalysis(ContractModel):
                 f"labels has shape {self.labels.shape}, expected (height, width) = ({self.height}, {self.width})"
             )
         expected = derive_regions(
-            self.labels, [r.color for r in self.regions], [r.kind for r in self.regions]
+            self.labels,
+            [r.color for r in self.regions],
+            [r.kind for r in self.regions],
+            [r.layer for r in self.regions],
         )
         for got, want in zip(self.regions, expected):
             same = (
@@ -309,6 +399,33 @@ class SketchAnalysis(ContractModel):
                 )
         if not any(r.kind is RegionKind.FILL for r in self.regions):
             raise ValueError("at least one region must have kind 'fill'")
+        if self.picture is not None:
+            ph, pw = self.picture.shape[0], self.picture.shape[1]
+            scale = ph // self.height if self.height else 0
+            if not (1 <= scale <= MAX_PICTURE_SCALE and ph == self.height * scale and pw == self.width * scale):
+                raise ValueError(
+                    f"picture has shape {self.picture.shape}; it must be (height * s, width * s, 3) "
+                    f"for a whole number s from 1 to {MAX_PICTURE_SCALE} (height {self.height}, width {self.width})"
+                )
+        if self.layer_boxes:
+            for r in self.regions:
+                if r.layer >= len(self.layer_boxes):
+                    raise ValueError(
+                        f"region {r.id} has layer {r.layer} but layer_boxes has only {len(self.layer_boxes)} entries"
+                    )
+            for position, box in enumerate(self.layer_boxes):
+                if box is None:
+                    continue
+                c0, r0, c1, r1 = box
+                if not (0 <= c0 <= c1 < self.width and 0 <= r0 <= r1 < self.height):
+                    raise ValueError(f"layer_boxes[{position}] = {box} does not lie inside the raster")
+        for position, rid in enumerate(self.base_ids):
+            if rid is None:
+                continue
+            if not 1 <= rid <= len(self.regions):
+                raise ValueError(f"base_ids[{position}] = {rid} is not a region of this analysis")
+            if self.regions[rid - 1].layer != 0:
+                raise ValueError(f"base_ids[{position}] = {rid} is a region of an extra drawing, not of the base")
         return self
 
     # ---- convenience -----------------------------------------------------
@@ -320,14 +437,22 @@ class SketchAnalysis(ContractModel):
         kinds: Sequence[RegionKind] | None = None,
         background_color: RGB = (255, 255, 255),
         warnings: Iterable[str] = (),
+        layers: Sequence[int] | None = None,
+        picture: object = None,
+        layer_boxes: Sequence[tuple[int, int, int, int] | None] = (),
+        base_ids: Sequence[int | None] = (),
     ) -> "SketchAnalysis":
         """Build an analysis from a label map, computing every derived number.
+
+        ``layers``, ``picture``, ``layer_boxes`` and ``base_ids`` are optional
+        and mean what the fields of the same names mean (``layers`` gives each
+        region's ``layer``).
 
         Raises ``ValueError`` (pydantic's ValidationError is a ValueError) for
         any input that would break the invariants above.
         """
         lab = as_array(labels, dtype=np.uint8, shape=(None, None), name="labels")
-        regions = derive_regions(lab, colors, kinds)
+        regions = derive_regions(lab, colors, kinds, layers)
         return cls(
             width=lab.shape[1],
             height=lab.shape[0],
@@ -335,6 +460,9 @@ class SketchAnalysis(ContractModel):
             regions=regions,
             background_color=background_color,
             warnings=tuple(warnings),
+            picture=picture,
+            layer_boxes=tuple(layer_boxes),
+            base_ids=tuple(base_ids),
         )
 
     def region(self, region_id: int) -> Region:
@@ -368,6 +496,39 @@ class SketchAnalysis(ContractModel):
         union = int(np.logical_or(crop, mirrored).sum())
         return float(np.logical_and(crop, mirrored).sum() / union) if union else 0.0
 
+    @property
+    def row_solidity(self) -> float:
+        """How solid the silhouette is from side to side, 0..1.
+
+        Of the rows of the silhouette's bounding box, the share in which the
+        drawing is ONE unbroken run of pixels (no paper between its leftmost
+        and rightmost drawn pixel).  A filled bottle scores 1.0; a figure
+        with arms held away from the body, or a ring, scores low.
+        """
+        c0, r0, c1, r1 = self.silhouette_bbox
+        crop = self.labels[r0 : r1 + 1, c0 : c1 + 1] > 0
+        count = crop.sum(axis=1)
+        first = crop.argmax(axis=1)
+        last = crop.shape[1] - 1 - crop[:, ::-1].argmax(axis=1)
+        solid = (count > 0) & (count == last - first + 1)
+        return float(solid.mean()) if solid.size else 0.0
+
+    @property
+    def picture_scale(self) -> int | None:
+        """Picture pixels per working pixel (1..MAX_PICTURE_SCALE); None when
+        there is no picture."""
+        return None if self.picture is None else int(self.picture.shape[0] // self.height)
+
+    @property
+    def base_box(self) -> tuple[int, int, int, int]:
+        """(col_min, row_min, col_max, row_max) of the BASE drawing: the piece
+        itself, without its items.  For a single drawing this is simply
+        ``silhouette_bbox``; after ``analyze_layers`` it is ``layer_boxes[0]``
+        (or ``silhouette_bbox`` if the base put nothing on the raster)."""
+        if self.layer_boxes and self.layer_boxes[0] is not None:
+            return self.layer_boxes[0]
+        return self.silhouette_bbox
+
 
 class SketchOptions(ContractModel):
     """Knobs for reading the drawing.  The defaults suit a small rough sketch."""
@@ -391,6 +552,56 @@ class SketchOptions(ContractModel):
     close_gaps_px: int = Field(2, ge=0, le=8)
     """Gaps in an outline up to about twice this many working pixels are
     bridged, so a not-quite-closed outline still counts as a closed shape."""
+    gap_ratio: float = Field(0.25, ge=0.0, le=0.5)
+    """How wide an opening in an outline may be and still count as closed,
+    as a share of the size of the area it would close off (rule G13).  Quick
+    finger drawings rarely close their outlines; without this an unclosed
+    head is built as a wire loop instead of a solid head.  0 = never close an
+    opening this way."""
+    keep_picture: bool = True
+    """Carry the player's own picture along with the region map (rule G12),
+    so the model can be coloured with the drawing itself.  False = region
+    colours only."""
+
+
+class SketchLayer(ContractModel):
+    """One extra drawing to stack on the base drawing (an item), and where it
+    goes.  Used by ``analyze_layers``.
+
+    THE CANVAS is the base picture's own pixel frame, W wide and H high.  An
+    extra drawing is
+      1. mirrored left-to-right if ``flip``;
+      2. resized so that its picture frame is ``scale * H`` high, keeping its
+         proportions;
+      3. turned by ``rotate_deg`` degrees clockwise about the centre of its
+         frame;
+      4. put down with the centre of its frame at ``(x * W, y * H)``.
+    With the defaults, a drawing made on a canvas of the same shape as the
+    base lands exactly where it was drawn.  Whatever ends up outside the
+    canvas is kept, not cut off.
+    """
+
+    source: Any
+    """The picture - anything :data:`SketchSource` allows.  It is checked by
+    ``analyze_layers``, not here."""
+    under: bool = False
+    """True = stacked BELOW the base drawing (a cape, wings on the back): only
+    what sticks out from behind the base is seen.  False = on top of it."""
+    erase: bool = False
+    """True = this drawing is a rubber, not ink: wherever it has drawing,
+    whatever lies below it in the stack is removed (a bite out of the piece, a
+    lost arm).  It adds nothing of its own."""
+    x: float = Field(0.5, ge=-1.0, le=2.0)
+    """Where the centre of the drawing's frame goes, left to right: 0 = the
+    canvas's left edge, 1 = its right edge."""
+    y: float = Field(0.5, ge=-1.0, le=2.0)
+    """The same top to bottom: 0 = the canvas's top edge, 1 = its bottom."""
+    scale: float = Field(1.0, ge=0.05, le=4.0)
+    """Height of the drawing's frame as a share of the canvas height."""
+    rotate_deg: float = Field(0.0, ge=-360.0, le=360.0)
+    """Clockwise turn in degrees."""
+    flip: bool = False
+    """Mirror the drawing left-to-right first."""
 
 
 SketchSource = Union[str, os.PathLike, bytes, bytearray, np.ndarray]
@@ -427,10 +638,18 @@ class SketchAnalyzer(Protocol):
                 ``max(4, min_region_fraction * silhouette_area_px)`` pixels.
             G6  There are at most MAX_REGIONS regions and at least one is FILL.
             G7  ``kind`` follows these rules, applied in this order:
-                OUTLINE = dark, thin, stroke-like line art - a stroke is at
-                least three times longer (along its bounding box) than it is
-                thick, at any size, so the small ring around an eye is an
-                outline too, while a round pupil is not;
+                OUTLINE = thin, stroke-like line art.  A stroke is at least
+                three times longer (along its bounding box) than it is thick,
+                at any size, so the small ring around an eye is an outline
+                too, while a round pupil is not.  A DARK stroke is always an
+                outline.  A stroke of any OTHER colour is an outline when it
+                is drawn around or across something - when at least a third
+                of its edge lies against other regions rather than against
+                paper (count the pixel sides where the region meets something
+                else; the share of them that meet another region) - so a
+                brown line drawn round a green tree top is an outline, while
+                a coloured line standing on its own (a snake drawn as one
+                green stroke, a sword blade) is a solid shape;
                 DETAIL = not an outline, ``inside`` is set (it lies within one
                 other region, looking through outline strokes) and it covers
                 less than 15 % of the drawing;
@@ -446,11 +665,46 @@ class SketchAnalyzer(Protocol):
                 drawing has real see-through holes larger than
                 ``close_gaps_px`` allows to be bridged.
             G11 ``background_color`` is the paper colour that was used.
+            G12 THE PLAYER'S OWN PICTURE.  With ``options.keep_picture`` (the
+                default) ``picture`` holds the drawing itself: the same crop
+                that became the region map, resized to exactly ``s`` picture
+                pixels per working pixel.  ``s`` is the smallest whole number
+                from 1 to MAX_PICTURE_SCALE that does not shrink the original
+                (MAX_PICTURE_SCALE if even that shrinks it): 1 for an
+                original whose drawing is no bigger than the raster,
+                MAX_PICTURE_SCALE for one whose drawing is at least
+                ``MAX_PICTURE_SCALE * work_size`` pixels across.  Nothing
+                else is done to it - colours are not reduced, cleaned,
+                smoothed or changed - so wherever the original shows one flat
+                colour the picture shows that same colour (each channel
+                within 3) at every spot at least two working pixels away from
+                the edge of that colour.  Transparent parts show the paper
+                colour.  With ``keep_picture`` False, ``picture`` is None and
+                everything else is exactly the same.
+            G13 NEARLY CLOSED OUTLINES ENCLOSE.  Players rarely close their
+                outlines exactly.  An area of paper that the drawing ALMOST
+                surrounds counts as enclosed, just as if the outline had been
+                closed: it becomes a region of the paper's colour and the
+                drawing is solid there.  "Almost" is judged against the area
+                itself.  With D = the diameter of the largest circle that
+                fits inside the area, and g = the width of the opening
+                through which it reaches the rest of the paper: the area is
+                enclosed when ``g <= 0.8 * gap_ratio * D`` and stays open
+                (background) when ``g >= 3 * gap_ratio * D``; in between
+                either may happen.  (Promised for areas with D of at least 12
+                working pixels.)  NO INK IS ADDED: the opening is not drawn
+                shut - no region of the strokes grows across it, the
+                enclosed region simply ends there - and ``picture`` (G12)
+                stays as the player drew it.  A warning says that an opening
+                in an outline was treated as closed.  ``gap_ratio`` 0
+                switches this off; ``close_gaps_px`` bridges hairline breaks
+                of a few pixels as before.
 
         Warnings (in ``SketchAnalysis.warnings``, never raised)
             * no background could be found, the whole picture was used
             * the picture was very small and has been enlarged
             * several colours were merged because of ``max_colors``
+            * an opening in an outline was treated as closed (G13)
 
         Errors
             SketchInputError  source is None, an unsupported type, an empty
@@ -465,6 +719,82 @@ class SketchAnalyzer(Protocol):
                               the original picture.
 
         Nothing else may escape.  The source is never modified and nothing is
+        written to disk.
+        """
+        ...
+
+    def analyze_layers(
+        self,
+        base: SketchSource,
+        extras: Sequence[SketchLayer] = (),
+        options: SketchOptions | None = None,
+    ) -> SketchAnalysis:
+        """Read a base drawing with extra drawings (items) stacked on it.
+
+        Inputs
+            base     the piece's own drawing (see :data:`SketchSource`)
+            extras   SketchLayer objects, at most MAX_LAYERS; a list or a
+                     tuple; empty is allowed
+            options  a SketchOptions, or None for the defaults
+
+        What happens
+            Every picture is first read on its own, the way ``analyze`` reads
+            one: its own paper is found (G9, G10, G11, G13), so each picture
+            knows which of its pixels are drawing.  The extras are placed on
+            the base's canvas (see :class:`SketchLayer`) and the pictures are
+            stacked: first the extras marked ``under``, in the order given,
+            then the base, then the other extras in the order given - a later
+            one lies on top.  Where an upper picture has drawing it covers
+            what is below.  An ``erase`` extra instead removes whatever lies
+            below it wherever it has drawing (that spot becomes paper) and
+            shows nothing itself.  The stack is then analysed as ONE drawing.
+
+        Output - a SketchAnalysis that keeps G1-G13 (reading "the drawing" as
+        the whole stack) and also:
+            A1  NO EXTRAS, NO DIFFERENCE.  With ``extras`` empty the result is
+                that of ``analyze(base, options)`` - the same label map,
+                regions, colours, picture and warnings - with the two
+                bookkeeping fields filled in: ``layer_boxes`` has its one
+                entry (A3) and ``base_ids`` lists every region as itself.
+            A2  ONE DRAWING PER REGION.  No region mixes pixels of different
+                pictures.  ``region.layer`` is 0 for the base and k for
+                ``extras[k - 1]``; touching areas of the same colour that
+                come from different pictures are different regions.  An
+                ``erase`` extra has no regions.
+            A3  ``layer_boxes`` has ``1 + len(extras)`` entries: for the base
+                and for each extra, the box in working pixels of everything
+                that picture drew - before covering and rubbing out, cut to
+                the raster - or None when it drew nothing there.
+            A4  ``base_ids`` has one entry per region of
+                ``analyze(base, options)``, in id order: the id, in THIS
+                analysis, of the layer-0 region that holds most of what is
+                still visible of that region - or None when (almost) nothing
+                of it is left.  Promised: a region that no extra touches or
+                comes near keeps a successor of the same colour and (within a
+                few per cent) the same share of the base drawing; a region
+                that is completely covered or rubbed out gets None.
+            A5  ``picture`` (with ``keep_picture``) shows the stack as the
+                player would see it: each picture's own pixels where it is on
+                top, the base's paper colour everywhere else.
+                ``background_color`` is the base's paper colour.
+            A6  AN EXTRA WITH NOTHING TO SHOW is not an error.  A blank
+                picture, one placed off the canvas, or one completely covered
+                gives a warning that names its position in ``extras``
+                (counting from 1), and the rest is built normally.
+            A7  Same inputs give the identical result.
+
+        Errors
+            SketchInputError  everything ``analyze`` refuses, for ``base`` and
+                              ``options``; ``extras`` is not a list or tuple,
+                              has more than MAX_LAYERS entries, or holds
+                              something that is not a SketchLayer; an extra's
+                              ``source`` is not a usable picture (the message
+                              says which extra, counting from 1).
+            SketchEmptyError  the base picture is blank (as in ``analyze``),
+                              or nothing is left of the whole stack after
+                              rubbing out.
+
+        Nothing else may escape.  No source is modified and nothing is
         written to disk.
         """
         ...

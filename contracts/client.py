@@ -12,6 +12,13 @@ WHAT THE MODULE DOES (plain language)
         piece = s2p.build("dragon.png", "a green dragon with red wings")
         s2p.download(piece["id"], "assets/dragon", keys=["glb", "sprites", "sprites_meta"])
 
+        # later in the game: the dragon picks up a sword, then loses it again
+        piece = s2p.add_item(piece["id"], "sword.png", "sword",
+                             placement="beside", x=0.85, y=0.45, scale=0.5)
+        s2p.download(piece["id"], "assets/dragon", keys=["glb", "sprites", "sprites_meta"])
+        piece = s2p.change_item(piece["id"], "sword", rotate_deg=30)
+        piece = s2p.remove_item(piece["id"], "sword")
+
     It is ONE file that needs nothing but Python itself - no NumPy, no Pillow,
     no pydantic, and nothing else from this project.  It can therefore also be
     copied on its own into another application (for example as
@@ -139,8 +146,13 @@ class PieceClient(Protocol):
             followed.
         K5  An error answer from the server (status 400 or above, with the
             server's error document) raises ServerRefusedError carrying the
-            status, kind and message.  Status 401 means the password is
-            missing or wrong; 503 that the server is busy.
+            status, kind and message.  Kind and message are passed on exactly
+            as the server gave them - also when they are odd or empty; the
+            client never swaps in wording of its own.  The one exception is
+            K2, which comes first: if the password's text occurs in them it
+            is blotted out.  The same holds for PieceFailedError.  Status 401
+            means the password is missing or wrong; 503 that the server is
+            busy.
         K6  No connection, a timeout, an answer that is not what the server
             contract describes (not JSON where JSON is due, a missing field),
             or an answer larger than MAX_DOWNLOAD_BYTES raises
@@ -281,6 +293,104 @@ class PieceClient(Protocol):
         """Remove a finished piece from the server.  Returns None.
 
         Errors: ServerRefusedError (404 unknown, 409 still being built).
+        """
+        ...
+
+    # ------------------------------------------------------------------
+    # Items: what a piece wears (contracts/items.py, server rules S19-S23)
+    #
+    #   K11 Each of the three methods below sends exactly ONE request, with
+    #       only the fields that were given, and returns the piece's new
+    #       document when the server has rebuilt the piece: status "done",
+    #       ``revision`` one higher, ``items`` updated.  The addresses in
+    #       ``files`` are the same as before but their content is new, so
+    #       fetch or download them again.
+    #   K12 When a change is refused or fails, the piece on the server is
+    #       exactly as it was, and ServerRefusedError says why:
+    #         404  no such piece, or no such item on it
+    #         409  kind 'ItemExists' (the id is taken), 'TooManyItems',
+    #              'Busy' (another change of this piece is still running -
+    #              try again), 'NotReady' (the piece is not finished),
+    #              'NotChangeable' (the server no longer has its drawings)
+    #         422  the piece could not be rebuilt with this change, for
+    #              example because the picture is not a readable picture
+    #              (``kind`` is the server's error name)
+    #         503  the server is busy
+    #       Wrong arguments raise ClientInputError before anything is sent:
+    #       a ``piece_id`` that is not a piece id; an ``item_id`` that is
+    #       not 1-40 letters, digits, '-' or '_' starting with a letter or
+    #       digit; a drawing that is neither a path nor bytes, does not
+    #       exist, cannot be read or is empty; a setting of the wrong type.
+    # ------------------------------------------------------------------
+    def add_item(
+        self,
+        piece_id: str,
+        drawing: SketchInput,
+        item_id: str | None = None,
+        *,
+        placement: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        scale: float | None = None,
+        rotate_deg: float | None = None,
+        flip: bool | None = None,
+        thickness: str | None = None,
+        hidden: bool | None = None,
+    ) -> dict:
+        """Put an item on a finished piece (``POST /api/pieces/<id>/items``).
+
+        Inputs
+            drawing    the item's picture: a file's path, or its bytes
+            item_id    the item's name within the piece; None = the drawing's
+                       file name without ending, with every character that is
+                       not a letter, digit, '-' or '_' replaced by '_' and
+                       cut to 40 characters ("item" for bytes or when nothing
+                       usable is left)
+            placement  how it is worn: "front" (the server's default),
+                       "beside", "behind", "painted" or "erase"
+            x, y       where the centre of the drawing goes on the piece's
+                       canvas: 0-1 from left to right and from top to bottom
+            scale      height of the drawing as a share of the canvas height
+            rotate_deg clockwise turn in degrees
+            flip       mirror the drawing left-to-right
+            thickness  "flat", "thin", "normal" or "round"
+            hidden     True = keep it with the piece but build without it
+            Settings left at None are not sent; the server then uses its
+            defaults (drawn where it was drawn, worn in front).
+
+        Output - the piece's new document (K11).  Errors - K12.
+        """
+        ...
+
+    def change_item(
+        self,
+        piece_id: str,
+        item_id: str,
+        *,
+        drawing: SketchInput | None = None,
+        placement: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        scale: float | None = None,
+        rotate_deg: float | None = None,
+        flip: bool | None = None,
+        thickness: str | None = None,
+        hidden: bool | None = None,
+    ) -> dict:
+        """Change how an item is worn, or its drawing
+        (``PATCH /api/pieces/<id>/items/<item id>``).
+
+        Only what is given changes; everything else stays.  Giving nothing
+        at all raises ClientInputError.
+
+        Output - the piece's new document (K11).  Errors - K12.
+        """
+        ...
+
+    def remove_item(self, piece_id: str, item_id: str) -> dict:
+        """Take an item off (``DELETE /api/pieces/<id>/items/<item id>``).
+
+        Output - the piece's new document (K11).  Errors - K12.
         """
         ...
 

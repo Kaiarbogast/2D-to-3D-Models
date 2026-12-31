@@ -187,6 +187,10 @@ class Tuning(ContractModel):
     paint_outlines: bool = True
     """False = outline strokes are not painted on; the neighbouring fill
     colour is used instead."""
+    flat_colors: bool = False
+    """False (the default) = the front of the model shows the player's own
+    picture, stroke for stroke (contracts/shape.py, G14).  True = colour the
+    model with the flattened region colours only, as earlier versions did."""
     mesh_step: int = Field(2, ge=1, le=8)
     """How coarse the surface may be: the spacing of the building grid in
     working pixels of the drawing.  1 = finest surface and by far the most

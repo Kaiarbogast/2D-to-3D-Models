@@ -14,6 +14,15 @@ WHAT THE MODULE DOES (plain language)
     from the baseline recipe and only takes over the bits of the model's
     answer that make sense, so the tool ALWAYS ends up with a usable recipe.
 
+    The piece must stay what the player drew.  The recipe only decides how
+    DEEP things are; this module therefore refuses the two answers that would
+    wreck a drawing - spinning a drawing that is not round (B9, R9) and
+    taking the main body away (R6) - whoever gives them.
+
+    For very small or slow models there is a SHORT form of the question
+    (``Questions.BASIC``): three multiple-choice answers instead of a region
+    by region description.
+
     "Model-agnostic" means: nothing here knows about any particular model.
     A model is just "something that takes a prompt and returns text"
     (:class:`ModelBackend`).  Two wire formats are built in - Ollama's and the
@@ -52,6 +61,9 @@ __all__ = [
     "MAX_DESCRIPTION_CHARS",
     "MAX_RESPONSE_CHARS",
     "MAX_PROMPT_CHARS",
+    "BASIC_PROMPT_CHARS",
+    "SPIN_MIN_SYMMETRY",
+    "SPIN_MIN_SOLIDITY",
     "DEFAULT_OLLAMA_URL",
     "DEFAULT_OPENAI_URL",
     "MODEL_UNAVAILABLE_PREFIX",
@@ -70,6 +82,7 @@ __all__ = [
     "BACK_SYNONYMS",
     "BackendKind",
     "FailureMode",
+    "Questions",
     "RecipeSource",
     "ModelConfig",
     "PromptBundle",
@@ -88,6 +101,14 @@ MAX_RESPONSE_CHARS = 200_000
 MAX_PROMPT_CHARS = 8000
 """Upper bound on len(system) + len(user) for any valid input, so the prompt
 fits the small context window of a small model."""
+BASIC_PROMPT_CHARS = 1500
+"""Upper bound on len(system) + len(user) for the short question
+(``Questions.BASIC``), not counting the description itself."""
+
+SPIN_MIN_SYMMETRY = 0.85
+SPIN_MIN_SOLIDITY = 0.85
+"""A drawing can be spun (style PAWN) only when ``analysis.symmetry`` and
+``analysis.row_solidity`` both reach these values - see rule B9."""
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_OPENAI_URL = "http://localhost:8080"
@@ -192,6 +213,17 @@ class FailureMode(str, Enum):
     """If the model cannot be reached, stop with ModelUnavailableError."""
 
 
+class Questions(str, Enum):
+    """How much the model is asked."""
+
+    FULL = "full"
+    """Everything: subject, style, thickness, base, back and the parts,
+    region by region.  Best results from a model that can follow it."""
+    BASIC = "basic"
+    """Only style, thickness and base - three multiple-choice answers and a
+    short prompt.  Much faster, and reliable even with a very small model."""
+
+
 class RecipeSource(str, Enum):
     MODEL = "model"
     """At least one field of the recipe came from the model's reply."""
@@ -221,6 +253,8 @@ class ModelConfig(ContractModel):
     """OLLAMA only: let a "thinking" model reason before it answers.  Slower
     (often several times), sometimes better.  Whatever it thinks is thrown
     away; only the answer is read.  Ignored by the other kinds."""
+    questions: Questions = Questions.FULL
+    """How much the model is asked (see :class:`Questions`)."""
     timeout_s: float = Field(180.0, gt=0.0, le=3600.0)
     api_key_env: str | None = None
     """OPENAI only: NAME of an environment variable holding an access token,
@@ -301,7 +335,11 @@ class Interpreter(Protocol):
 
     # ------------------------------------------------------------------
     def build_prompt(
-        self, description: str, analysis: SketchAnalysis, include_image: bool = True
+        self,
+        description: str,
+        analysis: SketchAnalysis,
+        include_image: bool = True,
+        questions: Questions = Questions.FULL,
     ) -> PromptBundle:
         """Write the question for the model.
 
@@ -312,8 +350,10 @@ class Interpreter(Protocol):
                            to MAX_DESCRIPTION_CHARS.
             analysis       the region map
             include_image  whether to attach the region-map picture
+            questions      FULL or BASIC (the enum member or its text value)
 
-        Output - a PromptBundle where
+        Output - a PromptBundle where (P1-P3 as written are for FULL; P6 says
+        what changes for BASIC)
             P1  ``len(system) + len(user) <= MAX_PROMPT_CHARS``.
             P2  ``user`` contains the cleaned description word for word, and
                 one line per region that starts with ``"<id>: "`` followed by
@@ -337,10 +377,23 @@ class Interpreter(Protocol):
             P4  ``image_png`` is PNG data (longer side at most 512 px) when
                 ``include_image`` is True, otherwise None.
             P5  Same inputs give the identical bundle.
+            P6  THE SHORT QUESTION.  With ``questions`` BASIC:
+                  * ``json_schema`` has exactly the properties style,
+                    thickness and base (enums as in P3) and lists all three
+                    as required;
+                  * ``user`` contains the cleaned description word for word
+                    and NO line per region (no line starts with a region id
+                    and a colon); it may say in a sentence or two what the
+                    drawing is like as a whole (tall or wide, symmetric or
+                    not, its main colours);
+                  * ``len(system) + len(user)`` is at most BASIC_PROMPT_CHARS
+                    plus the length of the cleaned description;
+                  * P4 and P5 hold unchanged.
 
         Errors
             InterpretInputError  description is not a str, analysis is not a
-                                 SketchAnalysis, include_image is not a bool.
+                                 SketchAnalysis, include_image is not a bool,
+                                 questions is not FULL or BASIC.
         """
         ...
 
@@ -352,7 +405,8 @@ class Interpreter(Protocol):
         optionally with a plural "s" ("Pawns" counts as "pawn").  A phrase
         appears when its words occur in that order separated by blanks.
 
-            B1  any PAWN_WORDS appears  -> style PAWN,  thickness ROUND,
+            B1  any PAWN_WORDS appears, and the drawing can be spun (B9)
+                                        -> style PAWN,  thickness ROUND,
                                            base NONE,   back MIRROR
             B2  else any TOKEN_WORDS    -> style TOKEN, thickness FLAT,
                                            base NONE,   back MIRROR
@@ -367,9 +421,17 @@ class Interpreter(Protocol):
             B7  it MAY add parts from colour hints ("red wings" -> the red
                 regions become a thin part behind the body).  Whatever it adds
                 refers only to region ids that exist, never claims a region
-                twice, never claims an OUTLINE region, and never claims every
-                FILL region.
+                twice, never claims an OUTLINE region, never claims every
+                FILL region, and never claims the main body (R6).
             B8  ``tuning`` is left at its defaults; same inputs, same recipe.
+            B9  CAN IT BE SPUN?  Spinning a drawing round its centre line
+                keeps its look only when the drawing is close to mirror
+                symmetric and solid from side to side:
+                ``analysis.symmetry >= SPIN_MIN_SYMMETRY`` and
+                ``analysis.row_solidity >= SPIN_MIN_SOLIDITY``.  Any other
+                drawing would lose the shape the player drew (a crown turns
+                into a drum), so for it the PAWN_WORDS count as if they were
+                not in the description and B2 / B3 decide.
 
         Errors
             InterpretInputError  description is not a str or analysis is not a
@@ -419,6 +481,13 @@ class Interpreter(Protocol):
                     missing or empty -> "part".
                   * ``thickness``: optional Thickness word; unusable -> None.
                   * ``layer``: optional Layer word; unusable -> MIDDLE.
+                THE MAIN BODY STAYS.  The main body is the largest FILL
+                region of the base drawing: the lowest id whose kind is FILL
+                and whose ``layer`` is 0.  It may be listed in a PAINT part
+                only; in an item with any other build that id is dropped.
+                Ids of regions with ``layer`` above 0 (items stacked on the
+                piece) are dropped as well: items are placed by the game, not
+                by the model.
                 Every drop or repair adds a warning.  At most MAX_REGIONS
                 parts are kept.
             R7  THE RESULT.  ``source`` is MODEL when ``used_fields`` is not
@@ -426,6 +495,11 @@ class Interpreter(Protocol):
                 MAX_RESPONSE_CHARS.  The recipe is valid, refers only to
                 region ids that exist, and its ``tuning`` is the default.
             R8  Same inputs, same result.
+            R9  NOT EVERYTHING CAN BE SPUN.  A reply's ``style`` PAWN is
+                usable only when the drawing can be spun (B9).  Otherwise the
+                baseline's style stays, ``style`` is not listed in
+                ``used_fields``, and a warning says that the drawing is not
+                symmetric enough to be spun.
 
         Errors
             InterpretInputError  text or description is not a str, or analysis
@@ -487,6 +561,11 @@ class Interpreter(Protocol):
                 handled by ``parse_response`` (R1).
             I9  Access tokens are never written into results, warnings or
                 error messages.
+            I10 THE QUESTION ASKED is ``build_prompt(description, analysis,
+                include_image, questions)`` with the config's ``send_image``
+                and ``questions`` - for a custom backend, with the picture and
+                FULL.  The reply is read by ``parse_response`` in the same way
+                whichever question was asked.
 
         Errors
             InterpretInputError    description not a str, analysis not a

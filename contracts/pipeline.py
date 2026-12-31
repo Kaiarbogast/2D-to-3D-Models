@@ -13,6 +13,14 @@ WHAT THE MODULE DOES (plain language)
         4. export     write files, preview, viewer  (contracts/export.py)
         5. blender    optional .blend + render      (contracts/blender.py)
 
+    A piece can also WEAR ITEMS - armour, a weapon, a hat - each of them one
+    more drawing (contracts/items.py).  The request then names the outfit and
+    the item drawings, and two more steps run between 2 and 3: the item
+    drawings are stacked on the piece's drawing (sketch) and the recipe is
+    extended to build them (items).  Adding, removing or changing an item is
+    simply building again with a different outfit; the piece's own recipe
+    (base_recipe.json) is reused, so no AI is asked twice.
+
 WHERE THE IMPLEMENTATION LIVES
     Package ``sketch2piece.pipeline`` must export three functions with exactly
     the signatures of the :class:`Pipeline` methods::
@@ -29,6 +37,10 @@ WHAT ENDS UP IN THE PIECE'S FOLDER
     preview.png, viewer.html          look at it           (from export)
     recipe.json        the recipe that was used - edit it and rebuild with
                        ``--recipe`` to change the piece without any AI
+    base_recipe.json   only for a piece with items: the piece's OWN recipe,
+                       without the items.  This is the file to edit and to
+                       pass to ``--recipe`` when the piece wears items.
+    outfit.json        only for a piece with items: what it wears
     regions.png        the drawing as numbered colour regions (which number
                        is which blob - needed when editing the recipe)
     prompt.txt         exactly what a model was / would be asked
@@ -43,6 +55,7 @@ THE COMMAND LINE (``main``)
                         [--model none|file|ollama|openai] [--model-name NAME]
                         [--model-url URL] [--response FILE] [--no-image]
                         [--api-key-env NAME] [--strict-model] [--think]
+                        [--questions full|basic] [--item SPEC]...
                         [--recipe FILE] [--height MM] [--work-size N]
                         [--mesh-step N] [--sprites N]
                         [--formats glb,stl,ply,obj]
@@ -59,6 +72,22 @@ THE COMMAND LINE (``main``)
     * ``--strict-model`` stops with an error when the model cannot be reached,
       instead of quietly falling back to the built-in rules.
     * ``--think`` lets a "thinking" model reason before answering (slower).
+    * ``--questions basic`` asks the model only three multiple-choice
+      questions (style, thickness, base) - fast, and reliable with a very
+      small model.  ``full`` (the default) asks about every part as well.
+    * ``--item SPEC`` puts an item on the piece; it can be given several
+      times, a later item lying on top of an earlier one.  SPEC is the item's
+      picture file, optionally followed by settings separated by commas::
+
+          --item sword.png,placement=beside,x=0.85,y=0.45,scale=0.5,rotate=30
+
+      Settings: ``id`` (default: the file name without ending, cleaned like
+      ``--name`` and cut to 40 characters), ``placement`` (front | beside | behind | painted | erase),
+      ``x``, ``y``, ``scale``, ``rotate``, ``flip`` (true | false),
+      ``thickness`` (flat | thin | normal | round), ``hidden`` (true | false)
+      - see contracts/items.py.  A picture whose file name contains a comma
+      cannot be given this way.  With items, ``--recipe`` names the piece's
+      OWN recipe (base_recipe.json).
     * ``--mesh-step N`` (1-8) sets how fine the 3D surface is: 1 = finest and
       biggest files, larger = coarser and smaller files.  The colours stay
       sharp either way because they live in the texture picture.
@@ -82,18 +111,19 @@ import os
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Protocol, Sequence, Union, runtime_checkable
+from typing import Callable, Mapping, Protocol, Sequence, Union, runtime_checkable
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from .blender import BlenderOptions, BlenderResult
 from .common import SAFE_NAME_PATTERN, ContractModel, Sketch2PieceError, is_safe_name
 from .export import ExportFormat, ExportOptions, ExportResult
 from .interpret import InterpretResult, ModelConfig, ModelSpec, PromptBundle
+from .items import DressResult, Outfit
 from .mesh import Mesh
 from .recipe import Recipe
 from .shape import ShapeResult, ShapeStats
-from .sketch import SketchAnalysis, SketchOptions, SketchSource
+from .sketch import SketchAnalysis, SketchLayer, SketchOptions, SketchSource
 
 __all__ = [
     "RECIPE_FILE",
@@ -102,6 +132,7 @@ __all__ = [
     "SCHEMA_FILE",
     "RESPONSE_FILE",
     "REPORT_FILE",
+    "BASE_RECIPE_FILE",
     "BlenderMode",
     "RecipeOrigin",
     "BuildRequest",
@@ -119,6 +150,7 @@ PROMPT_FILE = "prompt.txt"
 SCHEMA_FILE = "reply_schema.json"
 RESPONSE_FILE = "response.txt"
 REPORT_FILE = "report.json"
+BASE_RECIPE_FILE = "base_recipe.json"
 
 
 class PipelineError(Sketch2PieceError):
@@ -173,6 +205,12 @@ class BuildRequest(ContractModel):
     )
     blender: BlenderMode = BlenderMode.AUTO
     blender_path: Path | None = None
+    outfit: Outfit = Outfit()
+    """What the piece wears (contracts/items.py).  Empty = the plain piece."""
+    item_pictures: dict[str, Path] = {}
+    """Item id -> that item's drawing (a picture file).  There must be exactly
+    one entry for every item of ``outfit``, hidden ones included, and no
+    others."""
 
     @field_validator("name")
     @classmethod
@@ -180,6 +218,20 @@ class BuildRequest(ContractModel):
         if not is_safe_name(value):
             raise ValueError("name may only contain letters, digits, '-' and '_'")
         return value
+
+    @model_validator(mode="after")
+    def _pictures_match_outfit(self) -> "BuildRequest":
+        wanted = {item.id for item in self.outfit.items}
+        given = set(self.item_pictures)
+        if wanted != given:
+            missing = sorted(wanted - given)
+            extra = sorted(given - wanted)
+            raise ValueError(
+                "item_pictures must name exactly the items of the outfit"
+                + (f"; no picture for {missing}" if missing else "")
+                + (f"; no such item {extra}" if extra else "")
+            )
+        return self
 
 
 class BuildReport(ContractModel):
@@ -189,15 +241,19 @@ class BuildReport(ContractModel):
     'ply', 'obj', 'mtl', 'texture', 'preview', 'viewer', 'sprites',
     'sprites_meta' - each only if it was written), plus 'recipe', 'regions',
     'prompt', 'schema', 'report', plus 'response' when a model answered, plus
-    'blend' / 'render' when Blender ran.  All absolute, all existing."""
+    'blend' / 'render' when Blender ran, plus 'base_recipe' and 'outfit' when
+    the piece wears items.  All absolute, all existing."""
     recipe: Recipe
-    """The recipe the piece was actually built from."""
+    """The recipe the piece was actually built from (with items: the dressed
+    recipe - the piece's own recipe is in base_recipe.json)."""
+    outfit: Outfit = Outfit()
+    """The outfit the piece was built with."""
     recipe_origin: RecipeOrigin
     stats: ShapeStats
     warnings: tuple[str, ...] = ()
     """Everything any stage warned about, each prefixed with its stage name
-    and a colon: 'sketch: ...', 'interpret: ...', 'shape: ...', 'export: ...',
-    'blender: ...'."""
+    and a colon: 'sketch: ...', 'interpret: ...', 'items: ...', 'shape: ...',
+    'export: ...', 'blender: ...'."""
     timings_s: dict[str, float]
     """Seconds spent per stage that ran ('sketch', 'interpret', 'shape',
     'export', 'blender') and 'total'."""
@@ -219,12 +275,20 @@ class Deps:
     stand-ins.  Each function has the signature its own contract defines."""
 
     analyze: Callable[[SketchSource, "SketchOptions | None"], SketchAnalysis]
-    build_prompt: Callable[[str, SketchAnalysis, bool], PromptBundle]
+    build_prompt: Callable[..., PromptBundle]
+    """Called as ``build_prompt(description, analysis, True)`` - and with the
+    model's ``questions`` as a fourth argument when that is not FULL (L1)."""
     interpret: Callable[[str, SketchAnalysis, ModelSpec], InterpretResult]
     build_shape: Callable[[SketchAnalysis, "Recipe | None"], ShapeResult]
     export: Callable[[Mesh, Union[str, os.PathLike], "ExportOptions | None"], ExportResult]
     find_blender: Callable[[Union[str, os.PathLike, None]], "Path | None"]
     finish_in_blender: Callable[[Mesh, Union[str, os.PathLike], "BlenderOptions | None"], BlenderResult]
+    # --- only used when the piece wears items (L9); None = the real function
+    analyze_layers: Callable[
+        [SketchSource, Sequence[SketchLayer], "SketchOptions | None"], SketchAnalysis
+    ] | None = None
+    item_layers: Callable[[Outfit, Mapping[str, object]], "tuple[SketchLayer, ...]"] | None = None
+    dress: Callable[[Recipe, Outfit, SketchAnalysis], DressResult] | None = None
 
 
 @runtime_checkable
@@ -239,7 +303,11 @@ class Pipeline(Protocol):
                 (L2), then build_shape(analysis, recipe), then
                 export(mesh, out_dir, options), then Blender (L5).  Each is
                 called exactly once (interpret not at all when a recipe file
-                is used; the Blender functions as L5 says).
+                is used; the Blender functions as L5 says).  When
+                ``request.model.questions`` is not FULL, ``build_prompt`` is
+                called with it as a fourth argument, so that prompt.txt shows
+                the question that is really asked.  A piece that wears items
+                takes two more steps - see L9.
             L2  THE RECIPE.  With ``recipe_file``: the file is read as UTF-8
                 JSON and validated as a Recipe; ``interpret`` is NOT called;
                 origin FILE.  Otherwise ``interpret(description, analysis,
@@ -276,6 +344,32 @@ class Pipeline(Protocol):
                 described on BuildReport, in stage order.
             L8  ``timings_s`` has a non-negative number for every stage that
                 ran, and 'total'.
+            L9  ITEMS.  When ``request.outfit`` has no items, everything is
+                as above and the three item functions are not called.  When
+                it has items:
+                  1. THE PIECE ON ITS OWN.  ``analyze(request.sketch,
+                     request.sketch_options)``, ``build_prompt`` on that
+                     analysis, and the recipe as L2 says (from
+                     ``recipe_file``, or ``interpret`` on that analysis),
+                     then the overrides (L3).  This is the BASE recipe; its
+                     region numbers are those of the piece's own drawing.
+                  2. THE PIECE WITH ITS ITEMS.  ``extras =
+                     item_layers(request.outfit, request.item_pictures)``,
+                     then ``analyze_layers(request.sketch, extras,
+                     request.sketch_options)``, then ``dress(base_recipe,
+                     request.outfit, that analysis)``.
+                  3. ``build_shape(the stacked analysis, the dressed
+                     recipe)``, then export and Blender as usual.
+                Each function is called exactly once.  ``BuildReport.recipe``
+                and recipe.json hold the dressed recipe; base_recipe.json
+                (key 'base_recipe') holds the base recipe - pass that file as
+                ``recipe_file`` to build the same piece again with other
+                items, without asking a model; outfit.json (key 'outfit')
+                holds the outfit and reads back to an equal Outfit.  The
+                warnings of ``analyze_layers`` are reported as 'sketch:' and
+                those of ``dress`` as 'items:', in the order the steps ran.
+                The time of step 2 is reported as ``timings_s['items']``.
+                ``BuildReport.outfit`` is the request's outfit.
 
         Errors
             PipelineInputError  request is not a BuildRequest; deps is neither
@@ -285,8 +379,8 @@ class Pipeline(Protocol):
                                 a file; an override makes the recipe invalid.
             Everything the stages raise on purpose passes through unchanged
             (SketchInputError, SketchEmptyError, ModelUnavailableError,
-            ShapeEmptyError, ExportIOError, and Blender errors under REQUIRE).
-            All of them are Sketch2PieceError.
+            ItemsInputError, ShapeEmptyError, ExportIOError, and Blender
+            errors under REQUIRE).  All of them are Sketch2PieceError.
         """
         ...
 
@@ -294,7 +388,9 @@ class Pipeline(Protocol):
         """Analyse the sketch and write the question for a model - and stop.
 
         Calls ``analyze`` and ``build_prompt(description, analysis, True)``
-        once each and nothing else.  Writes prompt.txt, regions.png and
+        (with the model's ``questions`` as a fourth argument when that is not
+        FULL) once each and nothing else; an outfit in the request is
+        ignored.  Writes prompt.txt, regions.png and
         reply_schema.json into out_dir (created if missing) exactly as
         ``build_piece`` would.  No model is contacted, no model is built.
 
@@ -315,7 +411,9 @@ class Pipeline(Protocol):
             0  the command did what was asked (``check`` always returns 0)
             2  the command line or an input was unusable: unknown option,
                missing ``--sketch``, a sketch that is not a readable picture,
-               a bad recipe file, an invalid value.  ``--help`` returns 0.
+               a bad recipe file, an invalid value, an ``--item`` that cannot
+               be understood, names a missing file or repeats an id.
+               ``--help`` returns 0.
             1  the inputs were fine but the build failed (nothing drawn,
                nothing buildable, model unreachable under ``--strict-model``,
                files not writable, Blender failed under ``--blender require``)

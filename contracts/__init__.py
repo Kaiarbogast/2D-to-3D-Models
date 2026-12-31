@@ -8,6 +8,7 @@ talk to each other only through the types in this package.
     sketch.py     reading the drawing        -> SketchAnalysis
     recipe.py     the editable "recipe"      (shared data, filled in by the AI)
     interpret.py  description + analysis     -> Recipe   (model-agnostic AI step)
+    items.py      what a piece wears: add / remove / modify items
     mesh.py       the 3D model in memory     (shared data)
     shape.py      analysis + recipe          -> Mesh     (our shape-building algorithm)
     export.py     Mesh                       -> files, preview picture, 3D viewer

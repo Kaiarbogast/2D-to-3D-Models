@@ -6,6 +6,29 @@ game can use directly, with the colours travelling inside the model file. Runs o
 the user's own computer. Sloppy best guesses are acceptable; a result every time
 matters more than a perfect result some of the time.
 
+The pieces are for a party game: players draw on their phones, and during the game
+a piece picks up and loses items (armour, weapons, hats), each of them one more
+drawing.
+
+## The one rule above the others: it stays the player's drawing
+(user, 2026-12-31: "we want the 3-D renderings to match the sketches as well as
+possible … not improve upon them, that way it feels like the player was the
+creative one.")
+
+The tool works out **depth** and reads the drawing correctly. It never tidies,
+recolours, straightens, makes symmetric or fills in. Concretely:
+- the front of every model shows the **player's own picture**, stroke for stroke,
+  not flattened colours;
+- an outline the player did not quite close still makes a solid shape, but **no
+  ink is added** to the picture;
+- a stroke standing on its own (a stick figure's arm) keeps the colour it was
+  drawn in, all the way round;
+- nothing a model or a keyword can say may wreck the drawing: a drawing that is
+  not round is never "spun", and the main body is never taken away;
+- things tried and **rejected** because they improve on the player: tinting
+  unfilled areas, smoothing over scribble gaps, spinning round-looking drawings
+  automatically.
+
 ## Decisions (made on the user's behalf, 2026-12-30 / 31)
 - **No scoping quiz.** The user declined it; these decisions are best judgement.
 - **Written from scratch.** Runtime libraries are only NumPy (number arrays), Pillow
@@ -67,20 +90,43 @@ matters more than a perfect result some of the time.
     server: where pieces are kept, which model is asked and where Blender is
     are fixed when the server is started.
 
+- **Items: add, take off, change (user, 2026-12-31).** A piece is kept as its
+  drawings: the piece's own drawing plus one drawing per item. Every change -
+  putting an item on, taking it off, moving / turning / resizing it, hiding it,
+  changing how it is worn - **rebuilds the piece from those drawings** (a few
+  seconds, no AI model asked again). So taking an item off gives back exactly
+  the piece as it was, and nothing is ever cut out of or glued onto an old
+  model. An item is worn in one of five ways: in front (shield, chest plate),
+  beside (sword held out, hat), behind (cape, wings), painted on (scar, war
+  paint), or as an eraser that removes what it covers (a bite, a lost arm). The
+  piece keeps its size and its place on the stand when it picks something up.
+- **Weak and slow models.** Besides the full question there is a short one
+  (`--questions basic`): three multiple-choice answers, a prompt of a few
+  hundred words. The guards above apply whichever is used.
+
 ## How a piece is made
 ```
 sketch.png + "a green dragon with red wings"
    │
-   ▼  sketch      find the drawing, split it into numbered colour regions
+   ▼  sketch      find the drawing, split it into numbered colour regions,
+   │              keep the player's picture alongside
    ▼  interpret   description + regions → recipe  (model, or rules, or a file)
    ▼  shape       outline + recipe → 3D model     (puff up / spin / slab, stand,
-   │                                               colours, texture picture)
+   │                                               the player's picture as texture)
    ▼  export      .glb .stl .ply .obj(+.mtl +texture), preview.png, viewer.html,
    │              sprite sheet (.png + .json)
    ▼  blender     optional: .blend + render
 out/dragon/   …plus recipe.json (editable), regions.png, prompt.txt, report.json
 ```
 `pipeline` runs these in order and is the command line.
+
+With items, two steps are added and the AI step is skipped after the first build:
+```
+piece drawing + item drawings + outfit (who wears what, where)
+   ▼  sketch      stack the item drawings on the piece's drawing, read the stack
+   ▼  items       extend the piece's saved recipe with one part per item
+   ▼  shape → export → (blender)        as above
+```
 
 Used over the network, the same thing happens on the server machine:
 ```
@@ -93,13 +139,14 @@ your application ──(client module, or any web request)──▶ server ─�
 | Module | Plain-language job | Contract |
 |---|---|---|
 | sketch | Reads the picture; separates drawing from paper; numbers the colour areas; works out which areas are outline strokes, which are small details and what each one sits inside | `contracts/sketch.py` |
-| interpret | Gets the recipe: asks a model if configured, otherwise keyword rules; never fails on a bad answer | `contracts/interpret.py`, `contracts/recipe.py` |
+| interpret | Gets the recipe: asks a model if configured (long or short question), otherwise keyword rules; never fails on a bad answer; refuses answers that would wreck the drawing | `contracts/interpret.py`, `contracts/recipe.py` |
+| items | What a piece wears: add / take off / change an item, and how the piece's recipe is extended to build the items. Bookkeeping only - no pictures, no files | `contracts/items.py` |
 | shape | Our geometry algorithm: builds the 3D model from outline + recipe, colours it and makes its texture picture | `contracts/shape.py`, `contracts/mesh.py` |
 | export | Writes the model files, the four-view picture, the offline 3D viewer page and the sprite sheet | `contracts/export.py` |
 | blender | Finds Blender and runs it in the background for a `.blend` and a render | `contracts/blender.py` |
 | pipeline | Runs everything, saves one folder per piece, command line, plain-language messages | `contracts/pipeline.py` |
-| server | Runs the tool as a service on the local network: takes a sketch and description by web request, builds the piece through the pipeline, keeps the results and hands the files out | `contracts/server.py`, `contracts/server.yaml` |
-| client | One dependency-free Python file another application imports to use a server | `contracts/client.py` |
+| server | Runs the tool as a service on the local network: takes a sketch and description by web request, builds the piece through the pipeline, keeps the results and hands the files out; puts items on a finished piece, changes them and takes them off | `contracts/server.py`, `contracts/server.yaml` |
+| client | One dependency-free Python file another application imports to use a server (make a piece, fetch its files, add / change / remove items) | `contracts/client.py` |
 
 Shared conventions: millimetres; X right, Y up, Z toward the viewer; picture row 0
 is the top; region id 0 is background; texture positions count from the picture's
@@ -119,6 +166,24 @@ top-left corner. Every expected failure is a subclass of `Sketch2PieceError`.
 | File names: no trailing line break, no Windows device names (CON, NUL, …) | Found by the black-box tests |
 | New `server` and `client` modules | User wants to call the tool from another application, running on another machine on the local network |
 
+## Contract revision 3 (2026-12-31) — what changed and why
+Tested first on twelve phone-style doodles (`examples/doodles/`); version 1 rated
+them 1.5 to 4.5 out of 5.
+| Change | Why |
+|---|---|
+| The player's own picture travels with the region map and is shown on the front of the model | Fidelity rule: flattened colours lost the hand-drawn look |
+| An outline that is nearly closed counts as closed (no ink added) | The doodle cat's head had a small gap and was built as an empty wire loop |
+| Coloured lines drawn round or across a shape count as outline strokes, like black ones | A brown line round a tree top was built as a raised band |
+| A stroke on its own keeps its colour all round | Stick-figure limbs were being recoloured at the edges |
+| A drawing is only "spun" when it is symmetric and solid; the main body can never be taken away by a model's answer | Spinning turned the doodle crown into a drum; small models sometimes drop the biggest region |
+| Short question for small models (`--questions basic`) | Faster and more reliable with weak models |
+| A part worn in front no longer thickens the body where it sticks out | Needed for flat items such as a sword held in front |
+| Nothing drawn is lost: a feature too thin for the building grid is built as thin as the grid allows instead of being left out | Whiskers, hairs and dots were vanishing; the stated height and the drawing's real height disagreed |
+| The building grid goes by the drawing's longer side, not its height alone | A single drawn line became a model of two million triangles and took half a minute |
+| The client passes the server's error wording on unchanged (the password is still blotted out) | The calling game should see what the server actually said |
+| Items: new `items` module, stacked drawings in `sketch`, outfit in `pipeline`, three item requests in `server` and `client` | User wants to add, remove and modify armour, weapons and other items during the game |
+| The server keeps the uploaded drawings with the piece (privately) | A piece can only be rebuilt with different items from its drawings |
+
 ## Where to look when something is wrong
 - **Wrong regions / missing parts of the drawing** → `regions.png` (sketch module;
   try `--work-size`, a cleaner background).
@@ -126,6 +191,17 @@ top-left corner. Every expected failure is a subclass of `Sketch2PieceError`.
   `response.txt` (interpret module / the model). Fix by editing `recipe.json` and
   rebuilding with `--recipe`.
 - **Right recipe, wrong shape** → shape module; `report.json` lists warnings.
+- **A drawn shape came out as a hollow loop** → its outline has a wide opening;
+  the warnings say when an opening WAS treated as closed. Wider openings stay
+  open on purpose (a letter C is not a disc).
+- **An item is in the wrong place or missing** → `outfit.json` in the piece's
+  folder (position `x`, `y`, `scale`, `rotate_deg`, how it is worn); warnings
+  starting with `items:` say when nothing of an item is visible.
+- **A piece changed size or shape when an item was added** → the piece's own
+  recipe is `base_recipe.json`; the recipe with the items is `recipe.json`.
+- **"Busy" / "NotChangeable" when changing an item on the server** → another
+  change of the same piece is still running (try again), or the server no
+  longer has that piece's drawings (make the piece again).
 - **Files too big / build too slow** → raise `--mesh-step` (coarser surface, same
   colours) or lower `--work-size`.
 - **Colours missing in another program** → use the `.glb`; for `.obj` keep the
@@ -159,8 +235,12 @@ top-left corner. Every expected failure is a subclass of `Sketch2PieceError`.
   its own, so the password and the pictures travel readable inside the network.
   What it stores: the finished pieces (models, pictures, recipe, the description,
   the exact prompt and the model's reply) in its data folder, at most 200 before
-  the oldest are removed; the uploaded sketch itself is deleted as soon as the
-  piece is built. Deleting a piece through the server removes its folder.
+  the oldest are removed - **and, since revision 3, the uploaded drawings
+  themselves** (the piece's and each item's), because a piece can only be
+  rebuilt with other items from its drawings. The drawings are never handed out
+  by any address and are deleted with the piece; an item's drawing is deleted
+  when the item is taken off. Deleting a piece through the server removes its
+  whole folder.
   Requests are size-limited, queued, and can only ever read files the server
   itself wrote for a piece.
 
@@ -171,6 +251,7 @@ end-to-end run.
 
 ## Not in this version
 Multiple views of the same object, photos of real objects, articulated or
-multi-piece models, animation, automatic print supports, a game renderer of our
+multi-piece models, animation, automatic print supports, items that move on their
+own (an item is part of the rebuilt model, not a separate object), a game renderer of our
 own beyond the viewer page; for the server: user accounts, encryption (HTTPS),
 use across the internet.

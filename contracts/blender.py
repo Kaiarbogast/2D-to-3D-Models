@@ -189,6 +189,12 @@ class BlenderBridge(Protocol):
                 a UV map and the picture is PACKED into the .blend, so the
                 .blend needs no other file - and from the colour attribute
                 otherwise.
+            F5  NO TRACE OF THE TEMPORARY FOLDER.  After the picture has been
+                packed, the path stored with it in the .blend is replaced by
+                the bare relative name ``//<name>_texture.png`` (``name`` as
+                in the job), so the file does not carry the temporary
+                folder's path, which holds the computer's account name.  Like
+                F4 this can only be confirmed in a real Blender.
 
         Errors
             BlenderInputError     mesh is not a Mesh; out_dir is not a str or

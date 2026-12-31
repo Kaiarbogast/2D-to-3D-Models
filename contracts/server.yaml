@@ -12,8 +12,12 @@ info:
       2. read "files" in the answer and GET the ones you want
          (for example "glb" for the model, "sprites" for the sprite sheet),
          or GET the bundle.zip for everything at once
+      3. later, when the piece picks up or loses an item in the game:
+         POST / PATCH / DELETE under /api/pieces/{id}/items - the piece is
+         rebuilt in a few seconds; "revision" in the answer has gone up and
+         the files (same addresses) are new, so GET them again
 
-    The rules the server keeps (S1 - S18) are written in contracts/server.py;
+    The rules the server keeps (S1 - S23) are written in contracts/server.py;
     the data shapes below mirror the models defined there.
 
     Things a caller can NOT do, on purpose: name a file, folder, program or
@@ -25,6 +29,7 @@ security:
   - password: []
 tags:
   - name: pieces
+  - name: items
   - name: service
 paths:
   /:
@@ -160,6 +165,82 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/NotReady" }
+  /api/pieces/{id}/items:
+    parameters:
+      - $ref: "#/components/parameters/PieceId"
+    post:
+      tags: [items]
+      summary: Put an item (one more drawing) on a finished piece and rebuild it
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ItemRequest" }
+      responses:
+        "200":
+          description: The piece was rebuilt with the item on; its new document
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PieceDocument" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "411": { $ref: "#/components/responses/BadRequest" }
+        "413": { $ref: "#/components/responses/BadRequest" }
+        "415": { $ref: "#/components/responses/BadRequest" }
+        "422": { $ref: "#/components/responses/ChangeFailed" }
+        "500": { $ref: "#/components/responses/ChangeFailed" }
+        "503": { $ref: "#/components/responses/Busy" }
+  /api/pieces/{id}/items/{item_id}:
+    parameters:
+      - $ref: "#/components/parameters/PieceId"
+      - name: item_id
+        in: path
+        required: true
+        description: The item's id as given when it was put on
+        schema:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$"
+    patch:
+      tags: [items]
+      summary: Change how an item is worn (or its drawing) and rebuild the piece
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ItemChange" }
+      responses:
+        "200":
+          description: The piece was rebuilt with the change; its new document
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PieceDocument" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "411": { $ref: "#/components/responses/BadRequest" }
+        "413": { $ref: "#/components/responses/BadRequest" }
+        "415": { $ref: "#/components/responses/BadRequest" }
+        "422": { $ref: "#/components/responses/ChangeFailed" }
+        "500": { $ref: "#/components/responses/ChangeFailed" }
+        "503": { $ref: "#/components/responses/Busy" }
+    delete:
+      tags: [items]
+      summary: Take an item off and rebuild the piece
+      responses:
+        "200":
+          description: The piece was rebuilt without the item; its new document
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PieceDocument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ChangeFailed" }
+        "500": { $ref: "#/components/responses/ChangeFailed" }
+        "503": { $ref: "#/components/responses/Busy" }
   /api/pieces/{id}/files/{filename}:
     parameters:
       - $ref: "#/components/parameters/PieceId"
@@ -237,6 +318,41 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorDocument" }
+    BadRequest:
+      description: |
+        The request is malformed (400; the message names the field), has no
+        Content-Length (411), is larger than the server accepts (413) or is
+        not application/json (415)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorDocument" }
+    Conflict:
+      description: |
+        The change cannot be made right now or at all.  Error kinds:
+        NotReady (the piece is not finished), Busy (another change of this
+        piece is still being rebuilt), ItemExists (the piece already has an
+        item with that id), TooManyItems, NotChangeable (the server no longer
+        has the piece's drawings).  Nothing was changed.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorDocument" }
+    ChangeFailed:
+      description: |
+        The piece could not be rebuilt with this change (422: for example the
+        item's picture is not a readable picture; 500: something unexpected).
+        The piece is exactly as it was before the request.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorDocument" }
+    Busy:
+      description: Too many requests are already waiting; try again later
+      headers:
+        Retry-After:
+          description: Seconds to wait before trying again
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorDocument" }
   schemas:
     PieceRequest:
       type: object
@@ -283,6 +399,67 @@ components:
           type: boolean
           default: true
           description: true = answer when finished; false = answer at once with the id
+    Item:
+      type: object
+      additionalProperties: false
+      required: [id]
+      description: One thing a piece wears (see contracts/items.py)
+      properties:
+        id:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$"
+          description: The item's name within the piece
+        placement:
+          type: string
+          enum: [front, beside, behind, painted, erase]
+          default: front
+          description: |
+            front = its own shallow shape on the front of the piece;
+            beside = in the plane of the piece, joined at its edge;
+            behind = behind the piece; painted = flat colour on the piece;
+            erase = removes whatever it covers
+        x: { type: number, minimum: -1, maximum: 2, default: 0.5, description: "Centre of the drawing, left (0) to right (1) of the piece's canvas" }
+        y: { type: number, minimum: -1, maximum: 2, default: 0.5, description: "Centre of the drawing, top (0) to bottom (1) of the piece's canvas" }
+        scale: { type: number, minimum: 0.05, maximum: 4, default: 1, description: "Height of the drawing as a share of the canvas height" }
+        rotate_deg: { type: number, minimum: -360, maximum: 360, default: 0, description: "Clockwise turn in degrees" }
+        flip: { type: boolean, default: false }
+        thickness: { type: string, enum: [flat, thin, normal, round], nullable: true }
+        hidden: { type: boolean, default: false, description: "true = kept, but the piece is built without it" }
+    ItemRequest:
+      type: object
+      additionalProperties: false
+      required: [id, drawing]
+      properties:
+        id:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$"
+        drawing:
+          type: string
+          format: byte
+          description: The item's picture file as base64 text
+        placement: { type: string, enum: [front, beside, behind, painted, erase], default: front }
+        x: { type: number, minimum: -1, maximum: 2, default: 0.5 }
+        y: { type: number, minimum: -1, maximum: 2, default: 0.5 }
+        scale: { type: number, minimum: 0.05, maximum: 4, default: 1 }
+        rotate_deg: { type: number, minimum: -360, maximum: 360, default: 0 }
+        flip: { type: boolean, default: false }
+        thickness: { type: string, enum: [flat, thin, normal, round], nullable: true }
+        hidden: { type: boolean, default: false }
+    ItemChange:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Only the fields to change; at least one
+      properties:
+        drawing: { type: string, format: byte, nullable: true }
+        placement: { type: string, enum: [front, beside, behind, painted, erase], nullable: true }
+        x: { type: number, minimum: -1, maximum: 2, nullable: true }
+        y: { type: number, minimum: -1, maximum: 2, nullable: true }
+        scale: { type: number, minimum: 0.05, maximum: 4, nullable: true }
+        rotate_deg: { type: number, minimum: -360, maximum: 360, nullable: true }
+        flip: { type: boolean, nullable: true }
+        thickness: { type: string, enum: [flat, thin, normal, round], nullable: true }
+        hidden: { type: boolean, nullable: true }
     PieceError:
       type: object
       additionalProperties: false
@@ -290,7 +467,7 @@ components:
       properties:
         kind:
           type: string
-          description: Short machine-readable name, e.g. SketchEmptyError, BadRequest, Unauthorized, NotFound, NotReady, TooLarge, Busy, InternalError
+          description: Short machine-readable name, e.g. SketchEmptyError, BadRequest, Unauthorized, NotFound, NotReady, TooLarge, Busy, ItemExists, TooManyItems, NotChangeable, InternalError
         message:
           type: string
           description: One or two plain sentences for a person
@@ -329,12 +506,23 @@ components:
             "glb": "/api/pieces/p0123456789abcdef/files/dragon.glb".
             Possible keys: glb, stl, ply, obj, mtl, texture, preview, viewer,
             sprites, sprites_meta, recipe, regions, prompt, schema, response,
-            blend, render.  Empty until the piece is done.
+            blend, render, base_recipe, outfit.  Empty until the piece is done.
           additionalProperties: { type: string }
         bundle:
           type: string
           nullable: true
           description: /api/pieces/{id}/bundle.zip once the piece is done
+        revision:
+          type: integer
+          minimum: 0
+          description: |
+            How many times the piece's items have been changed.  File
+            addresses stay the same; fetch the files again when this has
+            gone up.
+        items:
+          type: array
+          description: What the piece wears now, in the order it was put on
+          items: { $ref: "#/components/schemas/Item" }
     PieceList:
       type: object
       additionalProperties: false

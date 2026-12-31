@@ -16,6 +16,13 @@ WHAT THE MODULE DOES (plain language)
     it calls the pipeline (contracts/pipeline.py), keeps the result in a
     folder of its own, and hands the files out again.
 
+    A finished piece can be CHANGED while a game runs: an item (armour, a
+    weapon, a hat - one more drawing) can be put on, changed or taken off
+    (contracts/items.py).  Each change rebuilds the piece from its drawings,
+    which takes a few seconds and never asks an AI model again.  For that the
+    server keeps the drawings it was sent, privately, for as long as it keeps
+    the piece.
+
     The web interface itself - addresses, fields, status codes - is written
     down in ``contracts/server.yaml`` (an OpenAPI description).  This file
     holds the Python side: the settings, the data that travels, how to start
@@ -34,7 +41,7 @@ THE COMMAND LINE (``main``)
                        [--token-env NAME] [--allow-browser]
                        [--model none|ollama|openai] [--model-name NAME]
                        [--model-url URL] [--no-image] [--think]
-                       [--api-key-env NAME]
+                       [--questions full|basic] [--api-key-env NAME]
                        [--blender auto|off|require] [--blender-path FILE]
                        [--max-upload-mb N] [--workers N] [--keep N]
 
@@ -48,7 +55,9 @@ THE COMMAND LINE (``main``)
       password (default DEFAULT_TOKEN_ENV).  If that variable is set and not
       empty when the server starts, every request must carry the password.
     * The ``--model...`` options say which model THE SERVER uses for every
-      request; a caller cannot change them.
+      request; a caller cannot change them.  ``--questions basic`` asks the
+      model only three multiple-choice questions - quick, and reliable with a
+      very small model (contracts/interpret.py).
     * ``--keep`` is how many finished pieces are kept before the oldest are
       removed.
     * At start-up the server prints, in plain words: the address to use on
@@ -62,8 +71,20 @@ SECURITY RULES (kept by every request - see also the S-rules below)
       address on the server.  The request has no such fields.
     * Piece ids are made up by the server.  Only files the server itself
       wrote for a piece are ever handed out.
-    * The password, the server's folders and the caller's uploaded picture
+    * The password, the server's folders and the callers' uploaded pictures
       never appear in an answer or in the log.
+
+WHAT IS KEPT WHERE (one folder per piece)
+    <data_dir>/<id>/piece.json              the piece's document
+    <data_dir>/<id>/r<revision>/            the files of the piece as it is now
+                                            - the only files ever handed out
+    <data_dir>/<id>/drawings/base           the drawing the piece was made from
+    <data_dir>/<id>/drawings/item-<item id> one drawing per item
+    <data_dir>/<id>/base_recipe.json        the piece's own recipe, reused
+                                            whenever its items change
+    The drawings are the players' own pictures.  They are kept only so that a
+    piece can be rebuilt, no address hands them out, and they are deleted
+    together with the piece.
 """
 
 from __future__ import annotations
@@ -73,13 +94,14 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Protocol, Sequence, runtime_checkable
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from .common import SAFE_NAME_PATTERN, ContractModel, Sketch2PieceError, is_safe_name
 from .export import ExportFormat
 from .interpret import ModelConfig
+from .items import MAX_ITEM_ID_CHARS, Item, Placement
 from .pipeline import BlenderMode, BuildReport, BuildRequest, RecipeOrigin
-from .recipe import Recipe
+from .recipe import Recipe, Thickness
 from .shape import ShapeStats
 
 __all__ = [
@@ -89,8 +111,11 @@ __all__ = [
     "PIECE_ID_PATTERN",
     "PIECE_DOCUMENT_FILE",
     "HIDDEN_FILE_KEYS",
+    "DRAWINGS_DIR",
     "ServerConfig",
     "PieceRequest",
+    "ItemRequest",
+    "ItemChange",
     "PieceStatus",
     "PieceError",
     "PieceDocument",
@@ -121,6 +146,10 @@ HIDDEN_FILE_KEYS = ("report",)
 """Files of a build that are NOT handed out: ``report.json`` holds the
 server's own folder names.  Everything in it that a caller needs is in the
 PieceDocument instead."""
+
+DRAWINGS_DIR = "drawings"
+"""Folder inside a piece's folder where the uploaded drawings are kept.
+Nothing in it is ever handed out."""
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PIECE_ID_RE = re.compile(PIECE_ID_PATTERN)
@@ -238,6 +267,55 @@ class PieceRequest(ContractModel):
         return value
 
 
+class ItemRequest(ContractModel):
+    """The body of ``POST /api/pieces/{id}/items``: put an item on a piece.
+    Unknown fields are refused.  The fields mean what they mean in
+    contracts/items.py."""
+
+    id: str = Field(pattern=SAFE_NAME_PATTERN, max_length=MAX_ITEM_ID_CHARS)
+    """The item's name within the piece ('sword'); chosen by the caller."""
+    drawing: bytes = Field(min_length=1)
+    """The item's picture file, sent as base64 text in JSON."""
+    placement: Placement = Placement.FRONT
+    x: float = Field(0.5, ge=-1.0, le=2.0)
+    y: float = Field(0.5, ge=-1.0, le=2.0)
+    scale: float = Field(1.0, ge=0.05, le=4.0)
+    rotate_deg: float = Field(0.0, ge=-360.0, le=360.0)
+    flip: bool = False
+    thickness: Thickness | None = None
+    hidden: bool = False
+
+    @field_validator("id")
+    @classmethod
+    def _safe(cls, value: str) -> str:
+        if not is_safe_name(value):
+            raise ValueError("an item id may only contain letters, digits, '-' and '_'")
+        return value
+
+
+class ItemChange(ContractModel):
+    """The body of ``PATCH /api/pieces/{id}/items/{item_id}``: only what is
+    to change.  A field that is left out (or null) stays as it is; at least
+    one must be given.  Unknown fields are refused."""
+
+    drawing: bytes | None = Field(None, min_length=1)
+    """A new picture for the item (base64 text in JSON)."""
+    placement: Placement | None = None
+    x: float | None = Field(None, ge=-1.0, le=2.0)
+    y: float | None = Field(None, ge=-1.0, le=2.0)
+    scale: float | None = Field(None, ge=0.05, le=4.0)
+    rotate_deg: float | None = Field(None, ge=-360.0, le=360.0)
+    flip: bool | None = None
+    thickness: Thickness | None = None
+    hidden: bool | None = None
+
+    @model_validator(mode="after")
+    def _something_given(self) -> "ItemChange":
+        if all(getattr(self, name) is None for name in type(self).model_fields):
+            raise ValueError("nothing to change: give at least one field")
+        return self
+
+
 class PieceStatus(str, Enum):
     QUEUED = "queued"
     RUNNING = "running"
@@ -277,6 +355,13 @@ class PieceDocument(ContractModel):
     ends with a plain file name."""
     bundle: str | None = None
     """``/api/pieces/<id>/bundle.zip`` once DONE: all of ``files`` in one zip."""
+    revision: int = Field(0, ge=0)
+    """How many times the piece's items have been changed.  The addresses in
+    ``files`` stay the same from one revision to the next; their content does
+    not - fetch them again when this number has gone up."""
+    items: tuple[Item, ...] = ()
+    """What the piece wears right now (contracts/items.py), in the order it
+    was put on."""
 
     @field_validator("id")
     @classmethod
@@ -369,10 +454,10 @@ class PieceServerModule(Protocol):
                 The server makes up an id, creates the folder
                 ``<data_dir>/<id>``, and calls ``build`` exactly once with a
                 BuildRequest whose
-                  * ``sketch`` is a temporary file holding exactly the bytes
-                    that were sent (outside the piece's folder; removed again
-                    as soon as ``build`` returns or raises - S12);
-                  * ``out_dir`` is ``<data_dir>/<id>``;
+                  * ``sketch`` is the file ``<data_dir>/<id>/drawings/base``,
+                    holding exactly the bytes that were sent (kept with the
+                    piece - S12);
+                  * ``out_dir`` is ``<data_dir>/<id>/r0``;
                   * ``description``, ``name``, ``height_mm``, ``mesh_step``
                     and ``formats`` are the request's (formats: the
                     pipeline's default when None);
@@ -383,7 +468,10 @@ class PieceServerModule(Protocol):
                   * ``model`` is the server's ``config.model`` - or the
                     no-model default when ``use_model`` is False;
                   * ``recipe_file`` is a temporary file holding the request's
-                    ``recipe`` as JSON when one was sent, else None;
+                    ``recipe`` as JSON when one was sent (outside the piece's
+                    folder, removed as soon as ``build`` returns or raises),
+                    else None;
+                  * ``outfit`` is empty and there are no ``item_pictures``;
                   * ``blender`` and ``blender_path`` are the server's.
             S3  THE ANSWER.  With ``wait`` True the answer comes when the
                 build ends: 201 and the PieceDocument (status DONE) with a
@@ -399,8 +487,10 @@ class PieceServerModule(Protocol):
             S4  THE DOCUMENT of a DONE piece carries the build's recipe,
                 recipe_origin, stats, warnings and timings, and in ``files``
                 one entry per file of the BuildReport except HIDDEN_FILE_KEYS,
-                plus ``bundle``.  It is also saved as ``piece.json`` in the
-                piece's folder.
+                plus ``bundle``; ``revision`` is 0 and ``items`` is empty.  It
+                is also saved as ``piece.json`` in the piece's folder, and the
+                build's recipe is saved as ``base_recipe.json`` there, for
+                later changes (S20).
             S5  ASKING AGAIN.  ``GET /api/pieces/<id>`` -> 200 and the
                 document; ``GET /api/pieces`` -> 200 and a PieceList, newest
                 first.
@@ -412,8 +502,9 @@ class PieceServerModule(Protocol):
                 under its plain file name.  Both answer 409 while the piece
                 is not DONE.
             S7  REMOVING.  ``DELETE /api/pieces/<id>`` removes the piece's
-                folder and forgets the piece: 204.  While it is QUEUED or
-                RUNNING: 409, nothing removed.
+                folder - drawings included - and forgets the piece: 204.
+                While it is QUEUED or RUNNING, or one of its items is being
+                changed: 409, nothing removed.
             S8  NOT FOUND.  An id that does not match PIECE_ID_PATTERN or is
                 not a known piece, a file name not listed for the piece, and
                 any other address: 404.  A known address with the wrong
@@ -442,23 +533,39 @@ class PieceServerModule(Protocol):
             S12 NOTHING LEAKS.  No answer (body or header) contains the
                 absolute path of ``data_dir`` or of a temporary file; such
                 paths inside error messages are replaced by ``<server>``.
-                The uploaded picture and a sent recipe are stored only in
-                temporary files that are removed when the build ends; the
-                server keeps the results, not the upload.
+                The uploaded drawings - the piece's and its items' - are kept
+                in the piece's own folder under ``drawings/`` so that the
+                piece can be rebuilt when its items change.  No address hands
+                them out, they are not in the zip, and they are removed with
+                the piece (S7, S13) or, for an item, when the item is taken
+                off or its drawing replaced.  A sent recipe is stored only in
+                a temporary file that is removed when the build ends.
+                (Files are handed out as the build wrote them.  One of them
+                is outside the tool's control: a ``.blend`` written by
+                Blender records the folder it was saved in.  A server whose
+                folder names should stay private is started with
+                ``--blender off``.)
             S13 TIDYING UP.  When more than ``max_pieces`` pieces are DONE or
                 FAILED, the oldest of those are removed (folder and record)
-                until ``max_pieces`` remain.  QUEUED and RUNNING pieces are
-                never removed.  The server only ever deletes folders it
-                created itself for a piece.
+                until ``max_pieces`` remain.  QUEUED and RUNNING pieces, and
+                a piece whose items are being changed, are never removed.
+                The server only ever deletes folders it created itself for a
+                piece.
             S14 RESTART.  On start, every folder directly inside ``data_dir``
                 whose name is a piece id and that holds a valid ``piece.json``
-                with status DONE or FAILED is known again.  Anything else in
-                ``data_dir`` is ignored and left untouched.  A piece that was
-                QUEUED or RUNNING when the server stopped is not brought back.
+                with status DONE or FAILED is known again, with its items and
+                revision; its items can be changed again as long as its
+                folder still holds its drawings and base recipe (otherwise
+                S23).  Anything else in ``data_dir`` is ignored and left
+                untouched.  A piece that was QUEUED or RUNNING when the server
+                stopped is not brought back, and a change that was being
+                rebuilt is forgotten (the piece is as it was before it).
             S15 THE PAGE.  ``GET /`` answers 200 with one self-contained HTML
                 page (``text/html``) from which a person can pick a sketch,
-                type a description, send it and see and download the result.
-                It loads nothing from any other address (no ``http://`` or
+                type a description, send it and see and download the result
+                - and, for a finished piece, put an item on it (pick a
+                picture, say how it is worn and where) and take items off
+                again.  It loads nothing from any other address (no ``http://`` or
                 ``https://`` appears in it), and it shows text that came from
                 the server or the user as text, never as HTML.
             S16 OTHER PAGES' ACCESS.  With ``allow_browser`` True every answer
@@ -475,6 +582,72 @@ class PieceServerModule(Protocol):
             S18 THE LOG.  One line per request on standard output: time,
                 caller's address, method, address path, status code.  Never
                 request bodies, never the password.
+            S19 CHANGING A PIECE'S ITEMS.  Three requests, each of which
+                works out the piece's new outfit with the functions of
+                contracts/items.py and then rebuilds the piece (S20):
+                  * ``POST /api/pieces/<id>/items`` with an ItemRequest puts
+                    an item on (``add_item``);
+                  * ``PATCH /api/pieces/<id>/items/<item id>`` with an
+                    ItemChange changes one (``modify_item`` with the fields
+                    given; a new ``drawing`` replaces the item's picture; when
+                    only a drawing is given the outfit's revision still goes
+                    up by one);
+                  * ``DELETE /api/pieces/<id>/items/<item id>`` (no body)
+                    takes one off (``remove_item``).
+            S20 THE REBUILD.  ``build`` is called exactly once per change,
+                with a BuildRequest whose
+                  * ``sketch`` is the kept ``<data_dir>/<id>/drawings/base``;
+                  * ``out_dir`` is ``<data_dir>/<id>/r<N>``, N being the new
+                    outfit's revision - a folder that did not exist before;
+                  * ``description``, ``name``, ``height_mm``, ``mesh_step``,
+                    ``formats``, ``sprite_frames`` and ``sketch_options`` are
+                    those of the request that made the piece;
+                  * ``model`` is the no-model default: changing an item never
+                    asks a model;
+                  * ``recipe_file`` is ``<data_dir>/<id>/base_recipe.json``
+                    (S4);
+                  * ``outfit`` is the new outfit, and ``item_pictures`` names,
+                    for every item, the kept file
+                    ``<data_dir>/<id>/drawings/item-<item id>`` holding
+                    exactly the bytes that were sent for that item;
+                  * ``blender`` and ``blender_path`` are the server's.
+                The rebuild takes its turn in the same queue as new pieces
+                (S11).
+            S21 THE ANSWER TO A CHANGE comes when the rebuild has ended (these
+                requests always wait).  Success: 200 and the PieceDocument -
+                status DONE, ``revision`` = the new outfit's revision,
+                ``items`` = its items, and the files, recipe, stats, warnings
+                and timings of the new build; ``piece.json`` is rewritten.
+                If ``build`` raised a Sketch2PieceError: 422 and an
+                ErrorDocument (``kind`` = the error's class name, its message
+                as ``message``); anything else: 500 with kind
+                'InternalError' and no details.  After a failure THE PIECE IS
+                EXACTLY AS IT WAS: same revision, items and files; the new
+                folder and a drawing sent with the failed request are
+                removed, and an item's previous drawing is still the one
+                kept.
+            S22 NO GAP.  While a change is being rebuilt the piece answers
+                exactly as before it: status DONE, the old revision, the old
+                files.  When the rebuild succeeds, the document and the files
+                switch together; the previous revision's folder is then
+                removed.
+            S23 CHANGES THAT ARE REFUSED - ``build`` is not called and nothing
+                changes:
+                  * unknown piece; for PATCH and DELETE also an item id the
+                    piece does not have (or one that is not a valid item
+                    id): 404;
+                  * the piece is not DONE (QUEUED, RUNNING or FAILED): 409,
+                    kind 'NotReady';
+                  * another change of the same piece is still being rebuilt:
+                    409, kind 'Busy';
+                  * POST with an id the piece already has: 409, kind
+                    'ItemExists'; the piece already wears the most items
+                    allowed: 409, kind 'TooManyItems';
+                  * the server no longer has the piece's drawings or base
+                    recipe: 409, kind 'NotChangeable';
+                  * a malformed body: as S9 (PATCH with no field to change:
+                    400);
+                  * the queue is full: 503 as S11.
 
         Errors
             ServerInputError  config is neither None nor a ServerConfig; build

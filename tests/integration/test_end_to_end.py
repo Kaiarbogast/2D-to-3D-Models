@@ -50,6 +50,9 @@ dragon's own drawing must be read the same whatever it wears (A8).  And:
                an answer that wants to leave something out (R11), "no base"
                in the description against a model's "disc" (I12), and a pawn
                word for a drawing that cannot be spun (I11)
+
+and two doodles whose own drawing gives a warning, built with an item: the
+report and the printed summary say it once (contracts/pipeline.py L7).
 """
 
 from __future__ import annotations
@@ -2237,3 +2240,50 @@ def test_e2e_a_pawn_word_that_cannot_be_followed_is_reported(answers):
     assert [w for w in interpret_warnings(run) if "spun" in w.lower()], (
         f'no warning with the word "spun" says why the piece is not a pawn: {report["warnings"]}'
     )
+
+
+# --------------------------------------------------------------------------
+# revision 3.1 - the build report does not say the same thing twice
+# (contracts/pipeline.py L7)
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "doodle, size",
+    [("robot", ()), ("cat", ("--work-size", "128"))],
+    ids=["the robot, as the tool reads it by default", "the cat, read smaller"],
+)
+def test_e2e_what_the_pieces_own_drawing_has_to_say_is_listed_once_when_it_wears_an_item(tmp_path, doodle, size):
+    """The outline of these two doodles does not quite join up, so reading
+    them gives a warning (the robot's at the tool's own working size, the
+    cat's at any).  A piece that wears an item is read twice - on its own,
+    then with the item - and still the report and the printed summary say it
+    once: exactly as for the piece on its own."""
+    drawing = borrow(DOODLES / f"{doodle}.png", tmp_path / "drawings")
+    with Image.open(drawing) as picture:
+        width, height = picture.size
+    badge = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    ImageDraw.Draw(badge).ellipse(
+        [0.44 * width, 0.5 * height, 0.56 * width, 0.5 * height + 0.12 * width], fill=(200, 40, 40, 255)
+    )
+    badge.save(tmp_path / "badge.png")
+    quick = ("--desc", words_of(drawing), "--formats", "glb", "--sprites", "0", *size)
+    runs = {
+        "plain": run_build(tmp_path, "plain", drawing, doodle, *quick),
+        "worn": run_build(tmp_path, "worn", drawing, doodle, *quick, "--item", str(tmp_path / "badge.png")),
+    }
+    plain, worn = built(runs, "plain"), built(runs, "worn")
+    own = [w for w in load_report(plain)["warnings"] if w.startswith("sketch:")]
+    assert own, f"(reading the {doodle} doodle gives a warning: an opening in its outline is treated as closed)"
+    warnings = load_report(worn)["warnings"]
+    assert len(set(warnings)) == len(warnings), f"report.json lists a warning twice: {warnings}"
+
+    def times_printed(run, warning: str) -> int:
+        sentence = " ".join(warning.partition(":")[2].split())[:40]
+        return " ".join(run.out.split()).count(sentence)
+
+    for warning in own:
+        assert warnings.count(warning) == 1, f"report.json lists {warning!r} {warnings.count(warning)} times"
+        assert times_printed(plain, warning) >= 1, "(the summary lists the warnings)"
+        assert times_printed(worn, warning) == times_printed(plain, warning), (
+            f"the printed summary says it {times_printed(worn, warning)} time(s) for the {doodle} with an item and "
+            f"{times_printed(plain, warning)} time(s) for the {doodle} on its own"
+        )

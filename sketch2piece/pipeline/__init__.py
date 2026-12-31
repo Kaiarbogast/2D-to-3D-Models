@@ -89,8 +89,13 @@ def build_piece(request: "BuildRequest", deps: "Deps | None" = None) -> "BuildRe
         'interpret: ', 'items: ', 'shape: ', 'export: ', 'blender: ') in the
         order the steps ran - with items, the notes of ``analyze_layers``
         follow those of ``interpret`` as 'sketch: ' and those of ``dress``
-        as 'items: '; and the seconds spent per stage that ran ('items' for
-        step 3b) plus 'total'.  The same report is saved as report.json.
+        as 'items: '.  No sentence appears twice: a warning whose whole text,
+        prefix included, was already collected is left out (the first keeps
+        its place), so a note about the piece's own drawing is not repeated
+        when the piece is read a second time with its items; warnings that
+        differ in any character both stay.  And the seconds spent per stage
+        that ran ('items' for step 3b) plus 'total'.  The same report is
+        saved as report.json.
         Nothing is written outside the output folder, and no file from an
         earlier build is ever deleted.
 

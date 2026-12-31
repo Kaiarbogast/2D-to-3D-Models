@@ -356,6 +356,26 @@ class World:
         self.mesh = mesh
         self.shape_result = ShapeResult(mesh=mesh, stats=honest_stats(mesh), warnings=self.shape_result.warnings)
 
+    def say(self, step: str, warnings) -> None:
+        """Make the stand-in for ``step`` answer with exactly these warnings
+        (``step`` is the function's name: analyze, interpret, analyze_layers,
+        dress, build_shape or export)."""
+        warnings = tuple(warnings)
+        if step == "analyze":
+            self.analysis = make_analysis(warnings=warnings)
+        elif step == "interpret":
+            self.interpret_result = self.interpret_result.model_copy(update={"warnings": warnings})
+        elif step == "analyze_layers":
+            self.stacked_analysis = make_stacked_analysis(warnings=warnings)
+        elif step == "dress":
+            self.dress_warnings = warnings
+        elif step == "build_shape":
+            self.shape_result = self.shape_result.model_copy(update={"warnings": warnings})
+        elif step == "export":
+            self.export_warnings = warnings
+        else:
+            raise ValueError(step)
+
     # ---- book-keeping ----------------------------------------------------
     def _enter(self, name: str, **args) -> None:
         self.calls.append(SimpleNamespace(name=name, args=args))
@@ -563,17 +583,59 @@ def wears_items(request: BuildRequest) -> bool:
     return len(request.outfit.items) > 0
 
 
+def said(warnings) -> list[tuple[str, str]]:
+    """Each reported warning as (stage, sentence): the word before the first
+    colon, and what follows it (blanks around it aside)."""
+    pairs = []
+    for warning in warnings:
+        assert isinstance(warning, str)
+        stage, colon, sentence = warning.partition(":")
+        assert colon and stage in STAGES, f"warning without a stage prefix: {warning!r}"
+        pairs.append((stage, sentence.strip()))
+    return pairs
+
+
+def warnings_by_the_book(world: World, *, worn: bool, interpreted: bool = True) -> list[list[tuple[str, str]]]:
+    """What L7 and L9 say ``BuildReport.warnings`` holds for the stand-ins of
+    ``world`` (Blender's own warning aside), as (stage, sentence) pairs: every
+    stage's warnings in the order the steps ran, and NO SENTENCE TWICE - a
+    warning that was already collected under the same prefix is left out, so
+    each one stands at the place of its first occurrence.
+
+    A piece that wears items gets two lists, because the contract can be read
+    both ways about where the stacked drawing's 'sketch:' warnings stand:
+    where that step ran (after the 'interpret:' warnings), or with the other
+    'sketch:' warnings (before them).
+
+    worn         the piece wears items (``analyze_layers`` and ``dress`` run)
+    interpreted  ``interpret`` runs (no recipe file is used)
+    """
+    own = [("sketch", text) for text in world.analysis.warnings]
+    reply = [("interpret", text) for text in world.interpret_result.warnings] if interpreted else []
+    stacked = [("sketch", text) for text in world.stacked_analysis.warnings] if worn else []
+    dress_warnings = world.dress_result.warnings if world.dress_result is not None else world.dress_warnings
+    dressed = [("items", text) for text in dress_warnings] if worn else []
+    later = [("shape", text) for text in world.shape_result.warnings] + [("export", text) for text in world.export_warnings]
+    orders = [own + reply + stacked + dressed + later]
+    if worn:
+        orders.append(own + stacked + reply + dressed + later)
+    return [list(dict.fromkeys(order)) for order in orders]
+
+
 def check_warnings(report: BuildReport, world: World) -> None:
     """L7 / L9: every warning carries its stage prefix; nothing is lost; the
-    warnings come in the order the steps ran.
+    warnings come in the order the steps ran; no sentence is listed twice.
 
     Without items that is the plain stage order.  With items the stacked
     drawing's warnings are 'sketch:' warnings that come AFTER the piece's own
     'sketch:' warnings and BEFORE the 'items:' warnings of ``dress``; whether
     they stand before or after the 'interpret:' warnings is not judged (the
-    contract can be read both ways)."""
+    contract can be read both ways).  A sentence the piece's own reading gave
+    already is not repeated for the stacked drawing (L7) and stays where it
+    first stood."""
+    assert len(set(report.warnings)) == len(report.warnings), f"a warning is listed twice: {report.warnings!r}"
     stacked = world.ran("analyze_layers")
-    late_sketch = [text for text in world.stacked_analysis.warnings] if stacked else []
+    late_sketch = [text for text in world.stacked_analysis.warnings if text not in world.analysis.warnings] if stacked else []
     order = []
     for warning in report.warnings:
         assert isinstance(warning, str)
@@ -802,10 +864,21 @@ def draw_sketch(path: Path, kind: str = "figure", size: int = 96) -> Path:
             shape builder promises a result at every ``mesh_step``, see
             contracts/shape.py, G12)
     blank   nothing at all (a white page)
+    ring    a dark ring that does not quite join up: a small opening at the
+            top.  Reading it gives a warning - the opening is treated as
+            closed (contracts/sketch.py, G13) - so this is a drawing whose
+            OWN reading has something to say.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     image = Image.new("RGB", (size, size), (255, 255, 255))
+    if kind == "ring":
+        s = size / 96.0
+        ImageDraw.Draw(image).arc(
+            [12 * s, 12 * s, 84 * s, 84 * s], start=-86, end=266, fill=(20, 20, 20), width=max(int(round(6 * s)), 2)
+        )
+        image.save(path)
+        return path
     if kind == "figure":
         s = size / 96.0
         pen = ImageDraw.Draw(image)
@@ -1015,6 +1088,8 @@ def kit():
         same_mesh=same_mesh,
         check_prompt_files=check_prompt_files,
         check_warnings=check_warnings,
+        said=said,
+        warnings_by_the_book=warnings_by_the_book,
         check_timings=check_timings,
         check_report=check_report,
         check_prompt_report=check_prompt_report,

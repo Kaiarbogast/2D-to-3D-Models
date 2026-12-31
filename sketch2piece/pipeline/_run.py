@@ -397,6 +397,17 @@ def _prefixed(stage: str, notes: Any) -> list[str]:
     return [f"{stage}: {note}" for note in (notes or ())]
 
 
+def _without_repeats(notes: list[str]) -> tuple[str, ...]:
+    """The collected warnings with no sentence twice (rule L7).
+
+    A warning whose whole text, prefix included, was already collected is
+    left out; the first one keeps its place.  Texts that differ in any
+    character are different warnings and both stay.  An empty list gives an
+    empty tuple.
+    """
+    return tuple(dict.fromkeys(notes))
+
+
 def _since(start: float) -> float:
     """Seconds since ``start`` (never negative)."""
     return max(0.0, time.perf_counter() - start)
@@ -612,7 +623,9 @@ def build_piece(request: BuildRequest, deps: Deps | None = None) -> BuildReport:
         outfit=request.outfit,
         recipe_origin=origin,
         stats=shaped.stats,
-        warnings=tuple(warnings),
+        # With items the piece is read twice (on its own, then with its items)
+        # and both readings report the piece's own notes: say each once.
+        warnings=_without_repeats(warnings),
         timings_s=timings,
         blender_used=blender_used,
         blender_version=blender_version,

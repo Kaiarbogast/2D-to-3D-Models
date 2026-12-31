@@ -402,6 +402,93 @@ def test_property_stage_errors_always_pass_through_unchanged(kit, make_request, 
 
 
 # --------------------------------------------------------------------------
+# L7: no sentence twice
+# --------------------------------------------------------------------------
+_STOCK_SENTENCES = [
+    "the outline does not quite join up",
+    "The outline does not quite join up",
+    "the outline does not quite join up.",
+    "item 2 has nothing to show",
+    "item 3 has nothing to show",
+    "sketch: the outline does not quite join up",
+    "items: nothing of 'cape_2' is visible",
+    "x",
+]
+"""A small stock, so that the stages keep saying the same things - and things
+that only look the same."""
+stage_warnings_lists = st.lists(st.one_of(st.sampled_from(_STOCK_SENTENCES), one_line), max_size=5).map(tuple)
+"""What one stage warns about: a few sentences, repeats included."""
+
+
+@MANY
+@given(
+    own=stage_warnings_lists,
+    reply=stage_warnings_lists,
+    stacked=stage_warnings_lists,
+    dressed=stage_warnings_lists,
+    shaped=stage_warnings_lists,
+    exported=stage_warnings_lists,
+    worn=st.booleans(),
+    from_file=st.booleans(),
+    blender=st.sampled_from(["off", "not found", "fails", "works"]),
+)
+@example(
+    own=("x", "x"), reply=("x",), stacked=("x", "the outline does not quite join up", "x"), dressed=("x", "x"),
+    shaped=("x",), exported=("x", "x"), worn=True, from_file=False, blender="off",
+)
+@example(
+    own=("the outline does not quite join up",), reply=(), stacked=("the outline does not quite join up",),
+    dressed=(), shaped=(), exported=(), worn=True, from_file=True, blender="not found",
+)
+@example(
+    own=("x", "The outline does not quite join up", "x"), reply=("x", "x"), stacked=("x",), dressed=("x",),
+    shaped=("x", "x", "x"), exported=("x",), worn=False, from_file=False, blender="fails",
+)
+def test_property_L7_the_report_lists_the_stage_order_list_without_later_repeats(
+    kit, sketch_file, tmp_path, own, reply, stacked, dressed, shaped, exported, worn, from_file, blender
+):
+    """Whatever the stages warn about, and however often they say the same
+    thing: ``BuildReport.warnings`` is the list of all their warnings in the
+    order the steps ran, each with its stage's prefix, with every later
+    repeat of a sentence already collected (prefix included) left out - and
+    report.json lists the same."""
+    case = fresh(tmp_path)
+    world = kit.World()
+    for step, warnings in (("analyze", own), ("interpret", reply), ("analyze_layers", stacked), ("dress", dressed),
+                           ("build_shape", shaped), ("export", exported)):
+        world.say(step, warnings)
+    outfit = kit.standin_outfit() if worn else Outfit()
+    settings_ = dict(
+        sketch=sketch_file, out_dir=case / "the piece", name="piece", outfit=outfit,
+        item_pictures=pictures_for(case, outfit), blender=BlenderMode.OFF if blender == "off" else BlenderMode.AUTO,
+    )
+    if from_file:
+        recipe_file = case / "saved.json"
+        recipe_file.write_text(kit.standin_recipe().model_dump_json(), encoding="utf-8")
+        settings_["recipe_file"] = recipe_file
+    world.blender_found = None if blender in ("off", "not found") else case / "blender-program"
+    if blender == "fails":
+        world.raise_in["finish_in_blender"] = BlenderRunError("STANDIN-BLENDER-TROUBLE")
+    request = BuildRequest(**settings_)
+
+    report = build_piece(request, world.deps())
+
+    assert len(set(report.warnings)) == len(report.warnings), f"a warning is listed twice: {report.warnings!r}"
+    got = kit.said(report.warnings)
+    # Blender's own word (L5) comes last and is not a stage's sentence
+    of_blender = [pair for pair in got if pair[0] == "blender"]
+    if blender in ("not found", "fails"):
+        assert len(of_blender) >= 1 and got[-len(of_blender):] == of_blender, report.warnings
+    if of_blender:
+        assert got[-len(of_blender):] == of_blender, f"a 'blender:' warning that is not at the end: {report.warnings!r}"
+        got = got[: -len(of_blender)]
+    allowed = kit.warnings_by_the_book(world, worn=worn, interpreted=not from_file)
+    assert got in allowed, f"reported: {got!r}\nby the rule: {allowed[0]!r}"
+    data = json.loads(kit.read_text(request.out_dir / REPORT_FILE))
+    assert list(data["warnings"]) == list(report.warnings), "report.json must list what the report lists"
+
+
+# --------------------------------------------------------------------------
 # recipe files
 # --------------------------------------------------------------------------
 @SOME

@@ -1477,6 +1477,170 @@ class TestItemsWarningsAndTimings:
         assert report.timings_s["total"] < 30.0
 
 
+# ==========================================================================
+# build_piece - L7 NO SENTENCE TWICE (revision 3.1)
+# ==========================================================================
+SAME = "SAME-WARN the outline does not quite join up"
+OTHER = "OTHER-WARN something else altogether"
+
+ONE_CHARACTER_APART = [
+    ("a capital", "the outline does not quite join up", "The outline does not quite join up"),
+    ("a full stop", "the outline does not quite join up", "the outline does not quite join up."),
+    ("a number", "item 2 has nothing to show", "item 3 has nothing to show"),
+    ("an accent", "the cafe is too small", "the caf\u00e9 is too small"),
+    ("one letter more", "a very small picture", "a very small pictures"),
+    ("a blank inside", "the outline is open", "the out line is open"),
+    ("quoting a stage", "the outline is open", "sketch: the outline is open"),
+]
+"""Pairs of warnings that are NOT the same sentence, however alike they look."""
+
+
+class TestNoSentenceTwice:
+    """L7: "a warning whose whole text (prefix included) has already been
+    collected is not added again."  A piece that wears items is read twice -
+    on its own, then with its items - and both readings report what the
+    piece's own drawing has to say."""
+
+    @staticmethod
+    def in_the_file(request, kit) -> list[tuple[str, str]]:
+        """The warnings report.json lists, as (stage, sentence)."""
+        return kit.said(kit.load_report(request.out_dir)["warnings"])
+
+    def test_L7_the_pieces_own_warning_is_not_repeated_for_the_piece_with_its_items(self, world, make_dressed_request, kit):
+        world.say("analyze", (SAME, "SKETCH-WARN-2 very small picture"))
+        world.say("analyze_layers", (SAME, "STACK-WARN-2 the sword is very small"))
+        request = make_dressed_request()
+        report = build_piece(request, world.deps())
+        assert len([w for w in report.warnings if SAME in w]) == 1, f"the same sentence is listed twice: {report.warnings!r}"
+        got = kit.said(report.warnings)
+        # ... at the place of its first occurrence: where the piece's own reading said it
+        assert got[0] == ("sketch", SAME)
+        places = [got.index(("sketch", text)) for text in (SAME, "SKETCH-WARN-2 very small picture", "STACK-WARN-2 the sword is very small")]
+        assert places == sorted(places), report.warnings
+        assert got in kit.warnings_by_the_book(world, worn=True)
+        assert self.in_the_file(request, kit) == got, "report.json must list what the report lists"
+        kit.check_report(report, request, world)
+
+    def test_L7_a_stacked_drawing_with_nothing_new_to_say_adds_nothing(self, world, make_dressed_request, kit):
+        both = ("SAME-1 the paper is grey", "SAME-2 the outline does not quite join up")
+        world.say("analyze", both)
+        world.say("analyze_layers", tuple(reversed(both)))
+        request = make_dressed_request()
+        report = build_piece(request, world.deps())
+        got = kit.said(report.warnings)
+        assert [sentence for stage, sentence in got if stage == "sketch"] == list(both), report.warnings
+        assert self.in_the_file(request, kit) == got
+        kit.check_report(report, request, world)
+
+    @pytest.mark.parametrize("turned_round", [False, True], ids=["as listed", "the other way round"])
+    @pytest.mark.parametrize("label, first, second", ONE_CHARACTER_APART, ids=[pair[0] for pair in ONE_CHARACTER_APART])
+    def test_L7_warnings_that_differ_in_one_character_both_stay(
+        self, world, make_dressed_request, kit, label, first, second, turned_round
+    ):
+        if turned_round:
+            first, second = second, first
+        world.say("analyze", (first,))
+        world.say("analyze_layers", (second, first))
+        request = make_dressed_request()
+        report = build_piece(request, world.deps())
+        got = kit.said(report.warnings)
+        assert [sentence for stage, sentence in got if stage == "sketch"] == [first, second], report.warnings
+        assert self.in_the_file(request, kit) == got
+
+    def test_L7_the_same_words_from_different_stages_stay_once_for_each_stage(self, world, make_dressed_request, kit):
+        for step in ("analyze", "interpret", "analyze_layers", "dress", "build_shape", "export"):
+            world.say(step, (SAME,))
+        request = make_dressed_request()
+        report = build_piece(request, world.deps())
+        # (the two readings of the drawing are both 'sketch:' - that one is said once)
+        assert kit.said(report.warnings) == [(stage, SAME) for stage in ("sketch", "interpret", "items", "shape", "export")]
+        assert self.in_the_file(request, kit) == kit.said(report.warnings)
+        kit.check_report(report, request, world)
+
+    def test_L7_a_long_mixed_list_keeps_each_sentence_where_it_first_stood(self, world, make_dressed_request, kit):
+        a, b, c, d, e, f = (f"WARN-{letter} sentence {letter}" for letter in "ABCDEF")
+        world.say("analyze", (a, b, a))
+        world.say("interpret", (a, e, e))
+        world.say("analyze_layers", (b, c, a, c))
+        world.say("dress", (a, d, d, a))
+        world.say("build_shape", (a, a))
+        world.say("export", (f, a, f))
+        request = make_dressed_request()
+        report = build_piece(request, world.deps())
+        own, late = [("sketch", a), ("sketch", b)], [("sketch", c)]
+        reply = [("interpret", a), ("interpret", e)]
+        rest = [("items", a), ("items", d), ("shape", a), ("export", f), ("export", a)]
+        # the stacked drawing's new sentence stands where that step ran - or with the other
+        # 'sketch:' warnings: the contract can be read both ways
+        allowed = [own + reply + late + rest, own + late + reply + rest]
+        assert kit.warnings_by_the_book(world, worn=True) == allowed, "(the helper spells the rule out the same way)"
+        assert kit.said(report.warnings) in allowed, report.warnings
+        assert self.in_the_file(request, kit) == kit.said(report.warnings)
+
+    def test_L7_without_items_nothing_changes(self, world, make_request, kit):
+        # the stand-ins of the item steps would say the same thing - but nobody asks them
+        world.say("analyze", (SAME, "SKETCH-WARN-2 very small picture"))
+        world.say("analyze_layers", (SAME,))
+        world.say("dress", (SAME,))
+        request = make_request()
+        report = build_piece(request, world.deps())
+        assert kit.said(report.warnings) == [
+            ("sketch", SAME),
+            ("sketch", "SKETCH-WARN-2 very small picture"),
+            ("interpret", "INTERPRET-WARN-1 the field 'base' was not usable"),
+            ("shape", "SHAPE-WARN-1 a part was too thin"),
+            ("export", "EXPORT-WARN-1 the preview is small"),
+        ]
+        assert self.in_the_file(request, kit) == kit.said(report.warnings)
+        kit.check_report(report, request, world)
+
+    @pytest.mark.parametrize(
+        "step, stage", [("analyze", "sketch"), ("interpret", "interpret"), ("build_shape", "shape"), ("export", "export")]
+    )
+    def test_L7_a_stage_that_says_the_same_thing_twice_is_listed_once(self, world, make_request, kit, step, stage):
+        world.say(step, (SAME, OTHER, SAME, SAME, OTHER))
+        request = make_request()
+        report = build_piece(request, world.deps())
+        got = kit.said(report.warnings)
+        assert [sentence for said_by, sentence in got if said_by == stage] == [SAME, OTHER], report.warnings
+        assert got in kit.warnings_by_the_book(world, worn=False)
+        assert self.in_the_file(request, kit) == got
+        kit.check_report(report, request, world)
+
+    @pytest.mark.parametrize("step, stage", [("analyze_layers", "sketch"), ("dress", "items")])
+    def test_L7_an_item_step_that_says_the_same_thing_twice_is_listed_once(
+        self, world, make_dressed_request, kit, step, stage
+    ):
+        world.say(step, (SAME, OTHER, SAME, SAME, OTHER))
+        request = make_dressed_request()
+        report = build_piece(request, world.deps())
+        got = kit.said(report.warnings)
+        told = [sentence for said_by, sentence in got if said_by == stage and sentence in (SAME, OTHER)]
+        assert told == [SAME, OTHER], report.warnings
+        assert got in kit.warnings_by_the_book(world, worn=True)
+        assert self.in_the_file(request, kit) == got
+        kit.check_report(report, request, world)
+
+    def test_L7_a_recipe_file_changes_nothing_about_it(self, world, make_dressed_request, tmp_path, kit):
+        world.say("analyze", (SAME, OTHER))
+        world.say("analyze_layers", (OTHER, SAME, "STACK-WARN-2 the sword is very small"))
+        request = make_dressed_request(recipe_file=write_recipe(tmp_path / "saved.json", kit.standin_recipe()))
+        report = build_piece(request, world.deps())
+        got = kit.said(report.warnings)
+        assert [sentence for stage, sentence in got if stage == "sketch"] == [SAME, OTHER, "STACK-WARN-2 the sword is very small"]
+        assert got in kit.warnings_by_the_book(world, worn=True, interpreted=False)
+        kit.check_report(report, request, world)
+
+    def test_L7_blenders_own_warning_still_comes_last_and_once(self, world, make_dressed_request, kit):
+        world.blender_found = None
+        world.say("analyze", (SAME,))
+        world.say("analyze_layers", (SAME,))
+        report = build_piece(make_dressed_request(blender=BlenderMode.AUTO), world.deps())
+        got = kit.said(report.warnings)
+        assert [stage for stage, _ in got].count("blender") == 1 and got[-1][0] == "blender", report.warnings
+        assert got[:-1] in kit.warnings_by_the_book(world, worn=True)
+
+
 class TestItemsErrors:
     @pytest.mark.parametrize(
         "stage, error_type",
@@ -3023,6 +3187,56 @@ class TestMainItemsRefused:
 # ==========================================================================
 FULL_QUESTION = {"subject", "style", "thickness", "base", "back", "parts"}
 SHORT_QUESTION = {"style", "thickness", "base"}
+
+
+class TestMainNoSentenceTwice:
+    """L7 through the real tool: a drawing whose OWN reading has something to
+    say (a ring that does not quite join up - its opening is treated as
+    closed, and a warning says so), built without and with an item.  With an
+    item the piece is read twice; the report and the printed summary still
+    say it once."""
+
+    @staticmethod
+    def times_printed(run, warning: str) -> int:
+        """How often the printed text holds the warning's sentence (its first
+        forty characters, line breaks and runs of blanks aside)."""
+        sentence = " ".join(warning.partition(":")[2].split())[:40]
+        return " ".join(run.out.split()).count(sentence)
+
+    def test_main_the_pieces_own_warning_is_listed_once_when_it_wears_an_item(self, kit, item_files, tmp_path):
+        ring = kit.draw_sketch(tmp_path / "inputs" / "open ring.png", kind="ring", size=192)
+        plain_out, worn_out = tmp_path / "plain", tmp_path / "worn"
+        plain = kit.run_cli(item_build(ring, plain_out))
+        finished(plain, 0)
+        own = [w for w in kit.load_report(plain_out)["warnings"] if w.startswith("sketch:")]
+        assert own, "(reading the open ring gives a warning: its opening is treated as closed - contracts/sketch.py G13)"
+        assert all(self.times_printed(plain, warning) >= 1 for warning in own), "(the summary lists the warnings)"
+
+        worn = kit.run_cli(item_build(ring, worn_out, item_spec(item_files["old-hat"])))
+        finished(worn, 0)
+        warnings = kit.load_report(worn_out)["warnings"]
+        assert len(set(warnings)) == len(warnings), f"report.json lists a warning twice: {warnings}"
+        for warning in own:
+            assert warnings.count(warning) == 1, f"report.json lists {warning!r} {warnings.count(warning)} times"
+            assert self.times_printed(worn, warning) == self.times_printed(plain, warning), (
+                f"the printed summary says it {self.times_printed(worn, warning)} time(s) for the piece with an item "
+                f"and {self.times_printed(plain, warning)} time(s) for the piece on its own:\n{worn.out[-1200:]}"
+            )
+
+    def test_main_several_items_do_not_repeat_it_either(self, kit, item_files, tmp_path):
+        ring = kit.draw_sketch(tmp_path / "inputs" / "open ring.png", kind="ring", size=192)
+        plain_out, worn_out = tmp_path / "plain", tmp_path / "worn"
+        finished(kit.run_cli(item_build(ring, plain_out)), 0)
+        own = [w for w in kit.load_report(plain_out)["warnings"] if w.startswith("sketch:")]
+        assert own, "(reading the open ring gives a warning)"
+        worn = kit.run_cli(item_build(
+            ring, worn_out, item_spec(item_files["sword"], placement="beside"), item_spec(item_files["old-hat"]),
+            item_spec(item_files["cape_2"], placement="behind"),
+        ))
+        finished(worn, 0)
+        warnings = kit.load_report(worn_out)["warnings"]
+        assert len(set(warnings)) == len(warnings), f"report.json lists a warning twice: {warnings}"
+        assert all(warnings.count(warning) == 1 for warning in own), warnings
 
 
 def asked(out) -> set[str]:

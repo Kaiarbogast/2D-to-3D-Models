@@ -9,23 +9,37 @@ Written from ``contracts/sketch.py`` (and, for the rule on safe file names,
    the documented warnings, every documented error, and "the source is never
    modified and nothing is written to disk".
 
-Test names carry the rule they check (``test_G4_...``).
+Revision 3 of the contract added three more parts at the end of the file:
+
+3. the new data: ``Region.layer``, the player's ``picture``, ``layer_boxes``,
+   ``base_ids``, ``row_solidity``, ``base_box``, ``SketchLayer``;
+4. ``analyze`` again: coloured outlines (G7), the picture (G12) and nearly
+   closed outlines (G13);
+5. ``analyze_layers`` - a base drawing with items stacked on it (A1-A7) and
+   every documented error.
+
+Test names carry the rule they check (``test_G4_...``, ``test_A3_...``).
 """
 
 from __future__ import annotations
 
 import inspect
 import json
+import math
 import os
+import re
 from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 from pydantic import ValidationError
 
 from contracts.common import RESERVED_NAMES, SAFE_NAME_PATTERN, Sketch2PieceError, is_safe_name
+import sketch2piece.sketch as sketch_module
 from contracts.sketch import (
+    MAX_LAYERS,
+    MAX_PICTURE_SCALE,
     MAX_RASTER,
     MAX_REGIONS,
     MIN_RASTER,
@@ -36,10 +50,19 @@ from contracts.sketch import (
     SketchEmptyError,
     SketchError,
     SketchInputError,
+    SketchLayer,
     SketchOptions,
     derive_regions,
 )
 from sketch2piece.sketch import analyze
+
+
+def analyze_layers(*args, **kwargs):
+    """The module's second entry point.  It is looked up when a test calls it,
+    so that the tests of ``analyze`` still run on a module that does not offer
+    ``analyze_layers`` yet (the tests that need it then fail one by one)."""
+    return sketch_module.analyze_layers(*args, **kwargs)
+
 
 FAST = SketchOptions(work_size=48)
 MID = SketchOptions(work_size=64)
@@ -120,6 +143,8 @@ def test_constants_have_the_documented_values():
     assert MAX_REGIONS == 32
     assert MIN_RASTER == 8
     assert MAX_RASTER == 512
+    assert MAX_PICTURE_SCALE == 4
+    assert MAX_LAYERS == 12
 
 
 def test_error_classes_form_the_documented_family():
@@ -660,6 +685,8 @@ def test_options_defaults():
     assert options.background_tolerance == 48
     assert options.min_region_fraction == pytest.approx(0.003)
     assert options.close_gaps_px == 2
+    assert options.gap_ratio == pytest.approx(0.25)
+    assert options.keep_picture is True
 
 
 OPTION_LIMITS = [
@@ -673,6 +700,11 @@ OPTION_LIMITS = [
     ("min_region_fraction", 0.2, 0.2001),
     ("close_gaps_px", 0, -1),
     ("close_gaps_px", 8, 9),
+    ("gap_ratio", 0.0, -0.001),
+    ("gap_ratio", 0.5, 0.5001),
+    ("gap_ratio", 0.25, float("nan")),
+    ("keep_picture", False, "perhaps"),
+    ("keep_picture", True, None),
     ("background", (0, 0, 0), (0, 0, -1)),
     ("background", (255, 255, 255), (256, 0, 0)),
     ("background", None, (1, 2)),
@@ -753,13 +785,22 @@ def test_safe_name_is_false_for_anything_that_is_not_text(thing):
 
 
 def test_module_offers_the_documented_entry_point():
-    import sketch2piece.sketch as module
-
-    assert isinstance(module, SketchAnalyzer)
     parameters = inspect.signature(analyze).parameters
     assert list(parameters) == ["source", "options"]
     assert parameters["options"].default is None
     assert parameters["source"].default is inspect.Parameter.empty
+
+
+def test_module_offers_both_documented_entry_points():
+    from sketch2piece.sketch import analyze as first, analyze_layers as second  # the documented import
+
+    assert first is analyze and callable(second)
+    assert isinstance(sketch_module, SketchAnalyzer)
+    parameters = inspect.signature(second).parameters
+    assert list(parameters) == ["base", "extras", "options"]
+    assert parameters["base"].default is inspect.Parameter.empty
+    assert parameters["extras"].default is not inspect.Parameter.empty  # may be left out (A1)
+    assert parameters["options"].default is None
 
 
 # ==========================================================================
@@ -1195,16 +1236,39 @@ def test_G7_small_mark_inside_a_region_is_detail_whatever_its_colour(kit):
 
 
 def test_G7_a_region_inside_another_but_covering_15_percent_or_more_is_fill(kit):
+    # a yellow blob (a square with a bump on every side - nothing like a stroke,
+    # and only a quarter of its edge lies against the patch) with a red patch
+    # of 20 % of the drawing in one corner of it
+    picture = kit.canvas(180, 180)
+    kit.put_rect(picture, 40, 40, 140, 140, kit.YELLOW)
+    for top, left in ((20, 80), (140, 80), (80, 20), (80, 140)):
+        kit.put_rect(picture, top, left, top + 20, left + 20, kit.YELLOW)
+    kit.put_rect(picture, 50, 50, 98, 98, kit.RED)
+    result = analyze(picture, MID)
+    kit.check_guarantees(result, MID)
+    assert names(kit, result) == ["yellow", "red"]
+    blob, patch = result.regions
+    assert kit.edge_share(result.labels, blob.id) < 1 / 3 - 0.04
+    assert patch.inside == blob.id
+    assert patch.area_px > 0.17 * result.silhouette_area_px
+    assert [r.kind for r in result.regions] == [RegionKind.FILL, RegionKind.FILL]
+
+
+def test_G7_a_large_core_inside_a_ring_is_never_detail(kit):
+    # revision 3: the ring round the core may count as a coloured outline (it is
+    # five times longer than thick and 3/8 of its edge lies against the core) or
+    # as a solid region - either way the core, 36 % of the drawing, is no DETAIL
     picture = kit.canvas(120, 120)
     kit.put_disc(picture, 60, 60, 50, kit.YELLOW)
-    kit.put_disc(picture, 60, 60, 30, kit.RED)  # 36 % of the drawing
+    kit.put_disc(picture, 60, 60, 30, kit.RED)
     result = analyze(picture, MID)
     kit.check_guarantees(result, MID)
     assert names(kit, result) == ["yellow", "red"]
     ring, core = result.regions
-    assert core.inside == ring.id
     assert core.area_px > 0.25 * result.silhouette_area_px
-    assert [r.kind for r in result.regions] == [RegionKind.FILL, RegionKind.FILL]
+    assert core.kind is RegionKind.FILL
+    assert ring.kind in (RegionKind.FILL, RegionKind.OUTLINE)
+    assert core.inside == (ring.id if ring.kind is RegionKind.FILL else None)
 
 
 def test_G7_small_mark_that_reaches_the_paper_is_fill_not_detail(kit):
@@ -1256,14 +1320,18 @@ def test_G7_large_areas_are_fill_whatever_their_colour(kit):
     assert [r.kind for r in dark.regions] == [RegionKind.FILL, RegionKind.FILL]
 
 
-def test_G7_thin_but_light_line_is_not_outline(kit):
+def test_G7_thin_light_line_around_a_fill_is_outline_too(kit):
+    # revision 3: a stroke need not be dark - a light line drawn round a fill
+    # has about half of its edge against the fill, and a third is enough
     result = analyze(kit.outlined_disc(line_color=kit.YELLOW, fill=kit.SKY), MID)
     kit.check_guarantees(result, MID)
     assert names(kit, result) == ["sky", "yellow"]
-    assert all(r.kind is not RegionKind.OUTLINE for r in result.regions)
     fill, line = result.regions
-    assert fill.inside == line.id  # the light line is a solid region like any other ...
-    assert [r.kind for r in result.regions] == [RegionKind.FILL, RegionKind.FILL]  # ... and 88 % is no detail
+    assert kit.edge_share(result.labels, line.id) > 1 / 3 + 0.05
+    assert line.kind is RegionKind.OUTLINE
+    assert fill.enclosed_by == line.id
+    assert fill.inside is None  # looked through, the line reaches the paper
+    assert fill.kind is RegionKind.FILL
 
 
 SIZES_AND_WORK_SIZES = [
@@ -1373,7 +1441,7 @@ def test_G10_inside_of_a_closed_outline_is_a_region(kit):
 
 
 def test_G10_wide_opening_makes_the_inside_background(kit):
-    result = analyze(kit.drawing("ring_wide_gap"), MID)  # half of one side is missing
+    result = analyze(kit.drawing("ring_wide_gap"), MID)  # three quarters of one side are missing
     kit.check_guarantees(result, MID)
     assert names(kit, result) == ["black"]
     assert kit.fill_ratio(result) < 0.6
@@ -1428,7 +1496,9 @@ def test_option_close_gaps_larger_value_bridges_a_larger_gap(kit):
     kit.check_guarantees(closed, bridging)
     assert kit.fill_ratio(closed) > 0.9
 
-    never = SketchOptions(work_size=64, close_gaps_px=0)
+    # (revision 3: the opening is also small against the area it closes off, so
+    # rule G13 has to be switched off as well to see it stay open)
+    never = SketchOptions(work_size=64, close_gaps_px=0, gap_ratio=0)
     opened = analyze(picture, never)
     kit.check_guarantees(opened, never)
     assert kit.fill_ratio(opened) < 0.6
@@ -1908,5 +1978,1919 @@ def test_file_source_is_not_modified_and_nothing_is_written(kit, tmp_path, monke
         analyze(pictures / "missing.png", FAST)
 
     assert good.read_bytes() == content
+    assert snapshot(tmp_path) == before  # nothing new, nothing changed, anywhere
+    assert list(workdir.iterdir()) == []
+
+
+# ==========================================================================
+# PART 3 - revision 3: the new data (layers, picture, layer boxes, base ids)
+# ==========================================================================
+def wide_map() -> np.ndarray:
+    """8 rows x 12 columns: the three regions of ``hand_map`` on a wider page."""
+    lab = np.zeros((8, 12), dtype=np.uint8)
+    lab[:, :8] = hand_map()
+    return lab
+
+
+def some_picture(height: int, width: int, scale: int, seed: int = 0) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    return rng.integers(0, 256, size=(height * scale, width * scale, 3), dtype=np.uint8)
+
+
+def test_region_layer_defaults_to_the_base_drawing_and_has_limits():
+    record = SketchAnalysis.from_labels(hand_map(), COLORS3).regions[0].model_dump()
+    assert record["layer"] == 0
+    without = {key: value for key, value in record.items() if key != "layer"}
+    assert Region(**without).layer == 0
+    for allowed in (0, 1, MAX_LAYERS):
+        assert Region(**{**record, "layer": allowed}).layer == allowed
+    for refused in (-1, MAX_LAYERS + 1, 1.5, "top", None, [1]):
+        with pytest.raises(ValidationError):
+            Region(**{**record, "layer": refused})
+
+
+def test_derive_regions_layers_default_to_zero():
+    assert [r.layer for r in derive_regions(hand_map(), COLORS3)] == [0, 0, 0]
+    assert [r.layer for r in derive_regions(hand_map(), COLORS3, None, None)] == [0, 0, 0]
+    assert [r.layer for r in derive_regions(hand_map(), COLORS3, layers=None)] == [0, 0, 0]
+
+
+GOOD_LAYERS = {
+    "list": lambda: [0, 1, 2],
+    "tuple": lambda: (0, 0, MAX_LAYERS),
+    "array": lambda: np.array([2, 0, 1]),
+    "small_array": lambda: np.array([3, 3, 3], dtype=np.uint8),
+    "numpy_numbers": lambda: [np.uint8(3), np.int64(0), 7],
+    "one_shot": lambda: iter([1, 1, 1]),
+    "all_top": lambda: [MAX_LAYERS] * 3,
+}
+
+
+@pytest.mark.parametrize("case", sorted(GOOD_LAYERS))
+def test_derive_regions_takes_one_layer_per_region(case):
+    wanted = [int(value) for value in GOOD_LAYERS[case]()]
+    regions = derive_regions(hand_map(), COLORS3, None, GOOD_LAYERS[case]())
+    assert [r.layer for r in regions] == wanted
+    assert all(type(r.layer) is int for r in regions)
+    # nothing else depends on the layers
+    plain = derive_regions(hand_map(), COLORS3)
+    for with_layer, without in zip(regions, plain):
+        assert with_layer.model_dump(exclude={"layer"}) == without.model_dump(exclude={"layer"})
+
+
+BAD_LAYERS = {
+    "too_few": [0, 1],
+    "too_many": [0, 1, 2, 0],
+    "empty": [],
+    "true": [0, 1, True],
+    "false": [False, 0, 0],
+    "numpy_bool": [0, np.True_, 0],
+    "whole_float": [0, 1.0, 2],
+    "numpy_float": [0, np.float64(1.0), 0],
+    "fraction": [0, 0.5, 0],
+    "text_entry": [0, "1", 2],
+    "text": "012",
+    "none_entry": [0, None, 2],
+    "list_entry": [0, [1], 2],
+    "negative": [0, -1, 2],
+    "numpy_negative": [0, np.int64(-1), 2],
+    "above_the_limit": [0, MAX_LAYERS + 1, 2],
+    "huge": [0, 10**30, 2],
+    "a_number": 5,
+    "a_float": 1.5,
+    "an_object": object(),
+    "true_alone": True,
+}
+
+
+@pytest.mark.parametrize("case", sorted(BAD_LAYERS))
+def test_derive_regions_refuses_layers_that_are_not_layers(case):
+    with pytest.raises(ValueError):
+        derive_regions(hand_map(), COLORS3, None, BAD_LAYERS[case])
+    with pytest.raises(ValueError):
+        SketchAnalysis.from_labels(hand_map(), COLORS3, layers=BAD_LAYERS[case])
+
+
+def test_from_labels_layers_give_each_region_its_layer():
+    analysis = SketchAnalysis.from_labels(hand_map(), COLORS3, layers=[0, 2, 1])
+    assert [r.layer for r in analysis.regions] == [0, 2, 1]
+    plain = SketchAnalysis.from_labels(hand_map(), COLORS3)
+    assert [r.layer for r in plain.regions] == [0, 0, 0]
+    assert np.array_equal(analysis.labels, plain.labels)
+    assert (plain.picture, plain.layer_boxes, plain.base_ids) == (None, (), ())  # the documented defaults
+
+
+def test_layer_is_not_worked_out_from_the_label_map():
+    plain = SketchAnalysis.from_labels(hand_map(), COLORS3)
+    for layers in ([5, 5, 5], [0, MAX_LAYERS, 3], [1, 0, 0]):
+        regions = tuple(r.model_copy(update={"layer": layer}) for r, layer in zip(plain.regions, layers))
+        again = SketchAnalysis(width=8, height=8, labels=hand_map(), regions=regions)  # accepted as it is
+        assert [r.layer for r in again.regions] == layers
+
+
+def test_layers_are_written_to_json_and_read_back():
+    analysis = SketchAnalysis.from_labels(
+        hand_map(), COLORS3, layers=[0, 1, 0], layer_boxes=[(1, 1, 4, 4), (2, 2, 3, 3), None], base_ids=[1, None, 3]
+    )
+    data = json.loads(analysis.model_dump_json())
+    assert [r["layer"] for r in data["regions"]] == [0, 1, 0]
+    assert data["layer_boxes"] == [[1, 1, 4, 4], [2, 2, 3, 3], None]
+    assert data["base_ids"] == [1, None, 3]
+    again = SketchAnalysis.model_validate_json(analysis.model_dump_json())
+    assert again.regions == analysis.regions
+    assert again.layer_boxes == analysis.layer_boxes == ((1, 1, 4, 4), (2, 2, 3, 3), None)
+    assert again.base_ids == analysis.base_ids == (1, None, 3)
+
+
+# ---- the player's picture ---------------------------------------------------
+@pytest.mark.parametrize("scale", range(1, MAX_PICTURE_SCALE + 1))
+def test_picture_of_every_allowed_scale_is_accepted(scale):
+    for lab in (hand_map(), wide_map()):
+        height, width = lab.shape
+        picture = some_picture(height, width, scale)
+        analysis = SketchAnalysis.from_labels(lab, COLORS3, picture=picture)
+        assert isinstance(analysis.picture, np.ndarray) and analysis.picture.dtype == np.uint8
+        assert analysis.picture.shape == (height * scale, width * scale, 3)
+        assert np.array_equal(analysis.picture, picture)
+        assert analysis.picture_scale == scale
+        # the constructor takes it too, and the regions do not care
+        direct = SketchAnalysis(width=width, height=height, labels=lab, regions=analysis.regions, picture=picture)
+        assert np.array_equal(direct.picture, picture)
+        assert direct.regions == SketchAnalysis.from_labels(lab, COLORS3).regions
+
+
+def test_no_picture_means_no_picture_scale():
+    analysis = SketchAnalysis.from_labels(hand_map(), COLORS3)
+    assert analysis.picture is None and analysis.picture_scale is None
+    assert SketchAnalysis.from_labels(hand_map(), COLORS3, picture=None).picture is None
+
+
+def test_picture_is_kept_as_an_own_copy_and_takes_lists_and_whole_floats():
+    picture = some_picture(8, 8, 2)
+    analysis = SketchAnalysis.from_labels(hand_map(), COLORS3, picture=picture)
+    picture[:] = 0  # scribbling on the source afterwards does not reach the analysis
+    assert analysis.picture.any()
+    with pytest.raises(ValueError):
+        analysis.picture[0, 0, 0] = 1  # read-only
+    as_lists = SketchAnalysis.from_labels(hand_map(), COLORS3, picture=some_picture(8, 8, 1).tolist())
+    assert as_lists.picture.dtype == np.uint8 and np.array_equal(as_lists.picture, some_picture(8, 8, 1))
+    as_floats = SketchAnalysis.from_labels(hand_map(), COLORS3, picture=some_picture(8, 8, 1).astype(np.float64))
+    assert as_floats.picture.dtype == np.uint8 and np.array_equal(as_floats.picture, some_picture(8, 8, 1))
+
+
+BAD_PICTURES = {
+    "scale_5": lambda: np.zeros((40, 40, 3), np.uint8),
+    "scale_8": lambda: np.zeros((64, 64, 3), np.uint8),
+    "smaller_than_the_map": lambda: np.zeros((4, 4, 3), np.uint8),
+    "taller_only": lambda: np.zeros((16, 8, 3), np.uint8),
+    "wider_only": lambda: np.zeros((8, 16, 3), np.uint8),
+    "two_and_three": lambda: np.zeros((16, 24, 3), np.uint8),
+    "not_a_multiple": lambda: np.zeros((12, 12, 3), np.uint8),
+    "one_row_more": lambda: np.zeros((17, 16, 3), np.uint8),
+    "one_column_less": lambda: np.zeros((16, 15, 3), np.uint8),
+    "swapped_sides": lambda: np.zeros((12, 8, 3), np.uint8),
+    "empty": lambda: np.zeros((0, 0, 3), np.uint8),
+    "four_channels": lambda: np.zeros((8, 8, 4), np.uint8),
+    "one_channel": lambda: np.zeros((8, 8, 1), np.uint8),
+    "two_axes": lambda: np.zeros((8, 8), np.uint8),
+    "four_axes": lambda: np.zeros((1, 8, 8, 3), np.uint8),
+    "above_255": lambda: np.full((8, 8, 3), 256, np.int32),
+    "negative": lambda: np.full((8, 8, 3), -1, np.int16),
+    "fractions": lambda: np.full((8, 8, 3), 0.5),
+    "not_a_number": lambda: np.full((8, 8, 3), np.nan),
+    "infinite": lambda: np.full((8, 8, 3), np.inf),
+    "text": lambda: "picture.png",
+    "bytes": lambda: bytes(8 * 8 * 3),
+    "dict": lambda: {"pixels": []},
+    "objects": lambda: np.full((8, 8, 3), None, dtype=object),
+    "ragged": lambda: [[[1, 2, 3]], [[1, 2]]],
+    "a_number": lambda: 7,
+}
+
+
+@pytest.mark.parametrize("case", sorted(BAD_PICTURES))
+def test_analysis_refuses_a_picture_of_the_wrong_shape_or_content(case):
+    with pytest.raises(ValueError):
+        SketchAnalysis.from_labels(hand_map(), COLORS3, picture=BAD_PICTURES[case]())
+    regions = SketchAnalysis.from_labels(hand_map(), COLORS3).regions
+    with pytest.raises(ValidationError):
+        SketchAnalysis(width=8, height=8, labels=hand_map(), regions=regions, picture=BAD_PICTURES[case]())
+
+
+def test_picture_scale_must_be_the_same_for_height_and_width():
+    # 8 rows x 12 columns: (16, 36) would be 2 x for the rows and 3 x for the columns
+    for shape in ((16, 36, 3), (24, 24, 3), (8, 24, 3), (32, 12, 3)):
+        with pytest.raises(ValueError):
+            SketchAnalysis.from_labels(wide_map(), COLORS3, picture=np.zeros(shape, np.uint8))
+    assert SketchAnalysis.from_labels(wide_map(), COLORS3, picture=np.zeros((16, 24, 3), np.uint8)).picture_scale == 2
+
+
+def test_picture_is_left_out_of_json_and_dicts():
+    picture = some_picture(8, 8, 3)
+    analysis = SketchAnalysis.from_labels(hand_map(), COLORS3, warnings=["hello"], picture=picture)
+    assert "picture" not in analysis.model_dump()
+    assert "picture" not in analysis.model_dump(mode="json")
+    text = analysis.model_dump_json()
+    assert "picture" not in json.loads(text)
+    assert len(text) < 2000  # the 1 700 numbers of the picture are not in it
+
+    again = SketchAnalysis.model_validate_json(text)
+    assert again.picture is None and again.picture_scale is None
+    assert np.array_equal(again.labels, analysis.labels)
+    assert again.regions == analysis.regions and again.warnings == analysis.warnings
+    from_dict = SketchAnalysis.model_validate(analysis.model_dump())
+    assert from_dict.picture is None and from_dict.regions == analysis.regions
+    # the same JSON as an analysis that never had a picture
+    assert json.loads(text) == json.loads(SketchAnalysis.from_labels(hand_map(), COLORS3, warnings=["hello"]).model_dump_json())
+
+
+# ---- layer boxes --------------------------------------------------------------
+def test_layer_boxes_are_optional_and_take_none_for_a_drawing_that_put_nothing():
+    for boxes in ([(1, 1, 4, 4)], [(0, 0, 7, 7)], [None], [(1, 1, 6, 4), None, (0, 0, 0, 0), (7, 7, 7, 7)]):
+        analysis = SketchAnalysis.from_labels(hand_map(), COLORS3, layer_boxes=boxes)
+        assert analysis.layer_boxes == tuple(boxes)
+    assert SketchAnalysis.from_labels(hand_map(), COLORS3, layer_boxes=iter([(1, 1, 4, 4)])).layer_boxes == ((1, 1, 4, 4),)
+
+
+def test_layer_boxes_empty_allows_any_layers_otherwise_every_layer_needs_its_position():
+    assert SketchAnalysis.from_labels(hand_map(), COLORS3, layers=[0, 5, MAX_LAYERS]).layer_boxes == ()
+    box = (1, 1, 6, 4)
+    for layers, count, allowed in (
+        ([0, 0, 0], 1, True),
+        ([0, 1, 0], 1, False),
+        ([0, 1, 0], 2, True),
+        ([0, 1, 2], 2, False),
+        ([0, 1, 2], 3, True),
+        ([2, 2, 2], 3, True),  # positions may stay unused
+        ([0, 0, MAX_LAYERS], MAX_LAYERS, False),
+        ([0, 0, MAX_LAYERS], MAX_LAYERS + 1, True),
+    ):
+        if allowed:
+            analysis = SketchAnalysis.from_labels(hand_map(), COLORS3, layers=layers, layer_boxes=[box] * count)
+            assert len(analysis.layer_boxes) == count
+        else:
+            with pytest.raises(ValueError):
+                SketchAnalysis.from_labels(hand_map(), COLORS3, layers=layers, layer_boxes=[box] * count)
+
+
+BAD_BOXES = {
+    "right_of_the_raster": (0, 0, 8, 7),
+    "below_the_raster": (0, 0, 7, 8),
+    "left_of_the_raster": (-1, 0, 3, 3),
+    "above_the_raster": (0, -1, 3, 3),
+    "columns_reversed": (4, 1, 1, 4),
+    "rows_reversed": (1, 4, 4, 1),
+    "far_away": (100, 100, 120, 120),
+    "three_numbers": (1, 1, 4),
+    "five_numbers": (1, 1, 4, 4, 4),
+    "text": "box",
+    "fractions": (1.5, 1.0, 4.0, 4.0),
+    "a_number": 3,
+}
+
+
+@pytest.mark.parametrize("case", sorted(BAD_BOXES))
+def test_analysis_refuses_a_layer_box_outside_the_raster_or_malformed(case):
+    with pytest.raises(ValueError):
+        SketchAnalysis.from_labels(hand_map(), COLORS3, layer_boxes=[BAD_BOXES[case]])
+    with pytest.raises(ValueError):
+        SketchAnalysis.from_labels(hand_map(), COLORS3, layer_boxes=[(1, 1, 4, 4), None, BAD_BOXES[case]])
+
+
+def test_layer_boxes_follow_the_width_and_height_of_the_raster():
+    assert SketchAnalysis.from_labels(wide_map(), COLORS3, layer_boxes=[(0, 0, 11, 7)]).base_box == (0, 0, 11, 7)
+    for box in ((0, 0, 12, 7), (0, 0, 11, 8), (0, 0, 7, 11)):
+        with pytest.raises(ValueError):
+            SketchAnalysis.from_labels(wide_map(), COLORS3, layer_boxes=[box])
+
+
+def test_layer_boxes_hold_at_most_the_base_and_max_layers_extras():
+    full = SketchAnalysis.from_labels(hand_map(), COLORS3, layer_boxes=[None] * (MAX_LAYERS + 1))
+    assert len(full.layer_boxes) == MAX_LAYERS + 1
+    with pytest.raises(ValueError):
+        SketchAnalysis.from_labels(hand_map(), COLORS3, layer_boxes=[None] * (MAX_LAYERS + 2))
+
+
+# ---- base ids -----------------------------------------------------------------
+def test_base_ids_name_regions_of_the_base_drawing_or_none():
+    for ids in ([1, 2, 3], [3, 2, 1], [None, None], [1], [2, None, 2, 2, None, 1], [None]):
+        assert SketchAnalysis.from_labels(hand_map(), COLORS3, base_ids=ids).base_ids == tuple(ids)
+    # with items on: only regions of layer 0 may be named
+    stacked = SketchAnalysis.from_labels(hand_map(), COLORS3, layers=[0, 1, 0], base_ids=[1, None, 3, 1])
+    assert stacked.base_ids == (1, None, 3, 1)
+
+
+@pytest.mark.parametrize("ids", [[0], [4], [-1], [1, 2, 3, 4], [33], [1, 2.5], ["one"], [[1]]], ids=str)
+def test_analysis_refuses_base_ids_that_name_no_region(ids):
+    with pytest.raises(ValueError):
+        SketchAnalysis.from_labels(hand_map(), COLORS3, base_ids=ids)
+
+
+def test_analysis_refuses_base_ids_that_name_a_region_of_an_item():
+    for layers, ids in (([0, 1, 0], [2]), ([0, 1, 0], [1, 2, 3]), ([3, 0, 0], [None, 1]), ([0, 0, MAX_LAYERS], [3])):
+        with pytest.raises(ValueError):
+            SketchAnalysis.from_labels(hand_map(), COLORS3, layers=layers, base_ids=ids)
+        with pytest.raises(ValueError):
+            SketchAnalysis.from_labels(hand_map(), COLORS3, layers=layers, layer_boxes=[None] * 13, base_ids=ids)
+
+
+def test_base_ids_hold_at_most_max_regions_entries():
+    assert len(SketchAnalysis.from_labels(hand_map(), COLORS3, base_ids=[1] * MAX_REGIONS).base_ids) == MAX_REGIONS
+    with pytest.raises(ValueError):
+        SketchAnalysis.from_labels(hand_map(), COLORS3, base_ids=[1] * (MAX_REGIONS + 1))
+    with pytest.raises(ValueError):
+        SketchAnalysis.from_labels(hand_map(), COLORS3, base_ids=[None] * (MAX_REGIONS + 1))
+
+
+# ---- base_box, row_solidity -----------------------------------------------------
+def test_base_box_is_the_first_layer_box_or_else_the_whole_drawing():
+    plain = SketchAnalysis.from_labels(hand_map(), COLORS3)
+    assert plain.base_box == plain.silhouette_bbox == (1, 1, 6, 4)
+    with_box = SketchAnalysis.from_labels(hand_map(), COLORS3, layers=[0, 0, 1], layer_boxes=[(1, 1, 4, 4), (6, 2, 6, 3)])
+    assert with_box.base_box == (1, 1, 4, 4)
+    assert with_box.silhouette_bbox == (1, 1, 6, 4)
+    base_put_nothing = SketchAnalysis.from_labels(hand_map(), COLORS3, layer_boxes=[None, (6, 2, 6, 3)])
+    assert base_put_nothing.base_box == (1, 1, 6, 4)
+
+
+def solidity(lab) -> float:
+    return SketchAnalysis.from_labels(np.asarray(lab, dtype=np.uint8), [(9, 9, 9)] * int(np.max(lab))).row_solidity
+
+
+def test_row_solidity_of_simple_shapes():
+    box = np.zeros((10, 10), dtype=np.uint8)
+    box[2:8, 1:9] = 1
+    assert solidity(box) == 1.0  # a filled shape: every row is one run
+
+    # hand_map: rows 1 and 4 are one run, rows 2 and 3 have the lonely pixels of region 3 beside them
+    assert SketchAnalysis.from_labels(hand_map(), COLORS3).row_solidity == pytest.approx(0.5)
+
+    ring = np.zeros((12, 12), dtype=np.uint8)
+    ring[1:11, 1:11] = 1
+    ring[3:9, 3:9] = 0  # a real hole: 6 of its 10 rows are two runs
+    assert solidity(ring) == pytest.approx(0.4)
+
+    filled_ring = ring.copy()
+    filled_ring[3:9, 3:9] = 2  # the inside is a region: nothing is broken
+    assert solidity(filled_ring) == 1.0
+
+    figure = np.zeros((14, 13), dtype=np.uint8)
+    figure[1:13, 5:8] = 1  # a body 12 rows high ...
+    figure[4:9, 1:3] = 2  # ... with an arm held away from it on each side, 5 rows
+    figure[4:9, 10:12] = 3
+    assert solidity(figure) == pytest.approx(7 / 12)
+
+    triangle = np.zeros((10, 20), dtype=np.uint8)
+    for row in range(1, 9):
+        triangle[row, 10 - row : 10 + row] = 1
+    assert solidity(triangle) == 1.0  # the width may change from row to row
+
+
+def test_row_solidity_counts_rows_not_columns_and_ignores_which_region_is_which():
+    comb = np.zeros((10, 12), dtype=np.uint8)
+    comb[1:3, 1:11] = 1  # a bar ...
+    comb[3:9, 1:3] = 1  # ... with three teeth hanging down
+    comb[3:9, 5:7] = 2
+    comb[3:9, 9:11] = 3
+    assert solidity(comb) == pytest.approx(2 / 8)
+    assert solidity(comb[:, ::-1]) == pytest.approx(2 / 8)  # mirrored: the same
+    assert solidity(comb.T.copy()) == 1.0  # lying on its side every row is one run
+    one_colour = np.where(comb > 0, 1, 0)
+    assert solidity(one_colour) == pytest.approx(2 / 8)
+
+
+# ---- SketchLayer ------------------------------------------------------------------
+def test_sketch_layer_defaults():
+    layer = SketchLayer(source="hat.png")
+    assert layer.source == "hat.png"
+    assert (layer.under, layer.erase, layer.flip) == (False, False, False)
+    assert (layer.x, layer.y, layer.scale, layer.rotate_deg) == (0.5, 0.5, 1.0, 0.0)
+
+
+LAYER_LIMITS = [
+    ("x", -1.0, -1.001),
+    ("x", 2.0, 2.001),
+    ("y", -1.0, -1.001),
+    ("y", 2.0, 2.001),
+    ("scale", 0.05, 0.049),
+    ("scale", 4.0, 4.001),
+    ("scale", 1.0, 0.0),
+    ("scale", 1.0, -1.0),
+    ("rotate_deg", -360.0, -360.5),
+    ("rotate_deg", 360.0, 360.5),
+    ("x", 0.25, float("nan")),
+    ("y", 0.25, float("inf")),
+    ("scale", 2.5, float("nan")),
+    ("rotate_deg", 45.0, float("inf")),
+    ("x", 1, "left"),
+    ("rotate_deg", 90, None),
+    ("under", True, "below"),
+    ("erase", True, None),
+    ("flip", True, "mirror"),
+]
+
+
+@pytest.mark.parametrize("field,allowed,refused", LAYER_LIMITS)
+def test_sketch_layer_limits(field, allowed, refused):
+    assert getattr(SketchLayer(source="hat.png", **{field: allowed}), field) == allowed
+    with pytest.raises(ValidationError):
+        SketchLayer(source="hat.png", **{field: refused})
+
+
+def test_sketch_layer_needs_a_source_but_does_not_check_it():
+    with pytest.raises(ValidationError):
+        SketchLayer()
+    with pytest.raises(ValidationError):
+        SketchLayer(x=0.5)
+    # whatever the source is, it is analyze_layers that checks it
+    for source in (None, 5, "", b"", "no such file.png", object(), [1, 2], np.zeros((4, 4, 3), np.uint8)):
+        SketchLayer(source=source)
+
+
+def test_sketch_layer_is_frozen_and_refuses_unknown_fields():
+    layer = SketchLayer(source="hat.png")
+    with pytest.raises(ValidationError):
+        layer.x = 0.2
+    with pytest.raises(ValidationError):
+        SketchLayer(source="hat.png", rotation=90)
+    with pytest.raises(ValidationError):
+        SketchLayer(source="hat.png", z=1)
+
+
+# ==========================================================================
+# PART 4 - revision 3: analyze() - coloured outlines (G7)
+# ==========================================================================
+FILL, OUTLINE, DETAIL = RegionKind.FILL, RegionKind.OUTLINE, RegionKind.DETAIL
+
+# Colours nobody would call dark.  ("Dark" has no number in the contract.)
+PINK = (250, 130, 200)
+LIGHT_LINES = {"yellow_on_sky": ("YELLOW", "SKY"), "sky_on_yellow": ("SKY", "YELLOW"), "orange_on_green": ("ORANGE", "GREEN")}
+
+
+@pytest.mark.parametrize("line", [3, 5])
+@pytest.mark.parametrize("case", sorted(LIGHT_LINES))
+def test_G7_coloured_line_round_a_fill_is_outline(kit, case, line):
+    line_color, fill_color = (getattr(kit, name) for name in LIGHT_LINES[case])
+    result = analyze(kit.outlined_disc(line_color=line_color, fill=fill_color, line=line), MID)
+    kit.check_guarantees(result, MID)
+    assert len(result.regions) == 2
+    fill, stroke = result.regions
+    assert kit.color_distance(fill.color, fill_color) < 60 and kit.color_distance(stroke.color, line_color) < 60
+    # my own count on the returned map: about half of the line's edge lies against the fill
+    assert 0.38 < kit.edge_share(result.labels, stroke.id) < 0.62
+    assert stroke.kind is OUTLINE, f"the {case} line is {stroke.kind.value}"
+    assert fill.kind is FILL and fill.enclosed_by == stroke.id and fill.inside is None
+
+
+@pytest.mark.parametrize("color_name", ["SKY", "YELLOW", "ORANGE"])
+def test_G7_coloured_line_standing_on_its_own_is_a_solid_shape(kit, color_name):
+    color = getattr(kit, color_name)
+    result = analyze(kit.blob_and_bar(100, 4, color=color), BIG)  # 25 times longer than thick, apart from the blob
+    kit.check_guarantees(result, BIG)
+    assert len(result.regions) == 2
+    blob, bar = result.regions
+    assert kit.color_distance(bar.color, color) < 60
+    assert kit.edge_share(result.labels, bar.id) == 0.0  # it meets nothing but paper
+    assert bar.kind is FILL, f"the lonely {color_name} line is {bar.kind.value}"
+    assert blob.kind is FILL
+
+    dark = analyze(kit.blob_and_bar(100, 4), BIG)  # the very same line in black is line art
+    assert [r.kind for r in dark.regions] == [FILL, OUTLINE]
+
+
+def test_G7_a_snake_drawn_as_one_coloured_stroke_is_a_solid_shape(kit):
+    page = Image.new("RGB", (240, 240), kit.WHITE)
+    draw = ImageDraw.Draw(page)
+    draw.line([(20, 200), (60, 150), (100, 200), (140, 150), (180, 200), (220, 150)], fill=(90, 210, 90), width=9)
+    draw.ellipse((90, 20, 150, 80), fill=kit.YELLOW)  # a sun, far above the snake
+    result = analyze(np.asarray(page), BIG)
+    kit.check_guarantees(result, BIG)
+    assert len(result.regions) == 2
+    snake = min(result.regions, key=lambda r: kit.color_distance(r.color, (90, 210, 90)))
+    assert kit.edge_share(result.labels, snake.id) == 0.0
+    assert [r.kind for r in result.regions] == [FILL, FILL]
+
+
+def body_with_bar(kit, start: int, length: int = 100, thickness: int = 6, color=None) -> np.ndarray:
+    """A yellow square (columns 40..140, rows 30..130) and a level bar of
+    another colour, ``length`` long, that begins at column ``start``."""
+    page = kit.canvas(160, 300)
+    kit.put_rect(page, 30, 40, 130, 140, kit.YELLOW)
+    kit.put_rect(page, 77, start, 77 + thickness, start + length, kit.SKY if color is None else color)
+    return page
+
+
+# where the bar begins -> is at least a third of its edge against the body?
+BAR_STARTS = {
+    "right_across_the_body": (40, True),  # edge to edge: 94 % of its edge
+    "most_of_it_on_the_body": (80, True),  # 59 %
+    "only_its_tip_on_the_body": (125, False),  # 17 %
+    "beside_the_body": (150, False),  # none
+}
+
+
+@pytest.mark.parametrize("color", [(90, 170, 250), PINK], ids=["sky", "pink"])
+@pytest.mark.parametrize("case", sorted(BAR_STARTS))
+def test_G7_one_third_rule_for_a_coloured_line_across_a_body(kit, case, color):
+    start, against_the_body = BAR_STARTS[case]
+    result = analyze(body_with_bar(kit, start, color=color), BIG)
+    kit.check_guarantees(result, BIG)
+    bars = [r for r in result.regions if kit.color_distance(r.color, color) < 60]
+    assert len(bars) == 1, f"{len(bars)} regions of the bar's colour"
+    bar = bars[0]
+    width, height = bar.bbox[2] - bar.bbox[0] + 1, bar.bbox[3] - bar.bbox[1] + 1
+    assert width >= 8 * height  # a stroke by any measure
+    share = kit.edge_share(result.labels, bar.id)  # counted on the returned map
+    if against_the_body:
+        assert share > 1 / 3 + 0.1, share
+        assert bar.kind is OUTLINE, f"{share:.0%} of the line's edge lies against the body, yet it is {bar.kind.value}"
+        assert bar.inside is None
+    else:
+        assert share < 1 / 3 - 0.1, share
+        assert bar.kind is FILL, f"only {share:.0%} of the line's edge lies against the body, yet it is {bar.kind.value}"
+    # the body is solid whatever the line is
+    assert all(r.kind is FILL for r in result.regions if kit.nearest(r.color) == "yellow" and r.id != bar.id)
+
+
+def test_G7_a_coloured_line_drawn_on_a_body_is_outline_not_detail(kit):
+    # a belt that does not reach the edges: all of its edge lies against the body
+    result = analyze(body_with_bar(kit, 60, length=60), BIG)
+    kit.check_guarantees(result, BIG)
+    assert names(kit, result) == ["yellow", "sky"]
+    body, belt = result.regions
+    assert kit.edge_share(result.labels, belt.id) == 1.0
+    assert belt.enclosed_by == body.id
+    assert belt.kind is OUTLINE and belt.inside is None  # OUTLINE is decided before DETAIL
+    assert body.kind is FILL
+
+
+def test_G7_a_broad_coloured_band_across_a_body_is_no_stroke(kit):
+    page = kit.canvas(200, 180)
+    kit.put_rect(page, 20, 40, 180, 140, kit.YELLOW)  # 100 wide, 160 high
+    kit.put_rect(page, 75, 40, 125, 140, kit.SKY)  # 100 long, 50 thick: only twice as long as thick
+    result = analyze(page, BIG)
+    kit.check_guarantees(result, BIG)
+    band = [r for r in result.regions if kit.nearest(r.color) == "sky"]
+    assert len(band) == 1
+    assert kit.edge_share(result.labels, band[0].id) > 0.5  # most of its edge lies against the body ...
+    assert band[0].kind is FILL  # ... but it is not thin
+    assert all(r.kind is FILL for r in result.regions)
+
+
+@pytest.mark.parametrize("line_name", ["SKY", "ORANGE"])
+def test_G7_a_figure_outlined_in_colour_reads_like_one_outlined_in_black(kit, line_name):
+    colours = dict(body=kit.GREEN, wing_color=kit.RED, eye_color=kit.WHITE, line=getattr(kit, line_name))
+    result = analyze(kit.outlined_figure(**colours), BIG)
+    kit.check_guarantees(result, BIG)
+    kit.check_outlined_figure(result, **colours)  # body FILL, strokes OUTLINE, eye DETAIL in the body, wing FILL
+
+
+# ==========================================================================
+# PART 4 - revision 3: analyze() - the player's own picture (G12)
+# ==========================================================================
+def two_tone(kit, height: int, width: int) -> np.ndarray:
+    """A block ``height`` x ``width`` in two colours on a page with a margin."""
+    page = kit.canvas(height + 40, width + 40)
+    kit.put_rect(page, 20, 20, 20 + height, 20 + width, kit.SKY)
+    kit.put_rect(page, 20, 20, 20 + height // 2, 20 + width // 2, kit.RED)
+    return page
+
+
+PICTURE_SCALES = [
+    # longer side of the drawing in the original, work size, picture pixels per working pixel
+    (40, 64, 1),
+    (56, 64, 1),
+    (90, 64, 2),
+    (112, 64, 2),
+    (150, 64, 3),
+    (230, 64, 4),
+    (300, 64, 4),
+    (640, 64, 4),
+    (100, 128, 1),
+    (200, 128, 2),
+    (330, 128, 3),
+    (520, 128, 4),
+    (200, 256, 1),
+    (400, 256, 2),
+]
+
+
+@pytest.mark.parametrize("side,work_size,expected", PICTURE_SCALES)
+def test_G12_picture_scale_is_the_smallest_that_does_not_shrink_the_original(kit, side, work_size, expected):
+    options = SketchOptions(work_size=work_size)
+    for height, width in ((side, side), (side, side // 3), (side // 3, side)):
+        result = analyze(two_tone(kit, height, width), options)
+        kit.check_guarantees(result, options)
+        assert result.picture_scale == expected, f"a drawing {width} x {height} read at {work_size}"
+        assert result.picture.shape == (result.height * expected, result.width * expected, 3)
+
+
+# crisp standard drawings (flat colours, nothing dropped), and their paper where
+# it is not the colour of the top-left pixel
+CRISP = {
+    "single_blob": None,
+    "two_touching": None,
+    "face_with_eye": None,
+    "blob_with_dot": None,
+    "stripes": None,
+    "coloured_paper": None,
+    "dark_paper": None,
+    "outlined_figure": None,
+    "ring_closed": None,
+    "grey": None,
+    "edge_touching": (255, 255, 255),
+}
+
+
+# (the stripes are too narrow at 64 to leave a spot four working pixels from every edge)
+CRISP_CASES = [(name, work_size) for name in sorted(CRISP) for work_size in (64, 128) if (name, work_size) != ("stripes", 64)]
+
+
+@pytest.mark.parametrize("name,work_size", CRISP_CASES)
+def test_G12_flat_colours_of_the_original_are_the_colours_of_the_picture(kit, name, work_size):
+    options = SketchOptions(work_size=work_size)
+    original = kit.drawing(name)
+    result = analyze(original, options)
+    kit.check_guarantees(result, options)
+    compared = kit.check_picture(result, original, paper=CRISP[name])
+    assert compared >= 50, f"only {compared} spots could be compared"
+
+
+def test_G12_default_options_keep_the_picture(kit):
+    original = kit.face_with_eye()
+    result = analyze(original)
+    kit.check_guarantees(result)
+    assert result.picture is not None and result.picture_scale == 1  # 100 pixels across, read at 256
+    assert kit.check_picture(result, original) >= 50
+
+
+def test_G12_colours_are_not_reduced_in_the_picture(kit):
+    colors = (kit.RED, kit.YELLOW, kit.GREEN, kit.SKY, kit.PURPLE, kit.BLACK)
+    original = kit.stripes(colors)
+    options = SketchOptions(work_size=96, max_colors=1)
+    result = analyze(original, options)
+    kit.check_guarantees(result, options)
+    assert len(result.regions) == 1  # the map has one colour left ...
+    assert kit.check_picture(result, original) >= 50
+    box = kit.drawn_box(original)
+    scale = result.picture_scale
+    for i, color in enumerate(colors):  # ... the picture still has all six
+        col, row = kit.raster_spot(result, box, 20 + 16 * i + 8, 50)
+        shown = result.picture[int(row) * scale, int(col) * scale]
+        assert kit.same_colour(shown, color), f"stripe {i + 1} is {tuple(shown)} in the picture, drawn {color}"
+
+
+def test_G12_nearly_equal_colours_stay_apart_in_the_picture(kit):
+    left, right = (200, 60, 60), (212, 70, 66)
+    original = kit.canvas(120, 140)
+    kit.put_rect(original, 20, 20, 100, 70, left)
+    kit.put_rect(original, 20, 70, 100, 120, right)
+    result = analyze(original, MID)
+    kit.check_guarantees(result, MID)
+    assert kit.check_picture(result, original) >= 50
+    box = kit.drawn_box(original)
+    scale = result.picture_scale
+    for x, color in ((45, left), (95, right)):
+        col, row = kit.raster_spot(result, box, x, 60)
+        assert kit.same_colour(result.picture[int(row) * scale, int(col) * scale], color)
+
+
+def see_through_page(kit) -> np.ndarray:
+    """Two green bars on a fully transparent page with a loud colour hidden
+    under the transparency."""
+    page = np.zeros((120, 160, 4), dtype=np.uint8)
+    page[:, :, :3] = (255, 0, 255)
+    for left in (20, 110):
+        page[20:100, left : left + 30, :3] = kit.GREEN
+        page[20:100, left : left + 30, 3] = 255
+    return page
+
+
+@pytest.mark.parametrize("paper", [None, (200, 225, 245), (30, 30, 40)], ids=str)
+def test_G12_transparent_parts_show_the_paper_colour(kit, paper):
+    original = see_through_page(kit)
+    options = SketchOptions(work_size=64, background=paper)
+    result = analyze(original, options)
+    kit.check_guarantees(result, options)
+    if paper is not None:
+        assert result.background_color == paper  # G11
+    assert kit.check_picture(result, original) >= 50  # transparent spots are compared with the paper colour
+    col, row = kit.raster_spot(result, kit.drawn_box(original), 80, 60)  # between the two bars
+    assert result.labels[int(row), int(col)] == 0
+    scale = result.picture_scale
+    shown = result.picture[int(row) * scale, int(col) * scale]
+    assert kit.same_colour(shown, result.background_color), f"{tuple(shown)} shows through, paper is {result.background_color}"
+
+
+@pytest.mark.parametrize("name", ["face_with_eye", "antialiased", "noise", "transparent", "outlined_figure", "ring_small_gap"])
+def test_G12_keep_picture_off_changes_nothing_else(kit, name):
+    kept = analyze(kit.drawing(name), MID)
+    without = SketchOptions(work_size=64, keep_picture=False)
+    dropped = analyze(kit.drawing(name), without)
+    kit.check_guarantees(dropped, without)
+    assert kept.picture is not None
+    assert dropped.picture is None and dropped.picture_scale is None
+    kit.assert_identical(kept, dropped, picture=False)
+
+
+def scattered(kit, unit: int) -> np.ndarray:
+    """Four separate blocks, 10 units across in all, with wide gaps between them."""
+    page = kit.canvas(12 * unit, 12 * unit)
+    kit.put_rect(page, 1 * unit, 1 * unit, 4 * unit, 4 * unit, kit.RED)
+    kit.put_rect(page, 1 * unit, 7 * unit, 3 * unit, 11 * unit, kit.SKY)
+    kit.put_rect(page, 7 * unit, 2 * unit, 11 * unit, 5 * unit, kit.GREEN)
+    kit.put_rect(page, 8 * unit, 8 * unit, 11 * unit, 11 * unit, kit.PURPLE)
+    return page
+
+
+@pytest.mark.parametrize("unit,work_size,scale", [(7, 128, 1), (9, 64, 2), (10, 48, 3), (10, 24, 4)])
+def test_G12_picture_is_lined_up_with_the_region_map(kit, unit, work_size, scale):
+    # each block must sit in the picture where the map has it, at every picture scale
+    original = scattered(kit, unit)
+    options = SketchOptions(work_size=work_size)
+    result = analyze(original, options)
+    kit.check_guarantees(result, options)
+    assert len(result.regions) == 4
+    assert result.picture_scale == scale
+    away_from_white = np.sqrt(((result.picture.astype(np.float64) - 255.0) ** 2).sum(axis=2))
+    for region in result.regions:
+        c0, r0, c1, r1 = region.bbox
+        top, left = max(0, r0 - 2) * scale, max(0, c0 - 2) * scale
+        window = away_from_white[top : (r1 + 3) * scale, left : (c1 + 3) * scale] > 110
+        assert window.any(), f"the picture shows nothing where region {region.id} is"
+        rows, cols = np.nonzero(window)
+        shown_col = (left + cols.mean() + 0.5) / scale  # in working pixels
+        shown_row = (top + rows.mean() + 0.5) / scale
+        assert abs(shown_col - (region.centroid[0] + 0.5)) <= 0.75, f"region {region.id} is off sideways"
+        assert abs(shown_row - (region.centroid[1] + 0.5)) <= 0.75, f"region {region.id} is off up or down"
+
+
+def test_G12_picture_is_the_same_every_time_and_not_tied_to_the_source(kit):
+    original = kit.drawing("antialiased")
+    first = analyze(original, MID)
+    kept = first.picture.copy()
+    original[:] = 0  # scribbling on the source afterwards must not reach the result
+    assert np.array_equal(first.picture, kept)
+    kit.assert_identical(first, analyze(kit.drawing("antialiased"), MID))  # G8, the picture included
+
+
+# ==========================================================================
+# PART 4 - revision 3: analyze() - nearly closed outlines (G13)
+# ==========================================================================
+# The area inside both shapes is far larger than the 12 working pixels from
+# which the rule is promised.  With the default gap_ratio of 0.25 an opening
+# up to 0.2 of the inside encloses and one from 0.75 stays open; nothing is
+# asserted in between.
+OUTLINES = {"ring": "ring_with_gap", "box": "box_with_gap"}
+SOLID_SHARE = {"ring": 0.7, "box": 0.9}  # of its bounding box, once the inside counts as drawing
+
+
+def inside_of(kit, result, original, facts):
+    """The region at the centre of the outline - None when that spot is paper."""
+    rid = kit.label_at(result, kit.drawn_box(original), facts.centre)
+    return None if rid == 0 else result.region(rid)
+
+
+def assert_enclosed(kit, result, original, facts, line=(0, 0, 0), paper=(255, 255, 255)) -> None:
+    inner = inside_of(kit, result, original, facts)
+    assert inner is not None, "G13: the area inside the nearly closed outline is still background"
+    assert kit.color_distance(inner.color, paper) < 40, f"G13: the enclosed region has colour {inner.color}"
+    strokes = [r.id for r in result.regions if kit.color_distance(r.color, line) < 100]
+    assert strokes and inner.id not in strokes
+    if not facts.gap:
+        return
+    # NO INK IS ADDED: no stroke region runs across the opening ...
+    box = kit.drawn_box(original)
+    x, y = facts.opening
+    left, top = kit.raster_spot(result, box, x - facts.line / 2, y - facts.gap / 4)
+    right, bottom = kit.raster_spot(result, box, x + facts.line / 2, y + facts.gap / 4)
+    patch = result.labels[int(top) : int(math.ceil(bottom)) + 1, int(left) : int(math.ceil(right)) + 1]
+    assert patch.size and not np.isin(patch, strokes).any(), "G13: a stroke region grew across the opening"
+    # ... and the picture still shows paper there
+    kit.check_picture(result, original)
+    col, row = kit.raster_spot(result, box, x, y)
+    scale = result.picture_scale
+    shown = result.picture[int(row) * scale + scale // 2, int(col) * scale + scale // 2]
+    assert kit.same_colour(shown, paper), f"G13: the picture shows {tuple(shown)} in the opening"
+
+
+def assert_open(kit, result, original, facts) -> None:
+    assert inside_of(kit, result, original, facts) is None, "G13: the wide-open outline was treated as closed"
+    assert kit.fill_ratio(result) < 0.4
+
+
+@pytest.mark.parametrize("share", [0.08, 0.15])
+@pytest.mark.parametrize("shape", sorted(OUTLINES))
+def test_G13_a_small_opening_in_an_outline_still_encloses(kit, shape, share):
+    original, facts = getattr(kit, OUTLINES[shape])(share)
+    assert 8 <= facts.gap <= 0.16 * facts.inner
+    for options in (BIG, SketchOptions(work_size=128, close_gaps_px=0)):  # also without the hairline bridging
+        result = analyze(original, options)
+        kit.check_guarantees(result, options)
+        assert_enclosed(kit, result, original, facts)
+        assert kit.fill_ratio(result) > SOLID_SHARE[shape]  # the drawing is solid there
+
+
+@pytest.mark.parametrize("share", [0.85, 0.92])
+@pytest.mark.parametrize("shape", sorted(OUTLINES))
+def test_G13_a_wide_open_outline_stays_open(kit, shape, share):
+    original, facts = getattr(kit, OUTLINES[shape])(share)  # a "C"
+    result = analyze(original, BIG)
+    kit.check_guarantees(result, BIG)
+    assert_open(kit, result, original, facts)
+    assert names(kit, result) == ["black"]
+
+
+@pytest.mark.parametrize("work_size", [64, 128, 256])
+def test_G13_is_judged_against_the_area_at_any_work_size(kit, work_size):
+    options = SketchOptions(work_size=work_size)
+    for share, enclosed in ((0.12, True), (0.9, False)):
+        original, facts = kit.ring_with_gap(share)
+        result = analyze(original, options)
+        kit.check_guarantees(result, options)
+        if enclosed:
+            assert_enclosed(kit, result, original, facts)
+        else:
+            assert_open(kit, result, original, facts)
+
+
+# opening as a share of the inside, gap_ratio, enclosed?
+GAP_RATIOS = [
+    (0.30, 0.5, True),  # 0.30 <= 0.8 x 0.5
+    (0.30, 0.08, False),  # 0.30 >= 3 x 0.08
+    (0.15, 0.25, True),
+    (0.15, 0.03, False),
+    (0.08, 0.15, True),
+    (0.12, 0.02, False),
+    (0.95, 0.3, False),
+]
+
+
+@pytest.mark.parametrize("share,gap_ratio,enclosed", GAP_RATIOS)
+def test_G13_gap_ratio_sets_how_wide_an_opening_may_be(kit, share, gap_ratio, enclosed):
+    assert share <= 0.8 * gap_ratio - 0.03 if enclosed else share >= 3 * gap_ratio + 0.02
+    options = SketchOptions(work_size=128, gap_ratio=gap_ratio)
+    for shape in sorted(OUTLINES):
+        original, facts = getattr(kit, OUTLINES[shape])(share)
+        result = analyze(original, options)
+        kit.check_guarantees(result, options)
+        if enclosed:
+            assert_enclosed(kit, result, original, facts)
+        else:
+            assert_open(kit, result, original, facts)
+
+
+def test_G13_gap_ratio_zero_switches_it_off(kit):
+    off = SketchOptions(work_size=128, gap_ratio=0)
+    for shape in sorted(OUTLINES):
+        original, facts = getattr(kit, OUTLINES[shape])(0.12)
+        opened = analyze(original, off)
+        kit.check_guarantees(opened, off)
+        assert_open(kit, opened, original, facts)
+        assert_enclosed(kit, analyze(original, BIG), original, facts)  # the same picture with the default
+    # close_gaps_px still bridges a hairline break, as before
+    hairline_break = SketchOptions(work_size=64, gap_ratio=0)
+    result = analyze(kit.drawing("ring_small_gap"), hairline_break)
+    kit.check_guarantees(result, hairline_break)
+    assert kit.fill_ratio(result) > 0.9
+
+
+def test_G13_warning_says_an_opening_was_treated_as_closed(kit):
+    original, facts = kit.ring_with_gap(0.12)
+    enclosed = analyze(original, BIG)
+    assert_enclosed(kit, enclosed, original, facts)
+    switched_off = analyze(original, SketchOptions(work_size=128, gap_ratio=0))
+    closed = analyze(kit.ring_with_gap(0)[0], BIG)
+    c_shape = analyze(kit.ring_with_gap(0.9)[0], BIG)
+
+    told = set(enclosed.warnings) - set(switched_off.warnings)
+    assert told, f"G13: no warning about the closed opening (warnings: {enclosed.warnings})"
+    assert all(isinstance(text, str) and text.strip() for text in told)
+    # and no such warning where no opening was closed
+    for other in (switched_off, closed, c_shape):
+        assert not told & set(other.warnings)
+        assert len(other.warnings) < len(enclosed.warnings)
+
+
+@pytest.mark.parametrize("turns", [0, 1, 2, 3])
+def test_G13_the_opening_may_face_any_way(kit, turns):
+    upright, facts = kit.ring_with_gap(0.12)
+    original = np.ascontiguousarray(np.rot90(upright, turns))
+    result = analyze(original, BIG)
+    kit.check_guarantees(result, BIG)
+    inner = inside_of(kit, result, original, facts)  # the centre stays the centre
+    assert inner is not None and kit.color_distance(inner.color, kit.WHITE) < 40
+    assert kit.fill_ratio(result) > SOLID_SHARE["ring"]
+    assert kit.check_picture(result, original) >= 50
+
+
+def test_G13_holds_for_a_coloured_outline_on_coloured_paper(kit):
+    paper = (200, 225, 245)
+    for line in (kit.RED, kit.PURPLE):
+        original, facts = kit.ring_with_gap(0.12, line_color=line, paper=paper)
+        result = analyze(original, BIG)
+        kit.check_guarantees(result, BIG)
+        assert_enclosed(kit, result, original, facts, line=line, paper=paper)
+        wide, wide_facts = kit.ring_with_gap(0.9, line_color=line, paper=paper)
+        assert_open(kit, analyze(wide, BIG), wide, wide_facts)
+
+
+def test_G13_a_closed_outline_needs_no_help_and_gives_no_warning_about_openings(kit):
+    for shape in sorted(OUTLINES):
+        original, facts = getattr(kit, OUTLINES[shape])(0)
+        with_rule = analyze(original, BIG)
+        without_rule = analyze(original, SketchOptions(work_size=128, gap_ratio=0))
+        assert_enclosed(kit, with_rule, original, facts)
+        assert_enclosed(kit, without_rule, original, facts)
+        # nothing to close: the rule has nothing to say
+        assert with_rule.warnings == without_rule.warnings
+        assert len(with_rule.regions) == len(without_rule.regions) == 2
+        assert with_rule.labels.shape == without_rule.labels.shape
+        assert (with_rule.labels != without_rule.labels).mean() < 0.01
+
+
+def test_G13_same_input_same_result(kit):
+    original, _ = kit.box_with_gap(0.15)
+    kit.assert_identical(analyze(original, BIG), analyze(original.copy(), BIG))
+
+
+# ==========================================================================
+# PART 5 - revision 3: analyze_layers() - a base drawing with items on it
+# ==========================================================================
+# The base of most tests is ``kit.body_picture()``: a green upright block on a
+# 200 x 200 page - the canvas - columns 60..140, rows 40..160.  Spots are given
+# in canvas pixels and looked up on the result through ``layer_boxes[0]``, the
+# box of everything the base drew (``kit.stack_spot``).
+CANVAS = (200, 200)  # width, height
+ITEM_BOX = (130, 50, 170, 80)  # left, top, right, bottom of the standard item on its own page
+ITEM_CENTRE = (150, 65)
+PALE_BLUE = (200, 225, 245)
+
+
+def stack(kit, base, extras, options=BIG):
+    """analyze_layers, with every general promise checked on the result."""
+    result = analyze_layers(base, extras, options)
+    kit.check_guarantees(result, options, extras=list(extras))
+    return result
+
+
+def of_layer(result, layer: int) -> list:
+    return [r for r in result.regions if r.layer == layer]
+
+
+def corners(box) -> list:
+    left, top, right, bottom = box
+    return [(left, top), (right, top), (right, bottom), (left, bottom)]
+
+
+def wanted_box(kit, result, layer, box=ITEM_BOX, frame=CANVAS, base_box=None):
+    """Where the rectangle ``box`` of an extra's page must lie on the region
+    map: (col_min, row_min, col_max, row_max) as fractions, right and bottom
+    exclusive.  Worked out from the four steps of the SketchLayer docstring."""
+    base_box = kit.BODY_BOX if base_box is None else base_box
+    spots = [kit.stack_spot(result, base_box, *kit.placed(point, frame, CANVAS, layer)) for point in corners(box)]
+    cols, rows = [c for c, _ in spots], [r for _, r in spots]
+    return min(cols), min(rows), max(cols), max(rows)
+
+
+def assert_box(found, wanted, slack: float = 3.5, what: str = "the box") -> None:
+    assert found is not None, f"{what}: there is none"
+    c0, r0, c1, r1 = found
+    off = max(abs(c0 - wanted[0]), abs(r0 - wanted[1]), abs(c1 + 1 - wanted[2]), abs(r1 + 1 - wanted[3]))
+    assert off <= slack, f"{what} is {found}, expected about {tuple(round(v, 1) for v in wanted)}"
+
+
+def position_named(text: str, position: int) -> bool:
+    """Does a message name this position (counting from 1)?  A number or a word."""
+    words = {1: ("first", "one"), 2: ("second", "two"), 3: ("third", "three")}
+    if re.search(rf"(?<!\d){position}(?!\d)", text):
+        return True
+    return any(re.search(rf"\b{word}\b", text.lower()) for word in words.get(position, ()))
+
+
+# ---- A1: no extras, no difference ---------------------------------------------
+A1_DRAWINGS = ["single_blob", "face_with_eye", "outlined_figure", "antialiased", "transparent", "coloured_paper", "stripes", "grey"]
+
+
+@pytest.mark.parametrize("name", A1_DRAWINGS)
+def test_A1_no_extras_no_difference(kit, name):
+    alone = analyze(kit.drawing(name), MID)
+    c0, r0, c1, r1 = alone.silhouette_bbox
+    calls = (
+        lambda: analyze_layers(kit.drawing(name), options=MID),
+        lambda: analyze_layers(kit.drawing(name), [], MID),
+        lambda: analyze_layers(kit.drawing(name), (), options=MID),
+        lambda: analyze_layers(base=kit.drawing(name), extras=[], options=MID),
+    )
+    for call in calls:
+        stacked = call()
+        kit.check_guarantees(stacked, MID, extras=[])
+        assert np.array_equal(stacked.labels, alone.labels)
+        assert stacked.regions == alone.regions
+        assert stacked.background_color == alone.background_color
+        assert stacked.warnings == alone.warnings
+        assert stacked.picture is not None and np.array_equal(stacked.picture, alone.picture)
+        # the two bookkeeping fields
+        assert stacked.base_ids == tuple(range(1, len(alone.regions) + 1))
+        assert len(stacked.layer_boxes) == 1
+        assert_box(stacked.layer_boxes[0], (c0, r0, c1 + 1, r1 + 1), slack=1, what="layer_boxes[0]")
+        assert_box(stacked.base_box, (c0, r0, c1 + 1, r1 + 1), slack=1, what="base_box")
+
+
+def test_A1_holds_with_the_default_options_and_without_the_picture(kit):
+    base = kit.face_with_eye()
+    alone = analyze(base)
+    for stacked in (analyze_layers(base), analyze_layers(base, [], None), analyze_layers(base, options=None)):
+        kit.check_guarantees(stacked, None, extras=[])
+        assert np.array_equal(stacked.labels, alone.labels) and stacked.regions == alone.regions
+        assert stacked.base_ids == (1, 2)
+    without = SketchOptions(work_size=64, keep_picture=False)
+    bare = analyze_layers(base, [], without)
+    kit.check_guarantees(bare, without, extras=[])
+    assert bare.picture is None
+    assert np.array_equal(bare.labels, analyze(base, without).labels)
+
+
+# ---- where an item lands (SketchLayer) ---------------------------------------------
+PLACEMENTS = {
+    "as_drawn": {},
+    "moved_left": {"x": 0.3},
+    "moved_down": {"y": 0.7},
+    "moved_both_ways": {"x": 0.62, "y": 0.38},
+    "half_size": {"scale": 0.5},
+    "bigger": {"scale": 1.25},
+    "quarter_turn": {"rotate_deg": 90},
+    "quarter_turn_back": {"rotate_deg": -90},
+    "half_turn": {"rotate_deg": 180},
+    "three_quarter_turn": {"rotate_deg": 270},
+    "eighth_turn": {"rotate_deg": 45},
+    "small_turn_back": {"rotate_deg": -20},
+    "full_turn": {"rotate_deg": 360},
+    "full_turn_back": {"rotate_deg": -360},
+    "mirrored": {"flip": True},
+    "mirrored_and_turned": {"flip": True, "rotate_deg": 90},
+    "everything_at_once": {"flip": True, "x": 0.4, "y": 0.58, "scale": 0.7, "rotate_deg": -30},
+}
+
+
+@pytest.mark.parametrize("case", sorted(PLACEMENTS))
+def test_an_item_lands_where_its_layer_says(kit, case):
+    layer = SketchLayer(source=kit.item_picture(ITEM_BOX), **PLACEMENTS[case])
+    result = stack(kit, kit.body_picture(), [layer])
+    items = of_layer(result, 1)
+    assert len(items) == 1, f"{len(items)} regions came from the item"
+    item = items[0]
+    assert kit.color_distance(item.color, kit.RED) < 60
+    wanted = wanted_box(kit, result, layer)
+    assert_box(item.bbox, wanted, what="the item's region")
+    assert_box(result.layer_boxes[1], wanted, what="layer_boxes[1]")
+    col, row = kit.stack_spot(result, kit.BODY_BOX, *kit.placed(ITEM_CENTRE, CANVAS, CANVAS, layer))
+    assert abs(item.centroid[0] + 0.5 - col) <= 2.5, "the item is off sideways"
+    assert abs(item.centroid[1] + 0.5 - row) <= 2.5, "the item is off up or down"
+    # its size: 40 x 30 canvas pixels, times the scale
+    per_pixel = kit.stack_scale(result, kit.BODY_BOX)
+    assert item.area_px == pytest.approx(40 * 30 * layer.scale**2 * per_pixel**2, rel=0.2)
+    # the rest is the base: green, layer 0
+    rest = of_layer(result, 0)
+    assert rest and all(kit.nearest(r.color) == "green" for r in rest)
+    assert len(result.regions) == 1 + len(rest)
+
+
+def test_defaults_put_a_same_canvas_drawing_exactly_where_it_was_drawn(kit):
+    # the player draws a hat on a copy of the piece's page: it must sit where it was drawn
+    result = stack(kit, kit.body_picture(), [SketchLayer(source=kit.item_picture((80, 20, 120, 50), kit.PURPLE))])
+    assert kit.layer_at(result, kit.BODY_BOX, 100, 30) == 1  # above the body
+    assert kit.layer_at(result, kit.BODY_BOX, 100, 45) == 1  # on its top edge: the item is on top
+    assert kit.layer_at(result, kit.BODY_BOX, 100, 60) == 0
+    assert kit.layer_at(result, kit.BODY_BOX, 70, 45) == 0
+    assert kit.layer_at(result, kit.BODY_BOX, 70, 30) is None
+    hat = of_layer(result, 1)
+    assert len(hat) == 1 and kit.nearest(hat[0].color) == "purple"
+    # the hat spans the middle half of the body's width
+    left, right = kit.stack_spot(result, kit.BODY_BOX, 80, 0)[0], kit.stack_spot(result, kit.BODY_BOX, 120, 0)[0]
+    assert abs(hat[0].bbox[0] - left) <= 2 and abs(hat[0].bbox[2] + 1 - right) <= 2
+
+
+FRAMES = {
+    # (page width, page height) and where the item is drawn on that page
+    "half_size_page": ((100, 100), (65, 25, 85, 40)),
+    "double_size_page": ((400, 400), (260, 100, 340, 160)),
+    "narrow_page": ((50, 100), (10, 20, 30, 40)),
+    "wide_page": ((300, 100), (150, 20, 180, 45)),
+}
+
+
+@pytest.mark.parametrize("placement", [{}, {"x": 0.45, "y": 0.55, "scale": 0.8}], ids=["as_drawn", "moved_and_shrunk"])
+@pytest.mark.parametrize("case", sorted(FRAMES))
+def test_an_item_page_of_another_size_is_resized_by_its_height(kit, case, placement):
+    frame, box = FRAMES[case]
+    layer = SketchLayer(source=kit.item_picture(box, size=(frame[1], frame[0])), **placement)
+    result = stack(kit, kit.body_picture(), [layer])
+    items = of_layer(result, 1)
+    assert len(items) == 1
+    wanted = wanted_box(kit, result, layer, box=box, frame=frame)
+    assert_box(items[0].bbox, wanted, what="the item's region")
+    assert_box(result.layer_boxes[1], wanted, what="layer_boxes[1]")
+    if not placement and frame[0] == frame[1]:
+        # a page of the same shape as the canvas: the item lands where it was drawn
+        assert_box(items[0].bbox, wanted_box(kit, result, layer), what="the item's region")
+
+
+@pytest.mark.parametrize("placement", [{"x": 0.75}, {"y": 0.2}, {"x": 0.72, "y": 0.22}], ids=str)
+def test_what_ends_up_outside_the_canvas_is_kept_not_cut_off(kit, placement):
+    # the item now straddles the right and / or the top edge of the canvas
+    layer = SketchLayer(source=kit.item_picture(ITEM_BOX), **placement)
+    xs, ys = zip(*(kit.placed(point, CANVAS, CANVAS, layer) for point in corners(ITEM_BOX)))
+    assert max(xs) > 200 + 8 or min(ys) < -8  # really outside ...
+    assert min(xs) < 200 - 8 and max(ys) > 8  # ... and really inside
+    result = stack(kit, kit.body_picture(), [layer])
+    items = of_layer(result, 1)
+    assert len(items) == 1
+    assert_box(items[0].bbox, wanted_box(kit, result, layer), what="the item's region")
+    per_pixel = kit.stack_scale(result, kit.BODY_BOX)
+    width, height = items[0].bbox[2] - items[0].bbox[0] + 1, items[0].bbox[3] - items[0].bbox[1] + 1
+    assert width == pytest.approx(40 * per_pixel, abs=3.5)  # all of it, not only the part on the canvas
+    assert height == pytest.approx(30 * per_pixel, abs=3.5)
+
+
+# ---- stacking: under, on top, order --------------------------------------------------
+CAPE = (40, 80, 160, 120)  # wider than the body, across its middle
+
+
+def test_under_puts_an_item_behind_the_base(kit):
+    base = kit.body_picture()
+    on_top = stack(kit, base, [SketchLayer(source=kit.item_picture(CAPE))])
+    behind = stack(kit, base, [SketchLayer(source=kit.item_picture(CAPE), under=True)])
+    spot = lambda result, x, y: kit.layer_at(result, kit.BODY_BOX, x, y)  # noqa: E731
+
+    assert (spot(on_top, 100, 100), spot(on_top, 50, 100), spot(on_top, 150, 100)) == (1, 1, 1)
+    assert (spot(on_top, 100, 60), spot(on_top, 100, 140)) == (0, 0)
+    assert len(of_layer(on_top, 1)) == 1 and len(of_layer(on_top, 0)) == 2  # the cape cuts the body in two
+
+    assert (spot(behind, 100, 100), spot(behind, 50, 100), spot(behind, 150, 100)) == (0, 1, 1)
+    assert len(of_layer(behind, 0)) == 1  # the body is whole
+    assert len(of_layer(behind, 1)) == 2  # only what sticks out on either side is seen
+    for result in (on_top, behind):
+        # A3: the box is that of everything the item drew, before covering
+        assert_box(result.layer_boxes[1], wanted_box(kit, result, SketchLayer(source=None), box=CAPE), what="layer_boxes[1]")
+        assert all(kit.nearest(r.color) == "red" for r in of_layer(result, 1))
+    # A5: the picture shows what is on top
+    assert kit.same_colour(kit.picture_at(on_top, kit.BODY_BOX, 100, 100), kit.RED)
+    assert kit.same_colour(kit.picture_at(behind, kit.BODY_BOX, 100, 100), kit.GREEN)
+    assert kit.same_colour(kit.picture_at(behind, kit.BODY_BOX, 50, 100), kit.RED)
+    assert kit.same_colour(kit.picture_at(behind, kit.BODY_BOX, 50, 60), kit.WHITE)
+
+
+def test_a_later_item_lies_on_top_of_an_earlier_one(kit):
+    base = kit.body_picture()
+    red = SketchLayer(source=kit.item_picture((70, 60, 120, 110), kit.RED))
+    sky = SketchLayer(source=kit.item_picture((100, 90, 150, 140), kit.SKY))
+    # the extras, the position of red and of sky in them, and what shows where they overlap
+    for extras, red_at, sky_at, top_colour, top_name in (([red, sky], 1, 2, kit.SKY, "sky"), ([sky, red], 2, 1, kit.RED, "red")):
+        result = stack(kit, base, extras)
+        overlap = kit.region_at(result, kit.BODY_BOX, 110, 100)
+        assert overlap.layer == 2 and kit.nearest(overlap.color) == top_name
+        assert kit.same_colour(kit.picture_at(result, kit.BODY_BOX, 110, 100), top_colour)
+        # region.layer is the position in ``extras``
+        assert kit.nearest(kit.region_at(result, kit.BODY_BOX, 80, 70).color) == "red"
+        assert kit.region_at(result, kit.BODY_BOX, 80, 70).layer == red_at
+        assert kit.region_at(result, kit.BODY_BOX, 130, 130).layer == sky_at
+        assert kit.layer_at(result, kit.BODY_BOX, 70, 150) == 0
+
+
+def test_items_marked_under_keep_their_order_below_the_base(kit):
+    base = kit.body_picture()
+    red = SketchLayer(source=kit.item_picture((30, 60, 120, 110), kit.RED), under=True)
+    sky = SketchLayer(source=kit.item_picture((40, 90, 150, 140), kit.SKY), under=True)
+    for extras, red_at, top_name in (([red, sky], 1, "sky"), ([sky, red], 2, "red")):
+        result = stack(kit, base, extras)
+        sticking_out = kit.region_at(result, kit.BODY_BOX, 50, 100)  # both items, left of the body
+        assert sticking_out.layer == 2 and kit.nearest(sticking_out.color) == top_name
+        assert kit.layer_at(result, kit.BODY_BOX, 100, 100) == 0  # the base covers both
+        assert kit.region_at(result, kit.BODY_BOX, 35, 70).layer == red_at  # red alone
+
+
+def test_under_items_go_below_the_base_wherever_they_stand_in_the_list(kit):
+    base = kit.body_picture()
+    top = SketchLayer(source=kit.item_picture((70, 60, 120, 110), kit.RED))
+    below = SketchLayer(source=kit.item_picture((40, 90, 150, 140), kit.SKY), under=True)
+    for extras, top_layer, below_layer in (([top, below], 1, 2), ([below, top], 2, 1)):
+        result = stack(kit, base, extras)
+        assert kit.layer_at(result, kit.BODY_BOX, 110, 100) == top_layer  # all three overlap: the top item shows
+        assert kit.layer_at(result, kit.BODY_BOX, 100, 125) == 0  # base over the item below
+        assert kit.layer_at(result, kit.BODY_BOX, 50, 100) == below_layer  # what sticks out
+        assert kit.layer_at(result, kit.BODY_BOX, 145, 130) == below_layer
+
+
+# ---- erase ----------------------------------------------------------------------------
+RUBBER = (90, 30, 110, 70)  # a notch into the top of the body
+
+
+def test_erase_rubs_out_what_lies_below_and_shows_nothing(kit):
+    base = kit.body_picture(paper=PALE_BLUE)
+    alone = analyze(base, BIG)
+    for ink in (kit.BLACK, kit.RED, kit.GREEN):  # the rubber's own colour does not matter
+        result = stack(kit, base, [SketchLayer(source=kit.item_picture(RUBBER, ink), erase=True)])
+        assert kit.layer_at(result, kit.BODY_BOX, 100, 55) is None  # rubbed out: paper
+        assert kit.layer_at(result, kit.BODY_BOX, 75, 55) == 0
+        assert kit.layer_at(result, kit.BODY_BOX, 100, 90) == 0
+        assert of_layer(result, 1) == []  # A2: an erase extra has no regions
+        assert len(result.regions) == 1 and kit.nearest(result.regions[0].color) == "green"
+        # 20 x 30 of the 80 x 120 body are gone
+        assert result.silhouette_area_px / alone.silhouette_area_px == pytest.approx(1 - 600 / 9600, abs=0.02)
+        # A5: the base's paper shows there, and the base's paper colour is reported
+        assert kit.same_colour(kit.picture_at(result, kit.BODY_BOX, 100, 55), PALE_BLUE)
+        assert kit.same_colour(kit.picture_at(result, kit.BODY_BOX, 100, 90), kit.GREEN)
+        assert all(abs(got - want) <= 12 for got, want in zip(result.background_color, PALE_BLUE))
+
+
+def test_erase_rubs_out_only_what_lies_below_it_in_the_stack(kit):
+    base = kit.body_picture()
+    patch = SketchLayer(source=kit.item_picture((85, 50, 115, 80), kit.RED))
+    rubber = SketchLayer(source=kit.item_picture(RUBBER, kit.BLACK), erase=True)
+
+    patch_above = stack(kit, base, [rubber, patch])  # the patch comes later: it lies above the rubber
+    assert kit.layer_at(patch_above, kit.BODY_BOX, 100, 60) == 2
+    whole = of_layer(patch_above, 2)
+    assert len(whole) == 1
+    per_pixel = kit.stack_scale(patch_above, kit.BODY_BOX)
+    assert whole[0].area_px == pytest.approx(900 * per_pixel**2, rel=0.15)
+    assert kit.layer_at(patch_above, kit.BODY_BOX, 100, 44) is None  # the body is rubbed out above the patch
+
+    patch_below = stack(kit, base, [patch, rubber])  # now the rubber takes a bite out of the patch too
+    assert kit.layer_at(patch_below, kit.BODY_BOX, 100, 60) is None
+    assert kit.layer_at(patch_below, kit.BODY_BOX, 100, 75) == 1
+    assert kit.layer_at(patch_below, kit.BODY_BOX, 87, 60) == 1
+    bitten = of_layer(patch_below, 1)
+    assert len(bitten) == 1
+    per_pixel = kit.stack_scale(patch_below, kit.BODY_BOX)
+    assert bitten[0].area_px == pytest.approx(500 * per_pixel**2, rel=0.2)
+    assert of_layer(patch_below, 2) == [] and of_layer(patch_above, 1) == []
+
+
+def test_erase_marked_under_rubs_out_the_items_behind_the_base_only(kit):
+    base = kit.body_picture()
+    cape = SketchLayer(source=kit.item_picture(CAPE, kit.RED), under=True)
+    wide_rubber = kit.item_picture((30, 70, 65, 130), kit.BLACK)  # over the cape's left end and the body's edge
+    spot = lambda result, x, y: kit.layer_at(result, kit.BODY_BOX, x, y)  # noqa: E731
+
+    behind = stack(kit, base, [cape, SketchLayer(source=wide_rubber, under=True, erase=True)])
+    assert spot(behind, 50, 100) is None  # the cape's left end is gone ...
+    assert spot(behind, 62, 100) == 0  # ... the base lies above the rubber and is untouched
+    assert spot(behind, 150, 100) == 1
+
+    in_front = stack(kit, base, [cape, SketchLayer(source=wide_rubber, erase=True)])
+    assert spot(in_front, 50, 100) is None
+    assert spot(in_front, 62, 100) is None  # on top of everything it bites into the base as well
+    assert spot(in_front, 100, 100) == 0 and spot(in_front, 150, 100) == 1
+
+    cape_above = stack(kit, base, [SketchLayer(source=wide_rubber, under=True, erase=True), cape.model_copy()])
+    assert spot(cape_above, 50, 100) == 2  # given first, the rubber lies below the cape: nothing to rub out
+    assert spot(cape_above, 62, 100) == 0
+
+
+# ---- A2: one drawing per region ---------------------------------------------------------
+def test_A2_the_same_colour_from_two_drawings_stays_two_regions(kit):
+    base = kit.body_picture()
+    patch_box = (120, 60, 170, 90)  # half on the body, half beside it
+    layer = SketchLayer(source=kit.item_picture(patch_box, kit.GREEN))
+    result = stack(kit, base, [layer])
+    assert len(result.regions) == 2
+    body, patch = result.regions
+    assert (body.layer, patch.layer) == (0, 1)
+    assert kit.nearest(body.color) == kit.nearest(patch.color) == "green"
+    assert body.neighbors == (patch.id,) and patch.neighbors == (body.id,)  # they touch, and stay apart
+    assert_box(patch.bbox, wanted_box(kit, result, layer, box=patch_box), what="the item's region")
+
+    drawn_into_the_base = kit.body_picture()
+    kit.put_rect(drawn_into_the_base, 60, 120, 90, 170, kit.GREEN)
+    assert len(analyze(drawn_into_the_base, BIG).regions) == 1  # in ONE drawing it would be one region
+
+
+def test_A2_an_item_of_the_bodys_colour_on_the_body_is_its_own_region(kit):
+    layer = SketchLayer(source=kit.item_picture((85, 70, 115, 110), kit.GREEN))
+    result = stack(kit, kit.body_picture(), [layer])
+    assert len(result.regions) == 2
+    body, patch = result.regions
+    assert (body.layer, patch.layer) == (0, 1)
+    assert patch.enclosed_by == body.id
+    assert_box(patch.bbox, wanted_box(kit, result, layer, box=(85, 70, 115, 110)), what="the item's region")
+
+
+def test_A2_an_item_of_two_colours_keeps_both_as_its_own_regions(kit):
+    page = kit.item_picture(ITEM_BOX, kit.RED)
+    kit.put_rect(page, 50, 130, 66, 146, kit.SKY)  # a sky corner on the red item
+    for placement in ({}, {"rotate_deg": 90}, {"flip": True}, {"x": 0.3, "scale": 0.8}):
+        layer = SketchLayer(source=page, **placement)
+        result = stack(kit, kit.body_picture(), [layer])
+        parts = of_layer(result, 1)
+        assert sorted(kit.nearest(r.color) for r in parts) == ["red", "sky"], placement
+        corner = next(r for r in parts if kit.nearest(r.color) == "sky")
+        col, row = kit.stack_spot(result, kit.BODY_BOX, *kit.placed((138, 58), CANVAS, CANVAS, layer))
+        assert abs(corner.centroid[0] + 0.5 - col) <= 2.5 and abs(corner.centroid[1] + 0.5 - row) <= 2.5, placement
+
+
+def test_every_picture_brings_its_own_paper(kit):
+    base = kit.body_picture(paper=PALE_BLUE)
+    see_through = np.zeros((200, 200, 4), dtype=np.uint8)
+    see_through[:, :, :3] = (255, 0, 255)  # hidden under full transparency
+    see_through[50:80, 130:170] = (*kit.RED, 255)
+    pages = {
+        "white": kit.item_picture(ITEM_BOX),
+        "yellowish": kit.item_picture(ITEM_BOX, paper=(250, 240, 150)),
+        "dark": kit.item_picture(ITEM_BOX, paper=(30, 30, 40)),
+        "see_through": see_through,
+    }
+    for name, page in pages.items():
+        layer = SketchLayer(source=page)
+        result = stack(kit, base, [layer])
+        assert len(result.regions) == 2, f"{name} page: {len(result.regions)} regions"
+        items = of_layer(result, 1)
+        assert len(items) == 1 and kit.nearest(items[0].color) == "red"
+        assert_box(items[0].bbox, wanted_box(kit, result, layer), what=f"the item from the {name} page")
+        # A5: the paper is the base's - also where the item's own page was blank
+        assert all(abs(got - want) <= 12 for got, want in zip(result.background_color, PALE_BLUE))
+        assert kit.same_colour(kit.picture_at(result, kit.BODY_BOX, 150, 110), PALE_BLUE), name
+        assert kit.same_colour(kit.picture_at(result, kit.BODY_BOX, 150, 65), kit.RED), name
+        assert kit.same_colour(kit.picture_at(result, kit.BODY_BOX, 100, 130), kit.GREEN), name
+
+
+def test_paper_enclosed_by_an_items_own_outline_belongs_to_the_item(kit):
+    # read on its own (G10) the inside of a closed ring is drawing, not background:
+    # placed on the body it covers the body; a wide-open "C" lets the body show
+    base = kit.body_picture()
+    closed, facts = kit.ring_with_gap(0)  # a ring 160 across on a 200 x 200 page
+    layer = SketchLayer(source=closed, scale=0.4)  # 64 across, on the middle of the body
+    result = stack(kit, base, [layer])
+    middle = kit.region_at(result, kit.BODY_BOX, 100, 100)
+    assert middle is not None and middle.layer == 1
+    assert kit.color_distance(middle.color, kit.WHITE) < 40
+    assert kit.same_colour(kit.picture_at(result, kit.BODY_BOX, 100, 100), kit.WHITE)
+
+    open_c, _ = kit.ring_with_gap(0.9)
+    result = stack(kit, base, [SketchLayer(source=open_c, scale=0.4)])
+    assert kit.layer_at(result, kit.BODY_BOX, 100, 100) == 0
+    assert kit.same_colour(kit.picture_at(result, kit.BODY_BOX, 100, 100), kit.GREEN)
+
+
+# ---- A3 / A4: layer boxes and base ids ------------------------------------------------------
+PIECE_BOX = (60, 40, 140, 176)
+
+
+def piece(kit) -> np.ndarray:
+    """A base drawing of three regions: green body, yellow head, sky feet."""
+    page = kit.canvas(200, 200)
+    kit.put_rect(page, 80, 60, 160, 140, kit.GREEN)  # 80 x 80
+    kit.put_rect(page, 40, 80, 80, 120, kit.YELLOW)  # 40 x 40, on top of it
+    kit.put_rect(page, 160, 60, 176, 140, kit.SKY)  # 80 x 16, below it
+    return page
+
+
+def part(kit, analysis, name: str):
+    found = [r for r in analysis.regions if kit.nearest(r.color) == name and r.layer == 0]
+    assert len(found) == 1, f"{len(found)} {name} regions of the base"
+    return found[0]
+
+
+def successor(kit, alone, result, name: str):
+    """The region of ``result`` that carries on the ``name`` region of the base (or None)."""
+    new_id = result.base_ids[part(kit, alone, name).id - 1]
+    return None if new_id is None else result.region(new_id)
+
+
+def test_A3_layer_boxes_has_one_entry_per_drawing(kit):
+    base = kit.body_picture()
+    extras = [
+        SketchLayer(source=kit.item_picture((85, 70, 115, 100))),
+        SketchLayer(source=kit.item_picture(CAPE, kit.SKY), under=True),
+        SketchLayer(source=kit.item_picture(ITEM_BOX, kit.PURPLE), rotate_deg=90),
+    ]
+    for count in range(len(extras) + 1):
+        result = stack(kit, base, extras[:count])
+        assert len(result.layer_boxes) == 1 + count
+        # the base's own box: here the outline of the body is nowhere covered
+        c0, r0, c1, r1 = kit.mask_box(kit.layer_mask(result, 0))
+        assert_box(result.layer_boxes[0], (c0, r0, c1 + 1, r1 + 1), slack=1, what="layer_boxes[0]")
+        assert result.base_box == result.layer_boxes[0]
+        boxes = ((85, 70, 115, 100), CAPE, ITEM_BOX)
+        for position, layer in enumerate(extras[:count], start=1):
+            assert_box(result.layer_boxes[position], wanted_box(kit, result, layer, box=boxes[position - 1]))
+
+
+def test_A4_base_ids_keep_every_region_no_item_touches(kit):
+    base = piece(kit)
+    alone = analyze(base, BIG)
+    assert len(alone.regions) == 3
+    result = stack(kit, base, [SketchLayer(source=kit.item_picture((90, 110, 110, 130)))])  # a button on the body
+    assert len(result.base_ids) == 3
+    assert len(set(result.base_ids)) == 3 and None not in result.base_ids
+    for name in ("green", "yellow", "sky"):
+        old, new = part(kit, alone, name), successor(kit, alone, result, name)
+        assert new.layer == 0 and kit.color_distance(new.color, old.color) < 20
+        assert new.id == part(kit, result, name).id
+    for name in ("yellow", "sky"):  # head and feet: nothing came near them
+        old, new = part(kit, alone, name), successor(kit, alone, result, name)
+        share_before = old.area_px / alone.silhouette_area_px
+        assert new.area_px / result.silhouette_area_px == pytest.approx(share_before, rel=0.05)
+
+
+def test_A4_base_ids_follow_a_partly_covered_region(kit):
+    base = piece(kit)
+    alone = analyze(base, BIG)
+    result = stack(kit, base, [SketchLayer(source=kit.item_picture((100, 30, 130, 90)))])  # over the head's right half
+    assert len(result.base_ids) == 3
+    head = successor(kit, alone, result, "yellow")
+    assert head is not None and head.layer == 0 and kit.nearest(head.color) == "yellow"
+    per_pixel = kit.stack_scale(result, PIECE_BOX)
+    assert head.area_px == pytest.approx(20 * 40 * per_pixel**2, rel=0.2)  # the left half is what is left
+    for name in ("green", "sky"):
+        new = successor(kit, alone, result, name)
+        assert new is not None and new.layer == 0 and kit.nearest(new.color) == name
+
+
+def test_A4_base_ids_give_none_for_a_completely_covered_region(kit):
+    base = piece(kit)
+    alone = analyze(base, BIG)
+    result = stack(kit, base, [SketchLayer(source=kit.item_picture((70, 30, 130, 85)))])  # a hood over the whole head
+    assert len(result.base_ids) == 3
+    assert successor(kit, alone, result, "yellow") is None
+    assert not [r for r in of_layer(result, 0) if kit.nearest(r.color) == "yellow"]
+    for name in ("green", "sky"):
+        new = successor(kit, alone, result, name)
+        assert new is not None and new.layer == 0 and kit.nearest(new.color) == name
+
+
+def test_A4_base_ids_give_none_for_a_rubbed_out_region(kit):
+    base = piece(kit)
+    alone = analyze(base, BIG)
+    rubber = SketchLayer(source=kit.item_picture((50, 155, 150, 190), kit.BLACK), erase=True)  # the feet and a bit more
+    result = stack(kit, base, [rubber])
+    assert len(result.base_ids) == 3
+    assert successor(kit, alone, result, "sky") is None
+    assert sorted(kit.nearest(r.color) for r in result.regions) == ["green", "yellow"]
+    for name in ("green", "yellow"):
+        new = successor(kit, alone, result, name)
+        assert new is not None and new.layer == 0 and kit.nearest(new.color) == name
+
+
+def test_A4_base_ids_are_untouched_by_an_item_behind_the_base(kit):
+    base = piece(kit)
+    alone = analyze(base, BIG)
+    result = stack(kit, base, [SketchLayer(source=kit.item_picture((40, 100, 160, 130)), under=True)])
+    assert len(result.base_ids) == 3 and None not in result.base_ids
+    for name in ("green", "yellow", "sky"):
+        assert successor(kit, alone, result, name).id == part(kit, result, name).id
+
+
+def test_A4_base_ids_name_the_part_that_holds_most_of_what_is_left(kit):
+    base = kit.body_picture()
+    band = SketchLayer(source=kit.item_picture((40, 60, 160, 80)))  # cuts the body into a small and a large part
+    result = stack(kit, base, [band])
+    greens = of_layer(result, 0)
+    assert len(greens) == 2 and len(result.base_ids) == 1
+    larger = max(greens, key=lambda r: r.area_px)
+    assert result.base_ids == (larger.id,)
+    assert kit.region_at(result, kit.BODY_BOX, 100, 120).id == larger.id  # the part below the band
+
+
+# ---- A6: an extra with nothing to show ----------------------------------------------------------
+NOTHING_TO_SHOW = {
+    "white_page": lambda kit: SketchLayer(source=kit.canvas(120, 120)),
+    "see_through_page": lambda kit: SketchLayer(source=np.zeros((120, 120, 4), dtype=np.uint8)),
+    "coloured_page": lambda kit: SketchLayer(source=kit.canvas(80, 100, PALE_BLUE), x=0.3, rotate_deg=40),
+    "grey_page": lambda kit: SketchLayer(source=np.full((90, 90), 128, dtype=np.uint8), under=True),
+    "far_off_the_corner": lambda kit: SketchLayer(source=kit.item_picture((80, 80, 120, 120)), x=2.0, y=2.0, scale=0.2),
+    "far_off_the_other_corner": lambda kit: SketchLayer(source=kit.item_picture((80, 80, 120, 120)), x=-1.0, y=-1.0, scale=0.2),
+    "far_off_to_the_right": lambda kit: SketchLayer(source=kit.item_picture((80, 80, 120, 120)), x=2.0, scale=0.3),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NOTHING_TO_SHOW))
+def test_A6_an_extra_with_nothing_to_show_gives_a_warning_and_the_rest_is_built_normally(kit, case):
+    base = kit.body_picture()
+    first = SketchLayer(source=kit.item_picture((85, 70, 115, 100)))  # a patch on the body
+    second = SketchLayer(source=kit.item_picture((150, 110, 180, 140), kit.SKY))  # a block beside it
+    without = stack(kit, base, [first, second])
+    result = stack(kit, base, [first, second, NOTHING_TO_SHOW[case](kit)])
+
+    assert np.array_equal(result.labels, without.labels)
+    assert result.regions == without.regions
+    assert np.array_equal(result.picture, without.picture)
+    assert result.background_color == without.background_color
+    assert result.base_ids == without.base_ids
+    assert result.layer_boxes == without.layer_boxes + (None,)  # A3: it drew nothing there
+    assert all(text in result.warnings for text in without.warnings)
+    told = [text for text in result.warnings if text not in without.warnings]
+    assert told, "A6: no warning about the extra with nothing to show"
+    assert any(position_named(text, 3) for text in told), f"A6: no warning names extra 3: {told}"
+
+
+def test_A6_a_blank_extra_keeps_its_place_in_the_numbering(kit):
+    base = kit.body_picture()
+    patch = SketchLayer(source=kit.item_picture((85, 70, 115, 100)))
+    without = stack(kit, base, [patch])
+    result = stack(kit, base, [SketchLayer(source=kit.canvas(64, 64)), patch])
+    assert np.array_equal(result.labels, without.labels)
+    assert [r.model_dump(exclude={"layer"}) for r in result.regions] == [r.model_dump(exclude={"layer"}) for r in without.regions]
+    assert [r.layer for r in result.regions] == [2 * r.layer for r in without.regions]  # the patch is extra 2 now
+    assert result.layer_boxes == (without.layer_boxes[0], None, without.layer_boxes[1])
+    told = [text for text in result.warnings if text not in without.warnings]
+    assert any(position_named(text, 1) for text in told), f"A6: no warning names extra 1: {told}"
+
+
+def test_A6_only_blank_extras_leave_the_base_as_it_is(kit):
+    base = kit.face_with_eye()
+    blanks = [SketchLayer(source=kit.canvas(50, 50)), SketchLayer(source=kit.canvas(60, 40, PALE_BLUE), under=True)]
+    alone = analyze_layers(base, [], MID)
+    result = stack(kit, base, blanks, MID)
+    assert np.array_equal(result.labels, alone.labels) and result.regions == alone.regions
+    assert np.array_equal(result.picture, alone.picture)
+    assert result.base_ids == alone.base_ids == (1, 2)
+    assert result.layer_boxes == alone.layer_boxes + (None, None)
+    told = [text for text in result.warnings if text not in alone.warnings]
+    assert any(position_named(text, 1) for text in told) and any(position_named(text, 2) for text in told), told
+
+
+def test_A6_a_blank_rubber_is_no_error_and_rubs_out_nothing(kit):
+    # (whether a rubber with nothing on it earns the warning is not said: a
+    # rubber never shows anything.  Only what is certain is checked.)
+    base = kit.body_picture()
+    patch = SketchLayer(source=kit.item_picture((85, 70, 115, 100)))
+    without = stack(kit, base, [patch])
+    for rubber in (SketchLayer(source=kit.canvas(120, 120), erase=True), SketchLayer(source=kit.canvas(50, 70), erase=True, under=True)):
+        result = stack(kit, base, [patch, rubber])
+        assert np.array_equal(result.labels, without.labels) and result.regions == without.regions
+        assert np.array_equal(result.picture, without.picture)
+        assert result.base_ids == without.base_ids
+        assert result.layer_boxes == without.layer_boxes + (None,)  # A3: it drew nothing
+
+
+def test_A6_a_completely_covered_extra_gives_a_warning_and_keeps_its_box(kit):
+    base = kit.body_picture()
+    small_box = (90, 90, 110, 110)
+    small = SketchLayer(source=kit.item_picture(small_box))
+    big = SketchLayer(source=kit.item_picture((80, 80, 120, 120), kit.SKY))
+    elsewhere = [
+        SketchLayer(source=kit.item_picture((65, 125, 85, 150), kit.PURPLE)),
+        SketchLayer(source=kit.item_picture((150, 110, 180, 140), kit.SKY)),
+    ]
+    result = stack(kit, base, elsewhere + [small, big])  # extra 3 is hidden under extra 4
+    assert of_layer(result, 3) == []
+    assert [len(of_layer(result, layer)) for layer in (1, 2, 4)] == [1, 1, 1]
+    assert_box(result.layer_boxes[3], wanted_box(kit, result, small, box=small_box), what="layer_boxes[3]")
+    assert any(position_named(text, 3) for text in result.warnings), f"A6: no warning names extra 3: {result.warnings}"
+
+    behind = SketchLayer(source=kit.item_picture((80, 60, 120, 100)), under=True)  # wholly behind the body
+    visible = SketchLayer(source=kit.item_picture((85, 70, 115, 100), kit.SKY))
+    without = stack(kit, base, [visible])
+    result = stack(kit, base, [visible, behind])
+    assert of_layer(result, 2) == []
+    assert np.array_equal(result.labels, without.labels) and result.regions == without.regions
+    assert_box(result.layer_boxes[2], wanted_box(kit, result, behind, box=(80, 60, 120, 100)), what="layer_boxes[2]")
+    told = [text for text in result.warnings if text not in without.warnings]
+    assert any(position_named(text, 2) for text in told), f"A6: no warning names extra 2: {told}"
+
+
+# ---- the limits and the forms of the inputs ------------------------------------------------------
+def dots(kit, count: int) -> list:
+    """``count`` small items spread over the body, each from its own picture."""
+    layers = []
+    for i in range(count):
+        colour = (kit.RED, kit.SKY, kit.PURPLE)[i % 3]
+        x, y = (0.36, 0.5, 0.64)[i % 3], (0.28, 0.42, 0.58, 0.72)[(i // 3) % 4]
+        layers.append(SketchLayer(source=kit.item_picture((93, 93, 107, 107), colour), x=x, y=y))
+    return layers
+
+
+def test_max_layers_extras_are_allowed_and_one_more_is_refused(kit):
+    base = kit.body_picture()
+    result = stack(kit, base, dots(kit, MAX_LAYERS), MID)
+    assert len(result.layer_boxes) == MAX_LAYERS + 1 and None not in result.layer_boxes
+    assert sorted(r.layer for r in result.regions if r.layer) == list(range(1, MAX_LAYERS + 1))
+    too_many = dots(kit, MAX_LAYERS) + [SketchLayer(source=kit.item_picture(ITEM_BOX))]
+    for extras in (too_many, tuple(too_many), too_many + too_many):
+        with pytest.raises(SketchInputError):
+            analyze_layers(base, extras, MID)
+
+
+@pytest.mark.parametrize("form", ["str", "path", "pathlike", "bytes", "bytearray"])
+def test_base_and_extras_take_every_form_of_source(kit, tmp_path, form):
+    base, item = kit.body_picture(), kit.item_picture(ITEM_BOX)
+    reference = stack(kit, base, [SketchLayer(source=item, x=0.4)], MID)
+    (tmp_path / "base").mkdir()
+    (tmp_path / "item").mkdir()
+    base_source = make_source(form, tmp_path / "base", kit.encode(base), "png")
+    item_source = make_source(form, tmp_path / "item", kit.encode(item), "png")
+    result = stack(kit, base_source, [SketchLayer(source=item_source, x=0.4)], MID)
+    kit.assert_identical(result, reference)
+
+
+@pytest.mark.parametrize("ext", ["jpg", "bmp", "gif", "webp"])
+def test_extras_take_every_file_type(kit, ext):
+    fmt, save_kw = FILE_TYPES[ext]
+    layer = SketchLayer(source=kit.encode(kit.item_picture(ITEM_BOX), fmt, **save_kw), y=0.6)
+    result = stack(kit, kit.encode(kit.body_picture(), fmt, **save_kw), [layer], MID)
+    items = [r for r in of_layer(result, 1) if r.area_px >= 0.5 * max(q.area_px for q in of_layer(result, 1))]
+    assert len(items) == 1 and kit.nearest(items[0].color) == "red"
+    assert_box(items[0].bbox, wanted_box(kit, result, layer), what="the item's region")
+
+
+def test_extras_may_be_a_list_or_a_tuple_and_layers_may_be_reused(kit):
+    base = kit.body_picture()
+    layer = SketchLayer(source=kit.item_picture(ITEM_BOX), x=0.4)
+    as_list = stack(kit, base, [layer], MID)
+    kit.assert_identical(as_list, stack(kit, base, (layer,), MID))
+    kit.assert_identical(as_list, analyze_layers(base=base, extras=[layer], options=MID))
+    kit.assert_identical(as_list, analyze_layers(options=MID, extras=(layer,), base=base))
+    # the same picture twice, placed differently, is two items
+    twice = stack(kit, base, [layer, layer.model_copy(update={"x": 0.5, "y": 0.75})], MID)
+    assert len(of_layer(twice, 1)) == 1 and len(of_layer(twice, 2)) == 1
+
+
+def test_A7_same_inputs_same_result(kit):
+    def extras() -> list:
+        return [
+            SketchLayer(source=kit.item_picture(ITEM_BOX), rotate_deg=30, scale=0.8),
+            SketchLayer(source=kit.item_picture(CAPE, kit.SKY), under=True),
+            SketchLayer(source=kit.item_picture(RUBBER, kit.BLACK), erase=True),
+            SketchLayer(source=kit.encode(kit.item_picture((85, 100, 115, 130), kit.PURPLE)), flip=True),
+        ]
+
+    first = analyze_layers(kit.body_picture(), extras(), MID)
+    kit.check_guarantees(first, MID, extras=extras())
+    kit.assert_identical(first, analyze_layers(kit.body_picture(), extras(), MID))
+    analyze_layers(kit.drawing("antialiased"), extras()[:1], FAST)  # an unrelated call in between
+    analyze(kit.drawing("noise"), FAST)
+    kit.assert_identical(first, analyze_layers(kit.body_picture(), tuple(extras()), SketchOptions(work_size=64)))
+
+
+STACK_OPTIONS = {
+    "defaults": None,
+    "small": FAST,
+    "few_colours": SketchOptions(work_size=200, max_colors=3),
+    "no_picture": SketchOptions(work_size=64, keep_picture=False),
+    "no_gap_closing": SketchOptions(work_size=96, close_gaps_px=0, gap_ratio=0),
+}
+
+
+@pytest.mark.parametrize("case", sorted(STACK_OPTIONS))
+def test_G1_to_G13_hold_for_a_stack_with_any_options(kit, case):
+    options = STACK_OPTIONS[case]
+    extras = [
+        SketchLayer(source=kit.outlined_figure(120), scale=0.5, x=0.7, y=0.3),
+        SketchLayer(source=kit.item_picture(CAPE, kit.SKY), under=True),
+        SketchLayer(source=kit.face_with_eye(), scale=0.3, y=0.75),
+    ]
+    result = analyze_layers(kit.body_picture(), extras, options)
+    kit.check_guarantees(result, options, extras=extras)
+    assert {r.layer for r in result.regions} == {0, 1, 2, 3}
+
+
+def test_a_drawn_base_with_drawn_items_reads_as_one_drawing(kit):
+    # an outlined figure with a hat drawn in outline on a copy of its page
+    base = kit.outlined_figure(200)
+    hat_page = kit.canvas(200, 280)
+    kit.put_rect(hat_page, 4, 80, 56, 160, kit.BLACK)
+    kit.put_rect(hat_page, 10, 86, 50, 154, kit.PURPLE)  # 68 x 40 inside a line 6 thick: a block, not a stroke
+    result = stack(kit, base, [SketchLayer(source=hat_page)])
+    hat = of_layer(result, 1)
+    assert sorted(kit.nearest(r.color) for r in hat) == ["black", "purple"]
+    fill = next(r for r in hat if kit.nearest(r.color) == "purple")
+    line = next(r for r in hat if kit.nearest(r.color) == "black")
+    assert fill.kind is FILL and line.kind is OUTLINE  # G7 on the stack
+    body = max(of_layer(result, 0), key=lambda r: r.area_px)
+    assert kit.nearest(body.color) == "green" and body.kind is FILL
+
+
+# ---- errors ------------------------------------------------------------------------------------------
+def good_layer(kit) -> SketchLayer:
+    return SketchLayer(source=kit.item_picture(ITEM_BOX))
+
+
+NOT_A_LIST = {
+    "none": lambda kit: None,
+    "a_single_layer": lambda kit: good_layer(kit),
+    "a_generator": lambda kit: (layer for layer in [good_layer(kit)]),
+    "an_iterator": lambda kit: iter([good_layer(kit)]),
+    "a_dict": lambda kit: {0: good_layer(kit)},
+    "an_empty_dict": lambda kit: {},
+    "a_set": lambda kit: set(),
+    "text": lambda kit: "hat.png",
+    "empty_text": lambda kit: "",
+    "bytes": lambda kit: kit.encode(kit.item_picture(ITEM_BOX)),
+    "a_number": lambda kit: 3,
+    "zero": lambda kit: 0,
+    "false": lambda kit: False,
+    "a_picture": lambda kit: kit.item_picture(ITEM_BOX),
+    "an_array_of_layers": lambda kit: np.array([good_layer(kit)], dtype=object),
+    "a_range": lambda kit: range(0),
+    "an_object": lambda kit: NotAPicture(),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NOT_A_LIST))
+def test_input_error_when_extras_is_not_a_list_or_tuple(kit, case):
+    with pytest.raises(SketchInputError):
+        analyze_layers(kit.body_picture(), NOT_A_LIST[case](kit), MID)
+    with pytest.raises(SketchInputError):
+        analyze_layers(kit.body_picture(), extras=NOT_A_LIST[case](kit))
+
+
+NOT_A_LAYER = {
+    "a_picture": lambda kit: kit.item_picture(ITEM_BOX),
+    "picture_bytes": lambda kit: kit.encode(kit.item_picture(ITEM_BOX)),
+    "a_dict_with_the_fields": lambda kit: {"source": kit.item_picture(ITEM_BOX)},
+    "a_dumped_layer": lambda kit: SketchLayer(source="hat.png").model_dump(),
+    "none": lambda kit: None,
+    "a_path": lambda kit: "hat.png",
+    "a_pair": lambda kit: (kit.item_picture(ITEM_BOX), 0.5),
+    "a_list_of_layers": lambda kit: [good_layer(kit)],
+    "options": lambda kit: SketchOptions(),
+    "a_number": lambda kit: 1,
+    "the_class": lambda kit: SketchLayer,
+    "an_object": lambda kit: NotAPicture(),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NOT_A_LAYER))
+def test_input_error_when_an_entry_of_extras_is_not_a_sketch_layer(kit, case):
+    wrong = NOT_A_LAYER[case](kit)
+    for extras in ([wrong], (wrong,), [good_layer(kit), wrong], [wrong, good_layer(kit)]):
+        with pytest.raises(SketchInputError):
+            analyze_layers(kit.body_picture(), extras, MID)
+
+
+def bad_extra_sources(tmp_path) -> dict:
+    folder = tmp_path / "a_folder"
+    folder.mkdir(exist_ok=True)
+    text_file = tmp_path / "notes.png"
+    text_file.write_text("this is not a picture", encoding="utf-8")
+    return {
+        "none": None,
+        "a_number": 5,
+        "a_list": [[255, 0], [0, 255]],
+        "a_dict": {"path": "hat.png"},
+        "an_object": NotAPicture(),
+        "empty_text": "",
+        "empty_bytes": b"",
+        "empty_bytearray": bytearray(),
+        "junk_bytes": b"definitely not an image",
+        "a_cut_off_png": b"\x89PNG\r\n\x1a\nnot really",
+        "a_missing_file": str(tmp_path / "nowhere" / "hat.png"),
+        "a_missing_path": tmp_path / "hat.png",
+        "a_folder": folder,
+        "a_text_file": text_file,
+        "two_channels": np.zeros((40, 40, 2), dtype=np.uint8),
+        "floats": np.zeros((40, 40, 3), dtype=np.float64),
+        "a_zero_side": np.zeros((0, 40, 3), dtype=np.uint8),
+        "a_layer_as_source": SketchLayer(source="hat.png"),
+    }
+
+
+BAD_EXTRA_SOURCES = sorted([
+    "none", "a_number", "a_list", "a_dict", "an_object", "empty_text", "empty_bytes", "empty_bytearray", "junk_bytes",
+    "a_cut_off_png", "a_missing_file", "a_missing_path", "a_folder", "a_text_file", "two_channels", "floats",
+    "a_zero_side", "a_layer_as_source",
+])  # fmt: skip
+
+
+@pytest.mark.parametrize("case", BAD_EXTRA_SOURCES)
+def test_input_error_when_an_extras_source_is_not_a_usable_picture(kit, tmp_path, case):
+    bad = SketchLayer(source=bad_extra_sources(tmp_path)[case])
+    with pytest.raises(SketchInputError):
+        analyze_layers(kit.body_picture(), [bad], MID)
+    # the message says which extra, counting from 1
+    with pytest.raises(SketchInputError) as caught:
+        analyze_layers(kit.body_picture(), [good_layer(kit), good_layer(kit), bad, good_layer(kit)], MID)
+    assert position_named(str(caught.value), 3), f"the message does not name extra 3: {caught.value}"
+    with pytest.raises(SketchInputError) as caught:
+        analyze_layers(kit.body_picture(), (good_layer(kit), bad), MID)
+    assert position_named(str(caught.value), 2), f"the message does not name extra 2: {caught.value}"
+
+
+def test_bad_extra_sources_list_is_complete(tmp_path):
+    assert sorted(bad_extra_sources(tmp_path)) == BAD_EXTRA_SOURCES
+
+
+@pytest.mark.parametrize("case", sorted(UNSUPPORTED))
+def test_input_error_for_a_base_that_analyze_refuses(kit, case):
+    for extras in ([], [good_layer(kit)]):
+        with pytest.raises(SketchInputError):
+            analyze_layers(UNSUPPORTED[case], extras, MID)
+    with pytest.raises(SketchInputError):
+        analyze_layers(UNSUPPORTED[case])
+
+
+def test_input_error_for_a_base_file_that_is_missing_or_no_picture(kit, tmp_path):
+    notes = tmp_path / "notes.png"
+    notes.write_text("this is not a picture", encoding="utf-8")
+    for base in (tmp_path / "missing.png", str(tmp_path / "missing.png"), tmp_path, notes, b"junk", np.zeros((40, 40, 2), np.uint8)):
+        with pytest.raises(SketchInputError):
+            analyze_layers(base, [good_layer(kit)], MID)
+        with pytest.raises(SketchInputError):
+            analyze_layers(base)
+
+
+@pytest.mark.parametrize("case", sorted(WRONG_OPTIONS))
+def test_input_error_for_layers_options_of_the_wrong_type(kit, case):
+    with pytest.raises(SketchInputError):
+        analyze_layers(kit.body_picture(), [good_layer(kit)], WRONG_OPTIONS[case])
+    with pytest.raises(SketchInputError):
+        analyze_layers(kit.body_picture(), options=WRONG_OPTIONS[case])
+
+
+def test_layer_errors_are_sketch_errors_with_a_message(kit):
+    for call in (
+        lambda: analyze_layers(kit.body_picture(), None),
+        lambda: analyze_layers(kit.body_picture(), [SketchLayer(source=None)]),
+        lambda: analyze_layers(kit.canvas(60, 60), []),
+    ):
+        with pytest.raises(SketchError) as caught:
+            call()
+        assert isinstance(caught.value, Sketch2PieceError) and str(caught.value).strip()
+
+
+def test_empty_error_for_a_blank_base_whatever_the_extras(kit):
+    blank_pages = (kit.canvas(80, 80), kit.canvas(80, 80, PALE_BLUE), np.zeros((80, 80, 4), np.uint8), kit.encode(kit.canvas(64, 64)))
+    for blank in blank_pages:
+        for extras in ([], [good_layer(kit)], [good_layer(kit), SketchLayer(source=kit.face_with_eye(), under=True)]):
+            with pytest.raises(SketchEmptyError) as caught:
+                analyze_layers(blank, extras, MID)
+            assert not isinstance(caught.value, SketchInputError)
+
+
+def test_empty_error_when_everything_is_rubbed_out(kit):
+    base = kit.body_picture()
+    wipe = SketchLayer(source=kit.item_picture((40, 20, 160, 180), kit.BLACK), erase=True)  # larger than the body
+    with pytest.raises(SketchEmptyError):
+        analyze_layers(base, [wipe], MID)
+    with pytest.raises(SketchEmptyError):  # the patch lies below the rubber: it goes too
+        analyze_layers(base, [SketchLayer(source=kit.item_picture((85, 70, 115, 100))), wipe], MID)
+    # anything that comes after the rubber is still there
+    left = stack(kit, base, [wipe, SketchLayer(source=kit.item_picture((85, 70, 115, 100)))], MID)
+    assert of_layer(left, 0) == [] and len(of_layer(left, 2)) == 1
+    assert left.base_ids == (None,)
+    # and a rubber below the base rubs out nothing of it
+    safe = stack(kit, base, [wipe.model_copy(update={"under": True})], MID)
+    assert len(safe.regions) == 1 and safe.base_ids == (1,)
+
+
+# ---- no source is modified, nothing is written ---------------------------------------------------------
+def test_layers_array_sources_are_not_modified(kit):
+    base, item, rubber = kit.body_picture(), kit.item_picture(ITEM_BOX), kit.item_picture(RUBBER, kit.BLACK)
+    data = bytearray(kit.encode(kit.item_picture(CAPE, kit.SKY)))
+    before = (base.copy(), item.copy(), rubber.copy(), bytes(data))
+    extras = [
+        SketchLayer(source=item, rotate_deg=45, scale=0.7, flip=True),
+        SketchLayer(source=rubber, erase=True),
+        SketchLayer(source=data, under=True),
+    ]
+    dumped = [layer.model_dump(exclude={"source"}) for layer in extras]
+    result = analyze_layers(base, extras, MID)
+    assert np.array_equal(base, before[0]) and np.array_equal(item, before[1]) and np.array_equal(rubber, before[2])
+    assert bytes(data) == before[3]
+    assert (base.flags.writeable, item.flags.writeable) == (True, True)
+    assert [layer.model_dump(exclude={"source"}) for layer in extras] == dumped and len(extras) == 3
+    # the result is not tied to the sources either
+    labels, picture = result.labels.copy(), result.picture.copy()
+    base[:] = 0
+    item[:] = 0
+    assert np.array_equal(result.labels, labels) and np.array_equal(result.picture, picture)
+    # and a failing call leaves them alone as well
+    blank = kit.canvas(40, 40)
+    with pytest.raises(SketchEmptyError):
+        analyze_layers(blank, [SketchLayer(source=rubber)], MID)
+    with pytest.raises(SketchInputError):
+        analyze_layers(rubber, [SketchLayer(source=rubber), SketchLayer(source=b"junk")], MID)
+    assert np.array_equal(blank, kit.canvas(40, 40)) and np.array_equal(rubber, before[2])
+
+
+def test_layers_file_sources_are_not_modified_and_nothing_is_written(kit, tmp_path, monkeypatch):
+    pictures = tmp_path / "pictures"
+    pictures.mkdir()
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    base = pictures / "piece.png"
+    base.write_bytes(kit.encode(kit.body_picture()))
+    hat = pictures / "hat.png"
+    hat.write_bytes(kit.encode(kit.item_picture(ITEM_BOX)))
+    blank = pictures / "blank.png"
+    blank.write_bytes(kit.encode(kit.canvas(40, 40)))
+    broken = pictures / "broken.png"
+    broken.write_bytes(b"\x89PNG\r\n\x1a\nnot really")
+    contents = (base.read_bytes(), hat.read_bytes())
+    before = snapshot(tmp_path)
+
+    analyze_layers(base, [SketchLayer(source=hat), SketchLayer(source=str(hat), under=True, x=0.3)], MID)
+    analyze_layers(str(base), [SketchLayer(source=blank), SketchLayer(source=hat, erase=True)], FAST)
+    with pytest.raises(SketchEmptyError):
+        analyze_layers(blank, [SketchLayer(source=hat)], FAST)
+    with pytest.raises(SketchInputError):
+        analyze_layers(base, [SketchLayer(source=hat), SketchLayer(source=broken)], FAST)
+    with pytest.raises(SketchInputError):
+        analyze_layers(base, [SketchLayer(source=pictures / "missing.png")], FAST)
+
+    assert (base.read_bytes(), hat.read_bytes()) == contents
     assert snapshot(tmp_path) == before  # nothing new, nothing changed, anywhere
     assert list(workdir.iterdir()) == []

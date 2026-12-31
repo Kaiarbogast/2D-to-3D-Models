@@ -9,7 +9,12 @@ The helpers fall into three groups:
 * drawing tools  - make small test pictures with numpy / Pillow
 * measuring tools - an independent 8-neighbour flood fill, colour matching
 * ``check_guarantees`` - one place that asserts every rule (G1-G7, G11 shape,
-  the built-in invariants) the contract promises for ANY result of ``analyze``
+  the shape of the picture of G12, the built-in invariants) the contract
+  promises for ANY result of ``analyze`` or ``analyze_layers``
+* revision 3: ``check_picture`` (G12 fidelity, worked out from the original
+  picture alone), ``edge_share`` (the one-third rule of G7), drawings with an
+  opening in their outline (G13) and the pictures and arithmetic for stacks of
+  drawings (``analyze_layers``)
 """
 
 from __future__ import annotations
@@ -23,6 +28,8 @@ import pytest
 from PIL import Image, ImageDraw
 
 from contracts.sketch import (
+    MAX_LAYERS,
+    MAX_PICTURE_SCALE,
     MAX_RASTER,
     MAX_REGIONS,
     MIN_RASTER,
@@ -42,6 +49,7 @@ SKY = (90, 170, 250)
 GREEN = (40, 180, 80)
 RED = (225, 45, 45)
 PURPLE = (140, 60, 200)
+ORANGE = (250, 150, 40)  # with YELLOW and SKY: colours nobody would call dark
 
 PALETTE = {
     "white": WHITE,
@@ -100,12 +108,12 @@ def nearest(color, names=None) -> str:
     return min(pool, key=lambda n: color_distance(color, pool[n]))
 
 
-def count_blobs(mask) -> int:
-    """Number of 8-connected groups of True pixels (own flood fill)."""
+def blob_sizes(mask) -> list[int]:
+    """Pixel counts of the 8-connected groups of True pixels (own flood fill)."""
     todo = {(int(r), int(c)) for r, c in np.argwhere(np.asarray(mask, dtype=bool))}
-    blobs = 0
+    sizes = []
     while todo:
-        blobs += 1
+        size = 1
         stack = [todo.pop()]
         while stack:
             r, c = stack.pop()
@@ -115,7 +123,14 @@ def count_blobs(mask) -> int:
                     if p in todo:
                         todo.remove(p)
                         stack.append(p)
-    return blobs
+                        size += 1
+        sizes.append(size)
+    return sizes
+
+
+def count_blobs(mask) -> int:
+    """Number of 8-connected groups of True pixels."""
+    return len(blob_sizes(mask))
 
 
 def fill_ratio(result: SketchAnalysis) -> float:
@@ -124,17 +139,46 @@ def fill_ratio(result: SketchAnalysis) -> float:
     return result.silhouette_area_px / float((c1 - c0 + 1) * (r1 - r0 + 1))
 
 
-def assert_identical(a: SketchAnalysis, b: SketchAnalysis) -> None:
-    """G8: two analyses are the same in every field."""
+def assert_identical(a: SketchAnalysis, b: SketchAnalysis, picture: bool = True) -> None:
+    """G8 / A7: two analyses are the same in every field (``picture=False``
+    leaves the player's picture out of the comparison)."""
     assert (a.width, a.height) == (b.width, b.height)
     assert np.array_equal(a.labels, b.labels)
     assert a.regions == b.regions
     assert a.background_color == b.background_color
     assert a.warnings == b.warnings
+    assert a.layer_boxes == b.layer_boxes
+    assert a.base_ids == b.base_ids
+    if picture:
+        assert (a.picture is None) == (b.picture is None)
+        if a.picture is not None:
+            assert a.picture.shape == b.picture.shape and np.array_equal(a.picture, b.picture)
 
 
-def check_guarantees(result, options: SketchOptions | None = None) -> None:
-    """Assert everything the contract promises for ANY result of analyze()."""
+def brightness(color) -> float:
+    return 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2]
+
+
+def edge_share(labels, region_id: int) -> float:
+    """G7, the one-third rule: of the pixel sides where the region meets
+    something else, the share that meet another region (rather than paper or
+    the picture border)."""
+    padded = np.pad(np.asarray(labels).astype(np.int32), 1)
+    mine = padded == region_id
+    against_region = against_paper = 0
+    for axis, step in ((0, 1), (0, -1), (1, 1), (1, -1)):
+        beside = np.roll(padded, step, axis=axis)
+        border = mine & (beside != region_id)
+        against_paper += int((border & (beside == 0)).sum())
+        against_region += int((border & (beside != 0)).sum())
+    total = against_region + against_paper
+    return against_region / total if total else 0.0
+
+
+def check_guarantees(result, options: SketchOptions | None = None, extras=None) -> None:
+    """Assert everything the contract promises for ANY result of analyze() -
+    or, when ``extras`` (the list of SketchLayer objects) is given, for any
+    result of analyze_layers()."""
     opts = SketchOptions() if options is None else options
     assert isinstance(result, SketchAnalysis)
 
@@ -149,7 +193,8 @@ def check_guarantees(result, options: SketchOptions | None = None) -> None:
     assert 1 <= n <= MAX_REGIONS, f"G6: {n} regions"
     assert [r.id for r in result.regions] == list(range(1, n + 1))
     assert int(lab.max()) == n
-    # building it again runs every validator of the contract (derived numbers)
+    # building it again runs every validator of the contract (derived numbers,
+    # the shape of the picture, layer boxes inside the raster, base ids)
     SketchAnalysis(
         width=result.width,
         height=result.height,
@@ -157,7 +202,62 @@ def check_guarantees(result, options: SketchOptions | None = None) -> None:
         regions=result.regions,
         background_color=result.background_color,
         warnings=result.warnings,
+        picture=result.picture,
+        layer_boxes=result.layer_boxes,
+        base_ids=result.base_ids,
     )
+
+    # ---- G12: the shape of the player's picture -----------------------------
+    if opts.keep_picture:
+        pic = result.picture
+        assert isinstance(pic, np.ndarray), "G12: keep_picture is on but there is no picture"
+        assert pic.dtype == np.uint8 and pic.ndim == 3 and pic.shape[2] == 3, f"G12: picture {pic.dtype} {pic.shape}"
+        scale = result.picture_scale
+        assert scale in range(1, MAX_PICTURE_SCALE + 1), f"G12: picture scale {scale}"
+        assert pic.shape == (result.height * scale, result.width * scale, 3), f"G12: picture shape {pic.shape}"
+    else:
+        assert result.picture is None and result.picture_scale is None, "G12: keep_picture is off"
+
+    # ---- one drawing, or a stack of them (A2, A3) ----------------------------
+    if extras is None:
+        assert result.layer_boxes == () and result.base_ids == (), "a single drawing has no layer bookkeeping"
+        assert all(r.layer == 0 for r in result.regions), "a single drawing is all layer 0"
+        assert result.base_box == result.silhouette_bbox
+    else:
+        assert len(result.layer_boxes) == 1 + len(extras), f"A3: {len(result.layer_boxes)} layer boxes"
+        assert len(extras) <= MAX_LAYERS
+        assert all(0 <= r.layer <= len(extras) for r in result.regions), "A2: a layer that is no drawing of the stack"
+        for position, extra in enumerate(extras, start=1):
+            if extra.erase:
+                assert all(r.layer != position for r in result.regions), f"A2: erase extra {position} has regions"
+            if result.layer_boxes[position] is None:
+                assert all(r.layer != position for r in result.regions), f"A3: extra {position} has regions but no box"
+        speck = max(4.0, opts.min_region_fraction * result.silhouette_area_px)  # the smallest region G5 allows
+        drawings = sum(1 for entry in result.layer_boxes if entry is not None)
+        for position, box in enumerate(result.layer_boxes):
+            for r in result.regions:
+                # A2 + A3: a region lies within the box of the drawing it came
+                # from (one pixel of slack).  Paper-coloured regions - enclosed
+                # paper - are left out: the contract does not say whose they are.
+                # And a leftover of another drawing that is too small to be a
+                # region of its own (G5) may have been merged into this one: the
+                # contract does not say what else should happen to it.  So a
+                # piece outside the box is allowed as long as it is smaller than
+                # one such leftover from each of the other drawings.
+                if r.layer == position and color_distance(r.color, result.background_color) >= 30:
+                    assert box is not None, f"A3: layer {position} has regions but no box"
+                    if box[0] - 1 <= r.bbox[0] and box[1] - 1 <= r.bbox[1] and r.bbox[2] <= box[2] + 1 and r.bbox[3] <= box[3] + 1:
+                        continue
+                    stray = lab == r.id
+                    stray[max(0, box[1] - 1) : box[3] + 2, max(0, box[0] - 1) : box[2] + 2] = False
+                    sizes = blob_sizes(stray)
+                    assert max(sizes) < speck * max(1, drawings - 1), (
+                        f"A2/A3: region {r.id} {r.bbox} of drawing {position} has {max(sizes)} pixels in one piece "
+                        f"outside that drawing's box {box}"
+                    )
+        assert len(result.base_ids) >= 1, "A4: the base drawing had at least one region"
+        for rid in result.base_ids:  # A4: a successor is a region of the base drawing
+            assert rid is None or result.region(rid).layer == 0
     assert isinstance(result.warnings, tuple)
     assert all(isinstance(w, str) for w in result.warnings)
     bg = result.background_color
@@ -201,12 +301,17 @@ def check_guarantees(result, options: SketchOptions | None = None) -> None:
     for r in result.regions:
         assert isinstance(r.kind, RegionKind)
         if r.kind is RegionKind.OUTLINE:
-            # "dark": whatever the exact threshold, a near-white or pastel
-            # colour is not dark
-            red, green, blue = r.color
-            brightness = 0.299 * red + 0.587 * green + 0.114 * blue
-            assert brightness < 200, f"G7: OUTLINE region {r.id} has the light colour {r.color}"
             assert r.inside is None, f"G7: OUTLINE region {r.id} has inside = {r.inside}"
+            # a stroke that is not dark is an outline only when at least a third
+            # of its edge lies against other regions.  "Dark" has no number in
+            # the contract, so this is checked for clearly light colours only,
+            # and with a little slack on the third.
+            if brightness(r.color) >= 170:
+                share = edge_share(lab, r.id)
+                assert share >= 1 / 3 - 0.04, (
+                    f"G7: light-coloured region {r.id} {r.color} is OUTLINE although only "
+                    f"{share:.0%} of its edge lies against other regions"
+                )
         elif r.kind is RegionKind.DETAIL:
             assert r.inside is not None, f"G7: DETAIL region {r.id} is not inside another region"
             assert r.area_px <= 0.15 * silhouette + 1e-9, f"G7: DETAIL region {r.id} covers 15 % or more"
@@ -514,7 +619,7 @@ CATALOGUE = {
     "blob_and_far_speck": blob_and_far_speck,
     "ring_closed": lambda: square_ring(0),
     "ring_small_gap": lambda: square_ring(3),
-    "ring_wide_gap": lambda: square_ring(60),
+    "ring_wide_gap": lambda: square_ring(90),
     "outlined_figure": outlined_figure,
     "belly_patch": lambda: outlined_figure(wing=False, eye=0.11),
     "blob_and_stroke": lambda: blob_and_bar(100, 3),
@@ -524,6 +629,242 @@ CATALOGUE = {
 def drawing(name: str) -> np.ndarray:
     """A fresh copy of one of the standard drawings."""
     return CATALOGUE[name]()
+
+
+# --------------------------------------------------------------------------
+# Revision 3: the player's picture (G12)
+# --------------------------------------------------------------------------
+def drawn_box(original, paper=None) -> tuple[int, int, int, int]:
+    """(left, top, right, bottom) of everything drawn on a CRISP test picture,
+    right and bottom exclusive.  Drawn = not transparent and not exactly the
+    paper colour (the colour of the top-left pixel unless given)."""
+    arr = np.asarray(original)
+    if arr.ndim == 2:
+        arr = np.dstack([arr, arr, arr])
+    if arr.shape[2] == 4 and (arr[:, :, 3] < 255).any():
+        ink = arr[:, :, 3] > 127
+    else:
+        paper = arr[0, 0, :3] if paper is None else paper
+        ink = (arr[:, :, :3].astype(np.int32) != np.asarray(paper, dtype=np.int32)).any(axis=2)
+    rows, cols = np.flatnonzero(ink.any(axis=1)), np.flatnonzero(ink.any(axis=0))
+    return int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1
+
+
+def raster_spot(result, box, x: float, y: float, raster_box=None) -> tuple[float, float]:
+    """Where the spot (x, y) of the original picture lies on the region map,
+    as (col, row).  ``box`` is the box of the drawing in the original (see
+    ``drawn_box``); it is matched with the drawing's box on the raster."""
+    c0, r0, c1, r1 = result.silhouette_bbox if raster_box is None else raster_box
+    left, top, right, bottom = box
+    return (
+        c0 + (x - left) * (c1 - c0 + 1) / (right - left),
+        r0 + (y - top) * (r1 - r0 + 1) / (bottom - top),
+    )
+
+
+def _one_colour_around(arr: np.ndarray, margin: int) -> np.ndarray:
+    """True where every pixel within ``margin`` (a square window) has exactly
+    the same value in every channel; never True closer than that to the border."""
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    values = arr.reshape(arr.shape[0], arr.shape[1], -1).astype(np.int16)
+    padded = np.pad(values, ((margin, margin), (margin, margin), (0, 0)), constant_values=-1)
+    size = 2 * margin + 1
+    low = sliding_window_view(padded, size, axis=0).min(axis=-1)
+    high = sliding_window_view(padded, size, axis=0).max(axis=-1)
+    low = sliding_window_view(low, size, axis=1).min(axis=-1)
+    high = sliding_window_view(high, size, axis=1).max(axis=-1)
+    return (low == high).all(axis=2)
+
+
+def check_picture(result, original, paper=None, away: int = 4) -> int:
+    """G12 fidelity, worked out from the ORIGINAL alone: wherever the original
+    shows one flat colour, the picture shows that colour (each channel within
+    3) - checked at every spot at least ``away`` working pixels from the edge
+    of that colour (the contract promises it from two).  Transparent parts
+    must show the paper colour.  Returns the number of spots compared."""
+    pic = result.picture
+    assert pic is not None, "G12: there is no picture"
+    scale = result.picture_scale
+    arr = np.asarray(original)
+    if arr.ndim == 2:
+        arr = np.dstack([arr, arr, arr])
+    box = drawn_box(arr, paper)
+    c0, r0, c1, r1 = result.silhouette_bbox
+    per_pixel = (c1 - c0 + 1) / (box[2] - box[0])  # working pixels per original pixel
+    margin = int(math.ceil(away / per_pixel)) + 1
+    flat = _one_colour_around(arr, margin)
+    if arr.shape[2] == 4:
+        flat &= (arr[:, :, 3] == 0) | (arr[:, :, 3] == 255)
+    step = max(1, int(round(0.7 / per_pixel)))
+    ys, xs = np.nonzero(flat[::step, ::step])
+    ys, xs = ys * step, xs * step
+    cols = np.floor(c0 + (xs + 0.5 - box[0]) * (c1 - c0 + 1) / (box[2] - box[0])).astype(int)
+    rows = np.floor(r0 + (ys + 0.5 - box[1]) * (r1 - r0 + 1) / (box[3] - box[1])).astype(int)
+    keep = (cols >= 0) & (cols < result.width) & (rows >= 0) & (rows < result.height)
+    ys, xs, cols, rows = ys[keep], xs[keep], cols[keep], rows[keep]
+    want = arr[ys, xs, :3].astype(np.int32)
+    if arr.shape[2] == 4:
+        want[arr[ys, xs, 3] == 0] = result.background_color
+    for offset in (0, scale - 1):  # the first and the last picture pixel of each working pixel
+        got = pic[rows * scale + offset, cols * scale + offset].astype(np.int32)
+        off = np.abs(got - want).max(axis=1) if len(want) else np.zeros(0)
+        if len(off) and off.max() > 3:
+            worst = int(off.argmax())
+            raise AssertionError(
+                f"G12: the original shows {tuple(want[worst])} around (x={xs[worst]}, y={ys[worst]}), "
+                f"the picture shows {tuple(got[worst])} at working pixel (col={cols[worst]}, row={rows[worst]})"
+            )
+    return int(len(want))
+
+
+# --------------------------------------------------------------------------
+# Revision 3: outlines with an opening (G13)
+# --------------------------------------------------------------------------
+def ring_with_gap(gap_share: float, line_color=BLACK, size: int = 200, line: int = 8, paper=WHITE):
+    """A ring whose right side has an opening.  Returns the picture and the
+    facts about it: ``inner`` = the diameter D of the area inside the ring,
+    ``gap`` = the width g of the opening (``gap_share`` x D, 0 = closed),
+    ``line`` = the thickness of the stroke, ``centre`` (x, y) and ``opening``
+    = the spot (x, y) in the middle of the opening, where the stroke would run
+    if the ring were closed."""
+    img = canvas(size, size, paper)
+    centre, outer = size / 2, size * 0.4
+    put_disc(img, centre, centre, outer, line_color)
+    put_disc(img, centre, centre, outer - line, paper)
+    inner = 2 * (outer - line)
+    gap = int(round(gap_share * inner))
+    if gap:
+        top = int(round(centre - gap / 2))
+        img[top : top + gap, int(centre) :] = paper
+    facts = SimpleNamespace(
+        inner=inner, gap=gap, line=line, centre=(centre, centre), opening=(centre + outer - line / 2, centre)
+    )
+    return img, facts
+
+
+def box_with_gap(gap_share: float, size: int = 120, line: int = 8):
+    """The same for a square outline (see ``square_ring``): D = size - 2 line."""
+    inner = size - 2 * line
+    gap = int(round(gap_share * inner))
+    img = square_ring(gap, size, line)
+    mid = 20 + size / 2
+    facts = SimpleNamespace(inner=inner, gap=gap, line=line, centre=(mid, mid), opening=(20 + size - line / 2, mid))
+    return img, facts
+
+
+def _label(result, col: float, row: float) -> int:
+    """The id at a (fractional) spot of the region map; 0 = paper, also for
+    spots that lie outside the map."""
+    c, r = int(math.floor(col)), int(math.floor(row))
+    if not (0 <= c < result.width and 0 <= r < result.height):
+        return 0
+    return int(result.labels[r, c])
+
+
+def label_at(result, box, spot) -> int:
+    """The region id at a spot (x, y) of the original picture."""
+    return _label(result, *raster_spot(result, box, spot[0], spot[1]))
+
+
+# --------------------------------------------------------------------------
+# Revision 3: stacks of drawings (analyze_layers)
+# --------------------------------------------------------------------------
+BODY_BOX = (60, 40, 140, 160)  # left, top, right, bottom of the body on its 200 x 200 canvas
+
+
+def body_picture(color=GREEN, paper=WHITE, size=(200, 200), box=BODY_BOX) -> np.ndarray:
+    """The standard base drawing: one upright rectangle."""
+    img = canvas(size[0], size[1], paper)
+    put_rect(img, box[1], box[0], box[3], box[2], color)
+    return img
+
+
+def item_picture(box, color=RED, paper=WHITE, size=(200, 200)) -> np.ndarray:
+    """An item: one rectangle ``box`` = (left, top, right, bottom) on a page
+    of ``size`` = (height, width)."""
+    img = canvas(size[0], size[1], paper)
+    put_rect(img, box[1], box[0], box[3], box[2], color)
+    return img
+
+
+def placed(point, frame, canvas_size, layer) -> tuple[float, float]:
+    """Where a spot (u, v) of an extra drawing ends up on the base's canvas,
+    following the four steps of the SketchLayer docstring.  ``frame`` is the
+    extra picture's (width, height), ``canvas_size`` the base's (W, H)."""
+    u, v = point
+    frame_w, frame_h = frame
+    width, height = canvas_size
+    if layer.flip:
+        u = frame_w - u
+    factor = layer.scale * height / frame_h
+    dx, dy = (u - frame_w / 2) * factor, (v - frame_h / 2) * factor
+    turn = math.radians(layer.rotate_deg)  # clockwise on the screen (rows grow downwards)
+    return (
+        layer.x * width + dx * math.cos(turn) - dy * math.sin(turn),
+        layer.y * height + dx * math.sin(turn) + dy * math.cos(turn),
+    )
+
+
+def stack_spot(result, base_box, x: float, y: float) -> tuple[float, float]:
+    """(col, row) on the region map of a stack for the spot (x, y) of the base's
+    canvas.  Uses ``layer_boxes[0]`` - the box of everything the base drew."""
+    assert result.layer_boxes and result.layer_boxes[0] is not None, "A3: the base drawing has no box"
+    return raster_spot(result, base_box, x, y, raster_box=result.layer_boxes[0])
+
+
+def stack_scale(result, base_box) -> float:
+    """Working pixels per canvas pixel in a stack."""
+    c0, r0, c1, r1 = result.layer_boxes[0]
+    return ((c1 - c0 + 1) / (base_box[2] - base_box[0]) + (r1 - r0 + 1) / (base_box[3] - base_box[1])) / 2
+
+
+def layer_mask(result, layer: int) -> np.ndarray:
+    """The pixels of all regions that came from drawing ``layer``."""
+    ids = [r.id for r in result.regions if r.layer == layer]
+    return np.isin(result.labels, ids)
+
+
+def mask_box(mask):
+    """(col_min, row_min, col_max, row_max) of a mask, or None when empty."""
+    if not mask.any():
+        return None
+    rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+    return int(cols[0]), int(rows[0]), int(cols[-1]), int(rows[-1])
+
+
+def mask_centre(mask) -> tuple[float, float]:
+    rows, cols = np.nonzero(mask)
+    return float(cols.mean()), float(rows.mean())
+
+
+def region_at(result, base_box, x: float, y: float):
+    """The region at the spot (x, y) of the base's canvas, or None for paper."""
+    rid = _label(result, *stack_spot(result, base_box, x, y))
+    return None if rid == 0 else result.region(rid)
+
+
+def layer_at(result, base_box, x: float, y: float):
+    """Which drawing shows at the spot (x, y) of the base's canvas: its layer
+    number, or None for paper."""
+    region = region_at(result, base_box, x, y)
+    return None if region is None else region.layer
+
+
+def picture_at(result, base_box, x: float, y: float) -> tuple[int, int, int]:
+    """The colour the kept picture shows at the spot (x, y) of the base's canvas."""
+    assert result.picture is not None, "G12: there is no picture"
+    col, row = stack_spot(result, base_box, x, y)
+    assert 0 <= col < result.width and 0 <= row < result.height, f"the spot ({x}, {y}) is not on the region map"
+    scale = result.picture_scale
+    pixel = result.picture[int(row) * scale + scale // 2, int(col) * scale + scale // 2]
+    return int(pixel[0]), int(pixel[1]), int(pixel[2])
+
+
+def same_colour(found, wanted, within: int = 3) -> bool:
+    """Every channel within ``within`` (the tolerance of G12)."""
+    return all(abs(int(a) - int(b)) <= within for a, b in zip(found, wanted))
+
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -575,4 +916,26 @@ def kit() -> SimpleNamespace:
         figure_parts=figure_parts,
         check_outlined_figure=check_outlined_figure,
         blob_and_bar=blob_and_bar,
+        ORANGE=ORANGE,
+        brightness=brightness,
+        edge_share=edge_share,
+        drawn_box=drawn_box,
+        raster_spot=raster_spot,
+        check_picture=check_picture,
+        ring_with_gap=ring_with_gap,
+        box_with_gap=box_with_gap,
+        label_at=label_at,
+        BODY_BOX=BODY_BOX,
+        body_picture=body_picture,
+        item_picture=item_picture,
+        placed=placed,
+        stack_spot=stack_spot,
+        stack_scale=stack_scale,
+        layer_mask=layer_mask,
+        mask_box=mask_box,
+        mask_centre=mask_centre,
+        layer_at=layer_at,
+        region_at=region_at,
+        picture_at=picture_at,
+        same_colour=same_colour,
     )

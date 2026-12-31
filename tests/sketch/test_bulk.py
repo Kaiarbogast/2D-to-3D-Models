@@ -15,12 +15,18 @@ so the same pictures are made on every run.
 Revision 2 adds: many outlined figures in made-up colours and sizes (the kinds
 of their main regions never change), and the rule for safe file names against
 a few thousand made-up names.
+
+Revision 3 adds: the player's own picture for many made-up flat-colour
+drawings (every flat colour must come back unchanged), and stacks of made-up
+items on a base drawing - every form of source, every kind of placement,
+blank and unusable items.
 """
 
 from __future__ import annotations
 
 import io
 import math
+import re
 import string
 from pathlib import Path
 
@@ -30,8 +36,16 @@ from faker import Faker
 from PIL import Image, ImageDraw
 
 from contracts.common import RESERVED_NAMES, is_safe_name
-from contracts.sketch import RegionKind, SketchEmptyError, SketchInputError, SketchOptions
+import sketch2piece.sketch as sketch_module
+from contracts.sketch import MAX_PICTURE_SCALE, RegionKind, SketchEmptyError, SketchInputError, SketchLayer, SketchOptions
 from sketch2piece.sketch import analyze
+
+
+def analyze_layers(*args, **kwargs):
+    """Looked up when called, so the tests of ``analyze`` still run on a module
+    that does not offer ``analyze_layers`` yet."""
+    return sketch_module.analyze_layers(*args, **kwargs)
+
 
 SEED = 20261231
 
@@ -133,6 +147,8 @@ def random_options(fake: Faker) -> SketchOptions:
         max_colors=fake.random_int(2, 12),
         min_region_fraction=fake.random_element([0.0, 0.003, 0.01, 0.05]),
         close_gaps_px=fake.random_int(0, 4),
+        gap_ratio=fake.random_element([0.0, 0.1, 0.25, 0.25, 0.5]),
+        keep_picture=fake.boolean(chance_of_getting_true=80),
     )
 
 
@@ -364,6 +380,248 @@ def test_bulk_outlined_figures_with_default_options(kit):
         kit.check_outlined_figure(result, **colours)
         kinds_seen |= {region.kind for region in result.regions}
     assert kinds_seen == set(RegionKind)  # FILL, OUTLINE and DETAIL all really occur
+
+
+# --------------------------------------------------------------------------
+# Revision 3: the player's own picture (G12)
+# --------------------------------------------------------------------------
+def crisp_drawing(fake: Faker, paper) -> np.ndarray:
+    """A made-up drawing in flat colours with hard edges: a body and up to
+    four parts that all sit on it (so nothing is a lonely speck)."""
+    width, height = fake.random_int(70, 200), fake.random_int(70, 200)
+    page = np.full((height, width, 3), paper, dtype=np.uint8)
+    top, left = fake.random_int(8, height // 4), fake.random_int(8, width // 4)
+    bottom, right = fake.random_int(3 * height // 4, height - 8), fake.random_int(3 * width // 4, width - 8)
+    page[top:bottom, left:right] = ink_far_from(fake, paper)
+    for _ in range(fake.random_int(0, 4)):
+        cy, cx = fake.random_int(top, bottom - 1), fake.random_int(left, right - 1)
+        half_h, half_w = fake.random_int(4, height // 5), fake.random_int(4, width // 5)
+        page[max(2, cy - half_h) : min(height - 2, cy + half_h), max(2, cx - half_w) : min(width - 2, cx + half_w)] = ink_far_from(
+            fake, paper
+        )
+    return page
+
+
+@pytest.mark.parametrize("form", ["array", "png_bytes", "bmp_file"])
+def test_bulk_picture_keeps_every_flat_colour(kit, tmp_path, form):
+    """60 made-up flat-colour drawings on six kinds of paper, read at made-up
+    working sizes and with as few as one colour allowed in the map: wherever
+    the original is one flat colour, the picture shows exactly that colour."""
+    fake = make_fake("picture", form)
+    compared = 0
+    scales = set()
+    for index in range(20):
+        paper = PAPERS[index % len(PAPERS)]
+        page = crisp_drawing(fake, paper)
+        options = SketchOptions(
+            work_size=fake.random_int(24, 110),
+            max_colors=fake.random_int(1, 8),
+            gap_ratio=fake.random_element([0.0, 0.25, 0.5]),
+        )
+        if form == "array":
+            source = page
+        elif form == "png_bytes":
+            source = encode(page, "png")
+        else:
+            source = tmp_path / f"{index:02d} {fake.first_name()} {fake.word()}.bmp"
+            source.write_bytes(encode(page, "bmp"))
+        result = analyze(source, options)
+        kit.check_guarantees(result, options)
+        compared += kit.check_picture(result, page, paper=paper)
+        # the scale: the smallest that does not shrink the original.  Whether
+        # "shrink" is measured against the whole raster or against the working
+        # pixels the drawing takes is not said, so anything between the two
+        # readings is accepted (two pixels of slack)
+        left, top, right, bottom = kit.drawn_box(page, paper)
+        c0, r0, c1, r1 = result.silhouette_bbox
+        original, on_raster = max(right - left, bottom - top), max(c1 - c0 + 1, r1 - r0 + 1)
+        scale = result.picture_scale
+        if scale < MAX_PICTURE_SCALE:
+            assert scale * (max(result.width, result.height) + 2) >= original
+        if scale > 1:
+            assert (scale - 1) * (on_raster - 2) < original
+        scales.add(scale)
+        if index % 4 == 0:  # and without the picture everything else is the same
+            bare = analyze(source, options.model_copy(update={"keep_picture": False}))
+            assert bare.picture is None
+            kit.assert_identical(result, bare, picture=False)
+    assert compared > 3000, f"only {compared} spots were compared"
+    assert len(scales) >= 3  # small, medium and large originals all occurred
+
+
+# --------------------------------------------------------------------------
+# Revision 3: stacks of drawings (analyze_layers)
+# --------------------------------------------------------------------------
+ITEM_FORMS = ["array", "cut_out", "png_bytes", "bytearray", "path", "str", "pathlike", "jpg_bytes"]
+
+
+def made_up_item(fake: Faker) -> tuple[np.ndarray, tuple[int, int, int]]:
+    """A page of made-up size and paper with one block or oval on it."""
+    width, height = fake.random_int(40, 160), fake.random_int(40, 160)
+    paper = fake.random_element(PAPERS)
+    image = Image.new("RGB", (width, height), paper)
+    draw = ImageDraw.Draw(image)
+    left, top = fake.random_int(2, width // 3), fake.random_int(2, height // 3)
+    right, bottom = fake.random_int(2 * width // 3, width - 3), fake.random_int(2 * height // 3, height - 3)
+    shape = draw.ellipse if fake.boolean() else draw.rectangle
+    shape((left, top, right, bottom), fill=ink_far_from(fake, paper))
+    return np.asarray(image).copy(), paper
+
+
+def in_form(picture: np.ndarray, paper, form: str, path: Path):
+    """The picture as a source of the given form (files go to ``path``)."""
+    if form == "array":
+        return picture
+    if form == "cut_out":  # the paper cut away: transparent
+        drawn = (picture != np.array(paper, dtype=np.uint8)).any(axis=2)
+        return np.dstack([picture, np.where(drawn, 255, 0).astype(np.uint8)])
+    if form == "jpg_bytes":
+        return encode(picture, "jpg")
+    data = encode(picture, "png")
+    if form == "png_bytes":
+        return data
+    if form == "bytearray":
+        return bytearray(data)
+    path.write_bytes(data)
+    return {"path": path, "str": str(path), "pathlike": FsPath(path)}[form]
+
+
+def made_up_layer(fake: Faker, form: str, path: Path) -> SketchLayer:
+    picture, paper = made_up_item(fake)
+    return SketchLayer(
+        source=in_form(picture, paper, form, path),
+        under=fake.boolean(chance_of_getting_true=25),
+        erase=fake.boolean(chance_of_getting_true=10),
+        x=fake.random_int(10, 90) / 100,
+        y=fake.random_int(10, 90) / 100,
+        scale=fake.random_int(30, 120) / 100,
+        rotate_deg=fake.random_element([0, 0, 90, 180, 270, fake.random_int(-180, 180)]),
+        flip=fake.boolean(),
+    )
+
+
+def test_bulk_stacks_of_made_up_items_in_every_form(kit, tmp_path):
+    """40 made-up sketches, each with one to four made-up items stacked on it:
+    on top, underneath, as a rubber; moved, resized, turned and mirrored; as
+    arrays, cut-outs, bytes and files.  Every stack must keep every promise."""
+    fake = make_fake("stacks")
+    folder = tmp_path / f"{fake.last_name()} {fake.word()}"
+    folder.mkdir()
+    built = with_items = 0
+    for index in range(40):
+        base, _paper = rough_sketch(fake)
+        extras = [
+            made_up_layer(fake, ITEM_FORMS[(index + k) % len(ITEM_FORMS)], folder / f"{index:02d}-{k} {fake.first_name()}.png")
+            for k in range(fake.random_int(1, 4))
+        ]
+        options = random_options(fake)
+        alone = analyze(base, options)
+        before = base.copy()
+        try:
+            result = analyze_layers(base, extras, options)
+        except SketchEmptyError:
+            assert any(layer.erase for layer in extras), "nothing was rubbed out, yet nothing is left"
+            continue
+        kit.check_guarantees(result, options, extras=extras)
+        assert len(result.layer_boxes) == 1 + len(extras)
+        assert len(result.base_ids) == len(alone.regions)  # A4: one entry per region of the base read alone
+        assert np.array_equal(base, before)
+        if index % 4 == 0:  # A7
+            kit.assert_identical(result, analyze_layers(base, tuple(extras), options))
+        built += 1
+        with_items += any(r.layer > 0 for r in result.regions)
+    assert built >= 30 and with_items >= 20
+    files = list(folder.iterdir())
+    assert files and all(path.suffix == ".png" for path in files)  # nothing was written next to the sources
+
+
+def test_bulk_items_on_top_land_where_they_are_put(kit):
+    """40 made-up items on pages of made-up sizes, each put on top of the same
+    body at a made-up place, size and angle: its region is found where the four
+    steps of the SketchLayer description say."""
+    fake = make_fake("placement")
+    options = SketchOptions(work_size=96)
+    for _ in range(40):
+        page_w, page_h = fake.random_int(100, 300), fake.random_int(100, 300)
+        width, height = fake.random_int(30, 50), fake.random_int(24, 40)
+        # the block: within 40 pixels of the middle of its page, and whole
+        left = min(max(2, page_w // 2 + fake.random_int(-40, 40) - width // 2), page_w - width - 2)
+        top = min(max(2, page_h // 2 + fake.random_int(-40, 40) - height // 2), page_h - height - 2)
+        ink = ink_far_from(fake, (255, 255, 255))
+        factor = fake.random_int(60, 120) / 100  # canvas pixels per pixel of the item's page
+        layer = SketchLayer(
+            source=kit.item_picture((left, top, left + width, top + height), ink, size=(page_h, page_w)),
+            x=fake.random_int(30, 70) / 100,
+            y=fake.random_int(30, 70) / 100,
+            scale=factor * page_h / 200,
+            rotate_deg=fake.random_element([0, 90, -90, 180, fake.random_int(-180, 180), fake.random_int(-360, 360)]),
+            flip=fake.boolean(),
+        )
+        result = analyze_layers(kit.body_picture(), [layer], options)
+        kit.check_guarantees(result, options, extras=[layer])
+        # an edge that falls between two working pixels may be a thin region of
+        # a blended colour, so everything that came from the item counts together
+        items = [r for r in result.regions if r.layer == 1]
+        assert items, "nothing of the item is in the result"
+        assert distance(max(items, key=lambda r: r.area_px).color, ink) < 60
+        mask = kit.layer_mask(result, 1)
+        found = kit.mask_centre(mask)
+        centre = kit.placed((left + width / 2, top + height / 2), (page_w, page_h), (200, 200), layer)
+        col, row = kit.stack_spot(result, kit.BODY_BOX, *centre)
+        assert abs(found[0] + 0.5 - col) <= 3.5 and abs(found[1] + 0.5 - row) <= 3.5, (
+            f"the item is at {found}, expected about ({col:.1f}, {row:.1f})"
+        )
+        per_pixel = kit.stack_scale(result, kit.BODY_BOX)
+        assert int(mask.sum()) == pytest.approx(width * height * factor**2 * per_pixel**2, rel=0.25)
+
+
+def names_position(text: str, position: int) -> bool:
+    words = {1: ("first", "one"), 2: ("second", "two"), 3: ("third", "three")}
+    return bool(re.search(rf"(?<!\d){position}(?!\d)", text)) or any(word in text.lower() for word in words[position])
+
+
+def test_bulk_blank_and_unusable_items(kit, tmp_path):
+    """30 rounds: a blank page of a made-up colour among the items is no error
+    (a warning names its position, A6); a file that is not a picture is an
+    input error that names its position."""
+    fake = make_fake("bad items")
+    base = kit.body_picture()
+    options = SketchOptions(work_size=48)
+    junk_makers = [
+        lambda: fake.binary(length=fake.random_int(1, 400)),
+        lambda: fake.text(max_nb_chars=200).encode("utf-8"),
+        lambda: fake.json(num_rows=3).encode("utf-8"),
+        lambda: b"\x89PNG\r\n\x1a\n" + fake.binary(length=fake.random_int(0, 200)),
+        lambda: tmp_path / f"missing {fake.word()}.png",
+        lambda: str(tmp_path / fake.file_name(extension="jpg")),
+    ]
+    for index in range(30):
+        position = fake.random_int(1, 3)
+        extras = [
+            SketchLayer(source=kit.item_picture((70, 50, 95, 75), kit.RED)),
+            SketchLayer(source=kit.item_picture((105, 85, 130, 110), kit.SKY)),
+            SketchLayer(source=kit.item_picture((70, 120, 95, 145), kit.PURPLE)),
+        ]
+        text = fake.hex_color()
+        colour = (int(text[1:3], 16), int(text[3:5], 16), int(text[5:7], 16))
+        blank = np.full((fake.random_int(20, 90), fake.random_int(20, 90), 3), colour, dtype=np.uint8)
+        path = tmp_path / f"blank {index} {fake.word()}.png"
+        form = ["array", "png_bytes", "bytearray", "path", "str"][index % 5]
+        extras[position - 1] = SketchLayer(
+            source=in_form(blank, colour, form, path), x=fake.random_int(0, 100) / 100, rotate_deg=fake.random_int(-90, 90)
+        )
+        result = analyze_layers(base, extras, options)
+        kit.check_guarantees(result, options, extras=extras)
+        assert result.layer_boxes[position] is None
+        assert not [r for r in result.regions if r.layer == position]
+        assert sorted({r.layer for r in result.regions}) == [k for k in range(4) if k != position]
+        assert any(names_position(warning, position) for warning in result.warnings), (position, result.warnings)
+
+        extras[position - 1] = SketchLayer(source=junk_makers[index % len(junk_makers)]())
+        with pytest.raises(SketchInputError) as caught:
+            analyze_layers(base, extras, options)
+        assert names_position(str(caught.value), position), f"the message does not name extra {position}: {caught.value}"
+    assert not [path for path in tmp_path.iterdir() if path.name.startswith("missing")]
 
 
 _NAME_LETTERS = set(string.ascii_letters + string.digits + "_-")

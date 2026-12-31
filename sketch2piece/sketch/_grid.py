@@ -21,13 +21,53 @@ __all__ = [
 ]
 
 
+_FEW = 9
+_FEW_NUMBERS = 5
+"""Windows up to this long (yes/no maps; arrays of numbers) are added up one
+shifted copy at a time, which is quicker than keeping running totals."""
+
+
 def window_sum(a: np.ndarray, lo: int, hi: int, axis: int) -> np.ndarray:
     """Sum of ``a[i + lo] .. a[i + hi]`` along ``axis`` for every position i.
 
-    Positions outside the array count as zero.  Works for boolean and whole
-    number arrays; the result is int32.
+    ``a`` is a 2-D array; ``axis`` is 0 or 1.  Positions outside the array
+    count as zero.  Works for boolean and whole number arrays; the result is
+    int32.
     """
     n = a.shape[axis]
+    span = hi - lo + 1
+    if span <= 0 or n == 0:
+        return np.zeros(a.shape, dtype=np.int32)
+    yes_no = a.dtype == np.bool_
+    if span <= (_FEW if yes_no else _FEW_NUMBERS):
+        # counts of a yes/no map fit in a byte, which is the quickest to add
+        source = a.view(np.uint8) if yes_no else a
+        out = np.zeros(a.shape, dtype=np.uint8 if yes_no else np.int32)
+        for k in range(max(lo, 1 - n), min(hi, n - 1) + 1):
+            if axis == 0:
+                if k >= 0:
+                    np.add(out[: n - k], source[k:], out=out[: n - k], casting="unsafe")
+                else:
+                    np.add(out[-k:], source[: n + k], out=out[-k:], casting="unsafe")
+            else:
+                if k >= 0:
+                    np.add(out[:, : n - k], source[:, k:], out=out[:, : n - k], casting="unsafe")
+                else:
+                    np.add(out[:, -k:], source[:, : n + k], out=out[:, -k:], casting="unsafe")
+        return out.astype(np.int32) if yes_no else out
+    if lo <= 0 <= hi:
+        # running totals, laid out so that the answer is one subtraction:
+        # ``totals[j]`` = sum of everything before position ``j + lo``
+        shape = list(a.shape)
+        shape[axis] = n + span
+        totals = np.zeros(shape, dtype=np.int32)
+        if axis == 0:
+            np.cumsum(a, axis=0, dtype=np.int32, out=totals[1 - lo : 1 - lo + n])
+            totals[1 - lo + n :] = totals[n - lo : n - lo + 1]
+            return totals[span:] - totals[:n]
+        np.cumsum(a, axis=1, dtype=np.int32, out=totals[:, 1 - lo : 1 - lo + n])
+        totals[:, 1 - lo + n :] = totals[:, n - lo : n - lo + 1]
+        return totals[:, span:] - totals[:, :n]
     c = np.cumsum(a, axis=axis, dtype=np.int32)
     zero_shape = list(a.shape)
     zero_shape[axis] = 1

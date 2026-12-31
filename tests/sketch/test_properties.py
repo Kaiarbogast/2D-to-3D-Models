@@ -25,7 +25,10 @@ from PIL import Image
 from pydantic import ValidationError
 
 from contracts.common import is_safe_name
+import sketch2piece.sketch as sketch_module
 from contracts.sketch import (
+    MAX_LAYERS,
+    MAX_PICTURE_SCALE,
     MAX_RASTER,
     MAX_REGIONS,
     MIN_RASTER,
@@ -33,10 +36,18 @@ from contracts.sketch import (
     SketchAnalysis,
     SketchEmptyError,
     SketchInputError,
+    SketchLayer,
     SketchOptions,
     derive_regions,
 )
 from sketch2piece.sketch import analyze
+
+
+def analyze_layers(*args, **kwargs):
+    """Looked up when called, so the properties of ``analyze`` still run on a
+    module that does not offer ``analyze_layers`` yet."""
+    return sketch_module.analyze_layers(*args, **kwargs)
+
 
 COMMON = dict(
     deadline=None,
@@ -82,6 +93,8 @@ options_strategy = st.builds(
     background_tolerance=st.integers(1, 255),
     min_region_fraction=st.floats(0.0, 0.2, allow_nan=False),
     close_gaps_px=st.integers(0, 8),
+    gap_ratio=st.floats(0.0, 0.5, allow_nan=False),
+    keep_picture=st.booleans(),
 )
 
 _DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"}
@@ -406,6 +419,69 @@ def test_one_clear_blob_is_always_found_as_one_region(kit, paper, ink, side, pag
     assert kit.fill_ratio(result) > 0.85  # a square stays a solid square
     for got, want in zip(result.background_color, paper):
         assert abs(got - want) <= 12  # G11
+    # G12: the picture shows the ink and the paper exactly as drawn, at every
+    # spot well away from the blob's edge
+    kit.check_picture(result, picture, paper=paper)
+    c0, _r0, c1, _r1 = result.silhouette_bbox
+    on_raster = c1 - c0 + 1  # working pixels across the blob
+    if side <= on_raster - 2:
+        assert result.picture_scale == 1  # the blob was not shrunk, so one picture pixel per working pixel
+    elif side > max(result.width, result.height) + 2:
+        assert result.picture_scale >= 2  # the blob is bigger than the whole raster: the picture keeps more
+    middle = result.picture[result.picture.shape[0] // 2, result.picture.shape[1] // 2]
+    if side >= 8:
+        assert kit.same_colour(middle, ink), f"the middle of the blob shows {tuple(middle)}, drawn {ink}"
+
+
+@FEW
+@given(picture=drawings(), options=options_strategy)
+def test_G12_keep_picture_changes_nothing_but_the_picture(kit, picture, options):
+    kept_options = options.model_copy(update={"keep_picture": True})
+    bare_options = options.model_copy(update={"keep_picture": False})
+    kind, kept = outcome(picture, kept_options)
+    bare_kind, bare = outcome(picture, bare_options)
+    assert kind == bare_kind != "input"
+    if kind == "ok":
+        assert kept.picture is not None and bare.picture is None
+        kit.assert_identical(kept, bare, picture=False)
+        kit.check_guarantees(kept, kept_options)
+        kit.check_guarantees(bare, bare_options)
+
+
+@FEW
+@given(
+    long_side=st.integers(20, 330),
+    work_size=st.integers(24, 96),
+    tall=st.booleans(),
+    ink=colors.filter(lambda c: sum((255 - ch) ** 2 for ch in c) > 150**2),
+)
+def test_G12_picture_scale_never_shrinks_the_original_more_than_it_must(kit, long_side, work_size, tall, ink):
+    short_side = max(8, long_side // 2)
+    height, width = (long_side, short_side) if tall else (short_side, long_side)
+    page = np.full((height + 20, width + 20, 3), 255, dtype=np.uint8)
+    page[10 : 10 + height, 10 : 10 + width] = ink
+    options = SketchOptions(work_size=work_size)
+    result = analyze(page, options)
+    kit.check_guarantees(result, options)
+    scale = result.picture_scale
+    c0, r0, c1, r1 = result.silhouette_bbox
+    on_raster = max(c1 - c0 + 1, r1 - r0 + 1)  # working pixels the drawing's longer side takes
+    raster = max(result.width, result.height)  # ... and the whole raster, margin included
+    # The smallest scale that does not shrink the original, or the largest
+    # allowed.  The contract can be read two ways - the drawing measured against
+    # the whole raster (its two examples: "1 for a drawing no bigger than the
+    # raster") or against the working pixels it really takes ("does not shrink
+    # the original").  Any scale between the two readings is accepted, with two
+    # working pixels of slack for where exactly the edges fall.
+    if scale < MAX_PICTURE_SCALE:
+        assert scale * (raster + 2) >= long_side, f"scale {scale} shrinks a drawing {long_side} long (raster {raster})"
+    if scale > 1:
+        assert (scale - 1) * (on_raster - 2) < long_side, f"scale {scale - 1} would already have been enough"
+    # and the two cases the contract spells out
+    if long_side <= on_raster - 2:
+        assert scale == 1
+    if long_side >= MAX_PICTURE_SCALE * work_size:
+        assert scale == MAX_PICTURE_SCALE
 
 
 # ==========================================================================
@@ -713,9 +789,11 @@ def test_derive_regions_and_from_labels_only_ever_raise_value_error(data):
     background_tolerance=st.integers(-5, 300),
     min_region_fraction=st.floats(-0.5, 0.5, allow_nan=False),
     close_gaps_px=st.integers(-3, 12),
+    gap_ratio=st.floats(-0.3, 0.9, allow_nan=False),
+    keep_picture=st.booleans(),
 )
 def test_options_are_either_refused_or_within_their_limits(
-    work_size, max_colors, background, background_tolerance, min_region_fraction, close_gaps_px
+    work_size, max_colors, background, background_tolerance, min_region_fraction, close_gaps_px, gap_ratio, keep_picture
 ):
     fields = dict(
         work_size=work_size,
@@ -724,6 +802,8 @@ def test_options_are_either_refused_or_within_their_limits(
         background_tolerance=background_tolerance,
         min_region_fraction=min_region_fraction,
         close_gaps_px=close_gaps_px,
+        gap_ratio=gap_ratio,
+        keep_picture=keep_picture,
     )
     should_pass = (
         16 <= work_size <= MAX_RASTER
@@ -732,6 +812,7 @@ def test_options_are_either_refused_or_within_their_limits(
         and 1 <= background_tolerance <= 255
         and 0.0 <= min_region_fraction <= 0.2
         and 0 <= close_gaps_px <= 8
+        and 0.0 <= gap_ratio <= 0.5
     )
     if should_pass:
         options = SketchOptions(**fields)
@@ -739,6 +820,343 @@ def test_options_are_either_refused_or_within_their_limits(
     else:
         with pytest.raises(ValidationError):
             SketchOptions(**fields)
+
+
+# ==========================================================================
+# Revision 3: layers, the picture, layer boxes, base ids, row_solidity
+# ==========================================================================
+def boxes_inside(height: int, width: int):
+    """A strategy for a box (col_min, row_min, col_max, row_max) inside a raster."""
+    return st.tuples(st.integers(0, width - 1), st.integers(0, height - 1)).flatmap(
+        lambda corner: st.tuples(
+            st.just(corner[0]), st.just(corner[1]), st.integers(corner[0], width - 1), st.integers(corner[1], height - 1)
+        )
+    )
+
+
+@SOME
+@given(lab=any_label_map, data=st.data())
+def test_from_labels_takes_any_valid_layers_picture_boxes_and_base_ids(lab, data):
+    n = int(lab.max())
+    height, width = lab.shape
+    layers = data.draw(st.lists(st.integers(0, MAX_LAYERS), min_size=n, max_size=n))
+    scale = data.draw(st.integers(1, MAX_PICTURE_SCALE))
+    seed = data.draw(st.integers(0, 2**32 - 1))
+    picture = np.random.default_rng(seed).integers(0, 256, size=(height * scale, width * scale, 3), dtype=np.uint8)
+    count = data.draw(st.sampled_from([0]) | st.integers(max(layers) + 1, MAX_LAYERS + 1))
+    boxes = data.draw(st.lists(st.none() | boxes_inside(height, width), min_size=count, max_size=count))
+    base_regions = [i + 1 for i, layer in enumerate(layers) if layer == 0]
+    one_id = st.none() | st.sampled_from(base_regions) if base_regions else st.none()
+    base_ids = data.draw(st.lists(one_id, max_size=MAX_REGIONS))
+
+    analysis = SketchAnalysis.from_labels(
+        lab, [(9, 9, 9)] * n, layers=layers, picture=picture, layer_boxes=boxes, base_ids=base_ids
+    )
+    assert [r.layer for r in analysis.regions] == layers
+    assert analysis.regions == derive_regions(lab, [(9, 9, 9)] * n, None, layers)
+    assert np.array_equal(analysis.picture, picture) and analysis.picture_scale == scale
+    assert analysis.layer_boxes == tuple(boxes) and analysis.base_ids == tuple(base_ids)
+    assert analysis.base_box == (boxes[0] if boxes and boxes[0] is not None else analysis.silhouette_bbox)
+    assert 0.0 <= analysis.row_solidity <= 1.0
+    # building it again from its own parts is accepted
+    SketchAnalysis(
+        width=width, height=height, labels=lab, regions=analysis.regions, picture=picture,
+        layer_boxes=analysis.layer_boxes, base_ids=analysis.base_ids,
+    )  # fmt: skip
+    # the picture never goes into a dict or into JSON; everything else comes back
+    assert "picture" not in analysis.model_dump() and "picture" not in analysis.model_dump(mode="json")
+    again = SketchAnalysis.model_validate_json(analysis.model_dump_json())
+    assert again.picture is None and again.picture_scale is None
+    assert again.regions == analysis.regions and np.array_equal(again.labels, analysis.labels)
+    assert again.layer_boxes == analysis.layer_boxes and again.base_ids == analysis.base_ids
+
+
+BOOKKEEPING_FAULTS = [
+    "layer_below_zero",
+    "layer_above_the_limit",
+    "layer_without_a_box",
+    "box_outside",
+    "box_reversed",
+    "too_many_boxes",
+    "base_id_of_no_region",
+    "base_id_of_an_item",
+    "too_many_base_ids",
+    "picture_scale_too_large",
+    "picture_one_row_off",
+    "picture_one_column_off",
+    "picture_channels",
+    "picture_values",
+]
+
+
+@MANY
+@given(lab=label_maps(), fault=st.sampled_from(BOOKKEEPING_FAULTS), data=st.data())
+def test_analysis_refuses_any_bookkeeping_that_breaks_an_invariant(lab, fault, data):
+    n = int(lab.max())
+    height, width = lab.shape
+    palette = [(9, 9, 9)] * n
+    index = data.draw(st.integers(0, n - 1))
+    layers: list = [0] * n
+    kwargs: dict = {}
+    if fault == "layer_below_zero":
+        layers[index] = data.draw(st.integers(-50, -1))
+    elif fault == "layer_above_the_limit":
+        layers[index] = data.draw(st.integers(MAX_LAYERS + 1, 300))
+    elif fault == "layer_without_a_box":
+        layers[index] = data.draw(st.integers(1, MAX_LAYERS))
+        kwargs["layer_boxes"] = [None] * data.draw(st.integers(1, layers[index]))
+    elif fault == "box_outside":
+        good = data.draw(boxes_inside(height, width))
+        side = data.draw(st.integers(0, 3))
+        far = data.draw(st.integers(1, 40))
+        bad = list(good)
+        bad[side] = (-far, -far, width - 1 + far, height - 1 + far)[side]
+        kwargs["layer_boxes"] = data.draw(st.permutations([tuple(bad), good, None]))
+    elif fault == "box_reversed":
+        assume(width > 1 and height > 1)
+        c0, c1 = sorted(data.draw(st.lists(st.integers(0, width - 1), min_size=2, max_size=2, unique=True)))
+        r0, r1 = sorted(data.draw(st.lists(st.integers(0, height - 1), min_size=2, max_size=2, unique=True)))
+        kwargs["layer_boxes"] = [data.draw(st.sampled_from([(c1, r0, c0, r1), (c0, r1, c1, r0)]))]
+    elif fault == "too_many_boxes":
+        kwargs["layer_boxes"] = [None] * data.draw(st.integers(MAX_LAYERS + 2, MAX_LAYERS + 10))
+    elif fault == "base_id_of_no_region":
+        wrong = data.draw(st.integers(-5, 0) | st.integers(n + 1, n + 40))
+        kwargs["base_ids"] = data.draw(st.permutations([wrong, None, 1]))
+    elif fault == "base_id_of_an_item":
+        layers[index] = data.draw(st.integers(1, MAX_LAYERS))
+        kwargs["base_ids"] = data.draw(st.permutations([index + 1, None]))
+    elif fault == "too_many_base_ids":
+        kwargs["base_ids"] = [None] * data.draw(st.integers(MAX_REGIONS + 1, MAX_REGIONS + 8))
+    elif fault == "picture_scale_too_large":
+        scale = data.draw(st.integers(MAX_PICTURE_SCALE + 1, MAX_PICTURE_SCALE + 3))
+        kwargs["picture"] = np.zeros((height * scale, width * scale, 3), dtype=np.uint8)
+    elif fault == "picture_one_row_off":
+        scale = data.draw(st.integers(1, MAX_PICTURE_SCALE))
+        kwargs["picture"] = np.zeros((height * scale + data.draw(st.sampled_from([-1, 1])), width * scale, 3), dtype=np.uint8)
+    elif fault == "picture_one_column_off":
+        scale = data.draw(st.integers(1, MAX_PICTURE_SCALE))
+        kwargs["picture"] = np.zeros((height * scale, width * scale + data.draw(st.sampled_from([-1, 1])), 3), dtype=np.uint8)
+    elif fault == "picture_channels":
+        kwargs["picture"] = np.zeros((height, width, data.draw(st.sampled_from([1, 2, 4, 5]))), dtype=np.uint8)
+    elif fault == "picture_values":
+        bad_value = data.draw(st.sampled_from([-1, 256, 1000, 0.5, float("nan"), float("inf")]))
+        kwargs["picture"] = np.full((height, width, 3), bad_value, dtype=np.float64)
+    with pytest.raises(ValueError):
+        SketchAnalysis.from_labels(lab, palette, layers=layers, **kwargs)
+    # and the very same map is accepted without the fault
+    SketchAnalysis.from_labels(lab, palette, layers=[0] * n, layer_boxes=[None], base_ids=[1, None])
+
+
+def slow_row_solidity(lab: np.ndarray) -> float:
+    """The contract's wording, row by row: of the rows of the drawing's
+    bounding box, the share in which the drawing is one unbroken run."""
+    drawn_rows = [r for r in range(lab.shape[0]) if lab[r].any()]
+    top, bottom = drawn_rows[0], drawn_rows[-1]
+    solid = 0
+    for r in range(top, bottom + 1):
+        cells = [bool(v) for v in lab[r]]
+        if not any(cells):
+            continue  # nothing drawn in this row: no run at all
+        first = cells.index(True)
+        last = len(cells) - 1 - cells[::-1].index(True)
+        solid += all(cells[first : last + 1])
+    return solid / (bottom - top + 1)
+
+
+@MANY
+@given(lab=any_label_map)
+def test_row_solidity_matches_a_row_by_row_count(lab):
+    n = int(lab.max())
+    palette = [(9, 9, 9)] * n
+    analysis = SketchAnalysis.from_labels(lab, palette)
+    assert analysis.row_solidity == pytest.approx(slow_row_solidity(lab))
+    assert 0.0 <= analysis.row_solidity <= 1.0
+    # a mirror image is as solid; so is the same shape in one colour
+    assert SketchAnalysis.from_labels(lab[:, ::-1], palette).row_solidity == pytest.approx(analysis.row_solidity)
+    assert SketchAnalysis.from_labels((lab > 0).astype(np.uint8), [(9, 9, 9)]).row_solidity == pytest.approx(analysis.row_solidity)
+    # layers and kinds do not matter
+    layered = SketchAnalysis.from_labels(lab, palette, layers=[i % (MAX_LAYERS + 1) for i in range(n)])
+    assert layered.row_solidity == analysis.row_solidity and layered.symmetry == analysis.symmetry
+
+
+layer_strategy = st.builds(
+    SketchLayer,
+    source=st.just("item.png"),
+    under=st.booleans(),
+    erase=st.booleans(),
+    x=st.floats(-1.0, 2.0, allow_nan=False),
+    y=st.floats(-1.0, 2.0, allow_nan=False),
+    scale=st.floats(0.05, 4.0, allow_nan=False),
+    rotate_deg=st.floats(-360.0, 360.0, allow_nan=False),
+    flip=st.booleans(),
+)
+
+
+@MANY
+@given(
+    x=st.floats(-3, 4, allow_nan=False),
+    y=st.floats(-3, 4, allow_nan=False),
+    scale=st.floats(-1, 6, allow_nan=False),
+    rotate_deg=st.floats(-720, 720, allow_nan=False),
+    under=st.booleans(),
+    erase=st.booleans(),
+    flip=st.booleans(),
+)
+def test_sketch_layers_are_either_refused_or_within_their_limits(x, y, scale, rotate_deg, under, erase, flip):
+    fields = dict(under=under, erase=erase, x=x, y=y, scale=scale, rotate_deg=rotate_deg, flip=flip)
+    should_pass = -1.0 <= x <= 2.0 and -1.0 <= y <= 2.0 and 0.05 <= scale <= 4.0 and -360.0 <= rotate_deg <= 360.0
+    if should_pass:
+        layer = SketchLayer(source="item.png", **fields)
+        assert layer.model_dump(exclude={"source"}) == fields
+    else:
+        with pytest.raises(ValidationError):
+            SketchLayer(source="item.png", **fields)
+
+
+# ==========================================================================
+# Revision 3: analyze_layers()
+# ==========================================================================
+def small_base() -> np.ndarray:
+    """A green block on a white 40 x 40 page."""
+    page = np.full((40, 40, 3), 255, dtype=np.uint8)
+    page[8:32, 12:28] = (40, 180, 80)
+    return page
+
+
+@st.composite
+def small_items(draw):
+    """A page with one block of a clear colour, and where to put it."""
+    height, width = draw(st.integers(12, 40)), draw(st.integers(12, 40))
+    paper = draw(st.sampled_from([(255, 255, 255), (250, 246, 235), (30, 30, 40)]))
+    ink = draw(colors.filter(lambda c: sum((a - b) ** 2 for a, b in zip(c, paper)) > 130**2))
+    page = np.full((height, width, 3), paper, dtype=np.uint8)
+    top, left = draw(st.integers(1, height - 8)), draw(st.integers(1, width - 8))
+    bottom, right = draw(st.integers(top + 6, height - 1)), draw(st.integers(left + 6, width - 1))
+    page[top:bottom, left:right] = ink
+    return draw(
+        st.builds(
+            SketchLayer,
+            source=st.just(page),
+            under=st.booleans(),
+            erase=st.sampled_from([False, False, False, True]),
+            x=st.floats(-1.0, 2.0, allow_nan=False),
+            y=st.floats(-1.0, 2.0, allow_nan=False),
+            scale=st.floats(0.05, 4.0, allow_nan=False),
+            rotate_deg=st.floats(-360.0, 360.0, allow_nan=False),
+            flip=st.booleans(),
+        )
+    )
+
+
+def layers_outcome(base, extras, options):
+    try:
+        return "ok", analyze_layers(base, extras, options)
+    except SketchEmptyError as exc:
+        assert str(exc).strip(), "an error needs a message"
+        return "empty", exc
+
+
+@SOME
+@given(extras=st.lists(small_items(), max_size=3), work_size=st.integers(16, 56), keep_picture=st.booleans())
+def test_layers_any_placement_gives_a_valid_stack_or_an_empty_one(kit, extras, work_size, keep_picture):
+    options = SketchOptions(work_size=work_size, keep_picture=keep_picture)
+    base = small_base()
+    kind, result = layers_outcome(base, extras, options)
+    if kind == "empty":
+        assert any(layer.erase for layer in extras), "nothing was rubbed out, yet nothing is left"
+        return
+    kit.check_guarantees(result, options, extras=extras)
+    assert len(result.base_ids) == 1  # the base read alone is one region
+    if not any(layer.erase for layer in extras):
+        # nothing rubs out, and the items cannot hide all of the base unless they lie on top of it
+        if all(layer.under for layer in extras):
+            assert result.base_ids[0] is not None
+    assert np.array_equal(base, small_base())  # the source is never modified
+
+
+@FEW
+@given(extras=st.lists(small_items(), min_size=1, max_size=3), work_size=st.integers(16, 48))
+def test_layers_same_inputs_same_result(kit, extras, work_size):
+    options = SketchOptions(work_size=work_size)
+    first_kind, first = layers_outcome(small_base(), extras, options)
+    second_kind, second = layers_outcome(small_base(), list(extras), options)
+    third_kind, third = layers_outcome(small_base(), tuple(layer.model_copy() for layer in extras), options)
+    assert first_kind == second_kind == third_kind
+    if first_kind == "ok":
+        kit.assert_identical(first, second)
+        kit.assert_identical(first, third)
+
+
+@FEW
+@given(
+    x=st.floats(0.3, 0.7),
+    y=st.floats(0.3, 0.7),
+    scale=st.floats(0.5, 1.1),
+    rotate_deg=st.floats(-360.0, 360.0) | st.sampled_from([0.0, 90.0, 180.0, 270.0, -90.0]),
+    flip=st.booleans(),
+    left=st.integers(20, 140),
+    top=st.integers(20, 140),
+)
+def test_layers_an_item_on_top_lands_where_the_layer_says(kit, x, y, scale, rotate_deg, flip, left, top):
+    box = (left, top, left + 40, top + 30)  # where the item is drawn on its own 200 x 200 page
+    layer = SketchLayer(source=kit.item_picture(box), x=x, y=y, scale=scale, rotate_deg=rotate_deg, flip=flip)
+    options = SketchOptions(work_size=96)
+    result = analyze_layers(kit.body_picture(), [layer], options)
+    kit.check_guarantees(result, options, extras=[layer])
+    items = [r for r in result.regions if r.layer == 1]
+    assert len(items) == 1 and kit.nearest(items[0].color) == "red"
+    centre = kit.placed((left + 20, top + 15), (200, 200), (200, 200), layer)
+    col, row = kit.stack_spot(result, kit.BODY_BOX, *centre)
+    assert abs(items[0].centroid[0] + 0.5 - col) <= 3 and abs(items[0].centroid[1] + 0.5 - row) <= 3, (
+        f"the item is at {items[0].centroid}, expected about ({col:.1f}, {row:.1f})"
+    )
+    per_pixel = kit.stack_scale(result, kit.BODY_BOX)
+    assert items[0].area_px == pytest.approx(1200 * scale**2 * per_pixel**2, rel=0.25)
+
+
+@SOME
+@given(junk=junk_objects | st.text(max_size=8) | st.binary(max_size=8))
+def test_layers_extras_of_the_wrong_type_are_an_input_error(junk):
+    base = small_base()
+    if not (isinstance(junk, (list, tuple)) and len(junk) == 0):  # an empty list or tuple is "no extras"
+        with pytest.raises(SketchInputError):
+            analyze_layers(base, junk, FAST)
+    with pytest.raises(SketchInputError):  # ... and nothing but a SketchLayer may be in it
+        analyze_layers(base, [junk], FAST)
+    with pytest.raises(SketchInputError):
+        analyze_layers(base, (SketchLayer(source=small_base()), junk), FAST)
+
+
+@SOME
+@given(junk=junk_objects | st.binary(max_size=8), position=st.integers(1, 3), layer=layer_strategy)
+def test_layers_an_unusable_source_in_any_extra_is_an_input_error(junk, position, layer):
+    good = SketchLayer(source=small_base(), scale=0.5)
+    extras = [good, good, good]
+    extras[position - 1] = layer.model_copy(update={"source": junk})
+    with pytest.raises(SketchInputError) as caught:
+        analyze_layers(small_base(), extras, FAST)
+    assert str(caught.value).strip()
+
+
+@FEW
+@given(count=st.integers(MAX_LAYERS + 1, MAX_LAYERS + 6), as_tuple=st.booleans())
+def test_layers_more_than_max_layers_extras_are_an_input_error(count, as_tuple):
+    extras = [SketchLayer(source=small_base(), scale=0.3)] * count
+    with pytest.raises(SketchInputError):
+        analyze_layers(small_base(), tuple(extras) if as_tuple else extras, FAST)
+
+
+@FEW
+@given(extras=st.lists(small_items(), max_size=2), color=colors, layout=st.sampled_from(["rgb", "rgba", "grey"]))
+def test_layers_a_blank_base_is_empty_whatever_the_extras(extras, color, layout):
+    if layout == "grey":
+        page = np.full((30, 30), color[0], dtype=np.uint8)
+    elif layout == "rgba":
+        page = np.full((30, 30, 4), color + (255,), dtype=np.uint8)
+    else:
+        page = np.full((30, 30, 3), color, dtype=np.uint8)
+    with pytest.raises(SketchEmptyError):
+        analyze_layers(page, extras, FAST)
 
 
 # ==========================================================================

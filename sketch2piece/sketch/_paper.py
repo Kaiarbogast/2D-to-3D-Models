@@ -20,6 +20,7 @@ __all__ = [
     "even_out",
     "paper_map",
     "drawing_map",
+    "opened_areas",
 ]
 
 WHITE = (255, 255, 255)
@@ -256,3 +257,30 @@ def drawing_map(paper: np.ndarray, reach: int) -> np.ndarray | None:
     drawing = np.zeros(paper.shape, dtype=bool)
     drawing[y0 : y1 + 1, x0 : x1 + 1] = ~background[pad:-pad, pad:-pad]
     return drawing
+
+
+def opened_areas(paper: np.ndarray, drawing: np.ndarray, least: float) -> int:
+    """How many areas of paper count as drawing although what was drawn does
+    not close them off completely - areas that are in the drawing only
+    because an opening was treated as closed.
+
+    Inputs
+        paper    (h, w) bool, True where a pixel looks like paper
+        drawing  (h, w) bool, the drawing as it is going to be used (from
+                 ``drawing_map``, possibly with more areas added)
+        least    areas of fewer pixels than this are not counted: they are
+                 specks that never become a region
+
+    Output
+        The number of separate areas (joined through pixel edges); 0 when
+        every area of paper in the drawing is closed off pixel-tight.
+    """
+    strict = drawing_map(paper, 0)
+    if strict is None:
+        return 0
+    extra = drawing & ~strict
+    if not extra.any():
+        return 0
+    lumps, _ = label_equal(extra, 4)
+    sizes = np.bincount(lumps[extra])
+    return int(np.count_nonzero(sizes >= least))

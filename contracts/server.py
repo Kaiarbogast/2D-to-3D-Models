@@ -691,6 +691,12 @@ class PieceServerModule(Protocol):
                 up: a file that is released within one second never fails a
                 request.  This holds wherever the server saves a record - a
                 new piece, an item change, a build that finished.
+                DONE MEANS SAVED.  The server never reports a piece as DONE
+                that would not be there after a restart: when the record of a
+                NEW piece still cannot be saved after SAVE_RETRY_SECONDS, the
+                piece FAILS (status FAILED, ``error.kind`` 'InternalError'),
+                although its build succeeded.  (For an item change the same
+                case is S21's failure: the piece stays exactly as it was.)
             S22 NO GAP.  While a change is being rebuilt the piece answers
                 exactly as before it: status DONE, the old revision, the old
                 files.  When the rebuild succeeds, the document and the files

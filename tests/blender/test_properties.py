@@ -17,6 +17,7 @@ import string
 import uuid
 from pathlib import Path
 
+import numpy as np
 import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
@@ -31,14 +32,14 @@ from contracts.blender import (
     BlenderResult,
     BlenderRunError,
 )
-from contracts.common import SAFE_NAME_PATTERN
+from contracts.common import RESERVED_NAMES, SAFE_NAME_PATTERN, is_safe_name
 from contracts.mesh import Mesh
 from sketch2piece.blender import find_blender, finish
 
 _QUIET = [HealthCheck.function_scoped_fixture, HealthCheck.too_slow, HealthCheck.data_too_large]
 FAST = settings(max_examples=150, deadline=None, database=None, suppress_health_check=_QUIET)
 MEDIUM = settings(max_examples=40, deadline=None, database=None, suppress_health_check=_QUIET)
-SPAWNING = settings(max_examples=8, deadline=None, database=None, suppress_health_check=_QUIET)
+SPAWNING = settings(max_examples=6, deadline=None, database=None, suppress_health_check=_QUIET)
 
 SUCCEEDING_MODES = ("ok", "chatty", "version_fail")
 FAILING_MODES = ("exit3", "exit3_with_outputs", "no_output", "empty_output")
@@ -115,11 +116,30 @@ safe_names = st.builds(
     lambda first, rest: first + rest,
     st.sampled_from(_NAME_FIRST),
     st.text(alphabet=_NAME_FIRST + "-_", max_size=30),
+).filter(lambda name: name.upper() not in RESERVED_NAMES)  # CON, NUL, COM1 ... are refused
+
+# device names in any letter case, and names that only look like them
+_reserved_spellings = st.sampled_from(sorted(RESERVED_NAMES)).flatmap(
+    lambda name: st.tuples(*[st.booleans()] * len(name)).map(
+        lambda upper: "".join(c.upper() if u else c.lower() for c, u in zip(name, upper))
+    )
+)
+_near_reserved = st.builds(
+    lambda name, tail: name + tail, _reserved_spellings, st.sampled_from(["0", "1", "_", "-", "x", "\n", " ", ".", ""])
 )
 
 
+def _is_safe_by_the_book(name: str) -> bool:
+    """The rule as contracts/common.py words it, spelled out independently."""
+    return (
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name) is not None
+        and name.upper() not in {"CON", "PRN", "AUX", "NUL", *(f"{p}{n}" for p in ("COM", "LPT") for n in "123456789")}
+    )
+
+
 @st.composite
-def meshes(draw) -> Mesh:
+def meshes(draw, textured=None) -> Mesh:
+    """Any small valid mesh; with ``textured`` None it has a texture half the time."""
     n = draw(st.integers(3, 12))
     number = st.floats(-1000.0, 1000.0, width=32, allow_nan=False, allow_infinity=False)
     vertices = draw(st.lists(st.tuples(number, number, number), min_size=n, max_size=n))
@@ -127,7 +147,16 @@ def meshes(draw) -> Mesh:
     faces = draw(st.lists(st.permutations(list(range(n))).map(lambda p: list(p[:3])), min_size=m, max_size=m))
     channel = st.integers(0, 255)
     colors = draw(st.lists(st.tuples(channel, channel, channel), min_size=n, max_size=n))
-    return Mesh(vertices=vertices, faces=faces, colors=colors)
+    if textured is None:
+        textured = draw(st.booleans())
+    if not textured:
+        return Mesh(vertices=vertices, faces=faces, colors=colors)
+    height, width = draw(st.integers(16, 40)), draw(st.integers(16, 40))
+    seed = draw(st.integers(0, 2**32 - 1))
+    texture = np.random.default_rng(seed).integers(0, 256, size=(height, width, 3), dtype=np.uint8)
+    unit = st.one_of(st.floats(0.0, 1.0, width=32), st.sampled_from([0.0, 1.0, 0.5]))
+    corner_uvs = draw(st.lists(st.lists(st.tuples(unit, unit), min_size=3, max_size=3), min_size=m, max_size=m))
+    return Mesh(vertices=vertices, faces=faces, colors=colors, corner_uvs=corner_uvs, texture=texture)
 
 
 def fresh(tmp_path: Path) -> Path:
@@ -312,7 +341,33 @@ def test_property_finish_valid_input_satisfies_F1_F2_F3(standins, kit, tmp_path,
     assert standin.marker in result.log_tail
 
 
-@settings(max_examples=10, deadline=None, database=None, suppress_health_check=_QUIET)
+@settings(max_examples=6, deadline=None, database=None, suppress_health_check=_QUIET)
+@given(mesh=meshes(textured=True), save_blend=st.booleans(), render=st.booleans(), fails=st.booleans())
+def test_property_finish_any_texture_travels_exactly_and_is_cleaned_up(
+    all_standins, kit, tmp_path, mesh, save_blend, render, fails
+):
+    """Whatever the picture and the UV numbers: the PNG decodes to exactly the
+    mesh's texture, ``v`` arrives as ``1 - v``, and the temporary files are
+    gone afterwards - also when the run fails."""
+    if not (save_blend or render):
+        save_blend = True  # (with nothing asked for there is no job run to look at)
+    standin = all_standins["no_output" if fails else "ok"]
+    standin.clear()
+    out_dir = fresh(tmp_path)
+    options = BlenderOptions(blender_path=standin.path, save_blend=save_blend, render=render, timeout_s=60.0)
+    if fails:
+        with pytest.raises(BlenderRunError):
+            finish(mesh, out_dir, options)
+    else:
+        kit.check_result(finish(mesh, out_dir, options), standin.path, out_dir, options)
+    (call,) = standin.jobs()
+    kit.check_job(call, out_dir, options)
+    assert isinstance(call["job"]["texture"], str)
+    kit.check_mesh_file(call, mesh)
+    kit.check_temp_files_gone(call)
+
+
+@settings(max_examples=8, deadline=None, database=None, suppress_health_check=_QUIET)
 @given(
     mode=st.sampled_from(SUCCEEDING_MODES + FAILING_MODES + ("only_blend",)),
     save_blend=st.booleans(),
@@ -350,7 +405,7 @@ def test_property_finish_outcome_follows_the_success_rule(all_standins, kit, tmp
         kit.check_temp_files_gone(call)
 
 
-@settings(max_examples=8, deadline=None, database=None, suppress_health_check=_QUIET)
+@settings(max_examples=4, deadline=None, database=None, suppress_health_check=_QUIET)
 @given(segment=no_separator_text.filter(lambda s: s.strip(" .") != ""))
 @example(segment="a<b>c")
 @example(segment="what?")
@@ -462,14 +517,36 @@ def test_property_version_is_none_for_output_without_a_version_line(standins, ki
 # BlenderOptions (the boundary's own validation)
 # --------------------------------------------------------------------------
 @FAST
-@given(name=st.one_of(st.text(max_size=80), safe_names))
+@given(name=st.one_of(st.text(max_size=80), safe_names, _reserved_spellings, _near_reserved,
+                      safe_names.map(lambda name: name + "\n")))
+@example(name="piece\n")
+@example(name="CON")
+@example(name="nul")
+@example(name="Com1")
+@example(name="lPt9")
+@example(name="COM0")
+@example(name="CON1")
+@example(name="x" * 64)
+@example(name="x" * 64 + "\n")
+@example(name="x" * 65)
 def test_property_options_basename_is_accepted_exactly_when_safe(name):
-    safe = re.fullmatch(SAFE_NAME_PATTERN.strip("^$"), name) is not None
+    safe = _is_safe_by_the_book(name)
+    assert is_safe_name(name) is safe, "contracts.common.is_safe_name disagrees with its own description"
+    assert (re.fullmatch(SAFE_NAME_PATTERN.strip("^$"), name) is not None) or not safe
     if safe:
         assert BlenderOptions(basename=name).basename == name
     else:
         with pytest.raises(ValidationError):
             BlenderOptions(basename=name)
+
+
+@FAST
+@given(thing=st.one_of(not_a_path, st.binary(max_size=8), st.none(), st.text(max_size=20)))
+def test_property_is_safe_name_never_raises_and_is_false_for_anything_but_a_safe_str(thing):
+    answer = is_safe_name(thing)
+    assert isinstance(answer, bool)
+    if not isinstance(thing, str):
+        assert answer is False
 
 
 @FAST

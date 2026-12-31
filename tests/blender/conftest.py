@@ -12,8 +12,8 @@ temporary folder:
 
 Every time the stand-in is started it appends one line of JSON to a log file
 (its arguments, the job it was given, where it found the temporary files) and
-copies the temporary script and mesh file into a "capture" folder, so the
-tests can look at them after the module has cleaned up.
+copies the temporary script, mesh file and texture picture into a "capture"
+folder, so the tests can look at them after the module has cleaned up.
 
 Its behaviour is switchable per generated stand-in (``mode``):
 
@@ -163,6 +163,14 @@ def main(argv):
             entry["mesh_copy"] = stem + "_mesh.npz"
         except Exception as exc:
             entry["mesh_error"] = repr(exc)
+    texture_path = job.get("texture") if isinstance(job, dict) else None
+    if isinstance(texture_path, str):
+        entry["texture_is_file"] = os.path.isfile(texture_path)
+        try:
+            shutil.copyfile(texture_path, stem + "_texture.png")
+            entry["texture_copy"] = stem + "_texture.png"
+        except Exception as exc:
+            entry["texture_error"] = repr(exc)
     record(entry)
 
     if not isinstance(job, dict):
@@ -362,6 +370,36 @@ def tetra_mesh() -> Mesh:
     )
 
 
+def textured_mesh(height: int = 20, width: int = 36) -> Mesh:
+    """The same solid carrying a texture.  The picture is not square and no
+    two rows or columns of it are alike, and the UV numbers are lopsided, so a
+    picture that arrives turned, mirrored or re-coloured, or a ``v`` that was
+    not flipped, cannot go unnoticed."""
+    base = tetra_mesh()
+    rows, cols = np.mgrid[0:height, 0:width]
+    texture = np.stack(
+        [(rows * 12 + 3) % 256, (cols * 7 + 5) % 256, (rows * 5 + cols * 3 + 11) % 256], axis=2
+    ).astype(np.uint8)
+    corner_uvs = [
+        [[0.0, 0.0], [1.0, 0.125], [0.25, 1.0]],
+        [[0.5, 0.75], [0.875, 0.0625], [0.125, 0.375]],
+        [[0.3, 0.9], [0.7, 0.2], [0.05, 0.6]],
+        [[1.0, 1.0], [0.0, 0.8], [0.6, 0.1]],
+    ]
+    return Mesh(vertices=base.vertices, faces=base.faces, colors=base.colors, corner_uvs=corner_uvs, texture=texture)
+
+
+def flip_v(corner_uvs: np.ndarray) -> np.ndarray:
+    """The documented UV change: file (u, v) = mesh (u, 1 - v)."""
+    out = np.array(corner_uvs, dtype=np.float32)
+    out[..., 1] = np.float32(1.0) - out[..., 1]
+    return out
+
+
+def _folder_of(path) -> str:
+    return os.path.normcase(os.path.realpath(os.path.dirname(os.fspath(path))))
+
+
 def to_blender_axes(vertices: np.ndarray) -> np.ndarray:
     """The documented axis change: file (x, y, z) = mesh (x, -z, y)."""
     v = np.asarray(vertices, dtype=np.float32)
@@ -419,9 +457,13 @@ def check_job(call: dict, out_dir, options) -> None:
     assert "job_error" not in call, f"the job file was not readable UTF-8 JSON: {call.get('job_error')}"
     job = call["job"]
     assert isinstance(job, dict)
-    assert set(job) == {"mesh", "blend", "render", "render_size", "name"}
+    assert set(job) == {"mesh", "texture", "blend", "render", "render_size", "name"}
     assert isinstance(job["mesh"], str) and os.path.isabs(job["mesh"])
     assert job["mesh"].lower().endswith(".npz")
+    # (whether "texture" must be a path or null depends on the mesh: see check_mesh_file)
+    assert job["texture"] is None or (
+        isinstance(job["texture"], str) and os.path.isabs(job["texture"]) and job["texture"].lower().endswith(".png")
+    )
     if options.save_blend:
         assert isinstance(job["blend"], str) and os.path.isabs(job["blend"])
         assert same_path(job["blend"], Path(out_dir) / f"{options.basename}.blend")
@@ -443,6 +485,7 @@ def check_mesh_file(call: dict, mesh: Mesh) -> None:
     with np.load(call["mesh_copy"], allow_pickle=False) as data:
         assert {"vertices", "faces", "colors"} <= set(data.files)
         vertices, faces, colors = data["vertices"], data["faces"], data["colors"]
+        uvs = data["corner_uvs"] if "corner_uvs" in data.files else None
     n, m = mesh.vertex_count, mesh.face_count
     assert vertices.dtype == np.float32 and vertices.shape == (n, 3)
     assert faces.dtype == np.int32 and faces.shape == (m, 3)
@@ -450,15 +493,53 @@ def check_mesh_file(call: dict, mesh: Mesh) -> None:
     assert np.array_equal(vertices, to_blender_axes(mesh.vertices)), "file (x, y, z) must be mesh (x, -z, y)"
     assert np.array_equal(faces, mesh.faces)
     assert np.array_equal(colors, mesh.colors)
+    assert "texture" in call["job"], 'the job must always have a "texture" key'
+    if mesh.has_texture:
+        assert uvs is not None, "a textured mesh must travel with its corner_uvs"
+        assert uvs.dtype == np.float32 and uvs.shape == (m, 3, 2)
+        # (a whisker of tolerance: 1 - v may have been worked out in double precision)
+        assert np.allclose(uvs, flip_v(mesh.corner_uvs), rtol=0.0, atol=1e-6), "file (u, v) must be mesh (u, 1 - v)"
+        check_texture_file(call, mesh)
+    else:
+        assert uvs is None, "without a texture the mesh file must have no corner_uvs entry"
+        assert call["job"]["texture"] is None, 'without a texture "texture" in the job must be null'
+
+
+def check_texture_file(call: dict, mesh: Mesh) -> None:
+    """The documented texture hand-over: a PNG in the temporary folder that
+    decodes to exactly ``mesh.texture``."""
+    job = call["job"]
+    path = job["texture"]
+    assert isinstance(path, str), 'for a textured mesh "texture" in the job must be the path of a PNG file'
+    assert os.path.isabs(path) and path.lower().endswith(".png")
+    assert call.get("texture_is_file") is True, "the texture file named in the job did not exist during the run"
+    temporary_folders = {_folder_of(job["mesh"])}
+    temporary_folders |= {_folder_of(call[key]) for key in ("script_path", "job_path") if os.path.isabs(call[key])}
+    assert _folder_of(path) in temporary_folders, (
+        "the texture PNG must be written into the same temporary folder as the other temporary files"
+    )
+    raw = Path(call["texture_copy"]).read_bytes()
+    assert raw.startswith(b"\x89PNG\r\n\x1a\n"), "the texture file is not a PNG"
+    with Image.open(io.BytesIO(raw)) as picture:
+        assert picture.format == "PNG"
+        decoded = np.asarray(picture.convert("RGB"))
+    assert decoded.shape == mesh.texture.shape, (
+        f"the texture arrived as {decoded.shape[1]} x {decoded.shape[0]}, "
+        f"the mesh has {mesh.texture.shape[1]} x {mesh.texture.shape[0]}"
+    )
+    assert np.array_equal(decoded, mesh.texture), "the PNG must decode to exactly mesh.texture"
 
 
 def check_temp_files_gone(call: dict) -> None:
-    """F2: script, job and mesh existed during the run and are gone after it."""
+    """F2: script, job, mesh (and texture picture) existed during the run and
+    are gone after it."""
     assert call["script_is_file"] is True and call["job_is_file"] is True
     leftovers = [p for p in (call["script_path"], call["job_path"]) if os.path.exists(p)]
-    mesh_path = call.get("job", {}).get("mesh") if isinstance(call.get("job"), dict) else None
-    if isinstance(mesh_path, str) and os.path.exists(mesh_path):
-        leftovers.append(mesh_path)
+    job = call.get("job") if isinstance(call.get("job"), dict) else {}
+    for key in ("mesh", "texture"):
+        path = job.get(key)
+        if isinstance(path, str) and os.path.exists(path):
+            leftovers.append(path)
     assert leftovers == [], f"temporary files were left behind: {leftovers}"
 
 
@@ -514,6 +595,8 @@ def kit():
         same_path=same_path,
         pid_alive=pid_alive,
         tetra_mesh=tetra_mesh,
+        textured_mesh=textured_mesh,
+        flip_v=flip_v,
         to_blender_axes=to_blender_axes,
         write_standin=write_standin,
         dummy_program=dummy_program,
@@ -521,6 +604,7 @@ def kit():
         check_result=check_result,
         check_job=check_job,
         check_mesh_file=check_mesh_file,
+        check_texture_file=check_texture_file,
         check_temp_files_gone=check_temp_files_gone,
         default_version_text=DEFAULT_VERSION_TEXT,
         modes=MODES,

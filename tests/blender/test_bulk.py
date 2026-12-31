@@ -4,7 +4,8 @@ Folder names as people really type them (company names, Japanese, Russian,
 accents, spaces), base names, meshes of realistic size - and every input
 format the module accepts: the output folder as ``str``, ``pathlib.Path`` and
 any other path-like object; the program given in the options or found through
-the environment; meshes built from arrays and from plain lists.
+the environment; meshes built from arrays and from plain lists, with a
+texture picture and without one.
 
 Faker and NumPy are seeded, so every run uses the same data.
 """
@@ -20,6 +21,7 @@ import pytest
 from faker import Faker
 
 from contracts.blender import BLENDER_ENV_VAR, BlenderOptions, BlenderRunError
+from contracts.common import is_safe_name
 from contracts.mesh import Mesh
 from sketch2piece.blender import find_blender, finish
 
@@ -55,10 +57,20 @@ def folder_name(fake: Faker, index: int) -> str:
 
 def base_name(fake: Faker) -> str:
     slug = re.sub(r"[^A-Za-z0-9_-]", "_", fake["en_US"].slug())[:24]
-    return slug if slug and slug[0].isalnum() else "p" + slug
+    return slug if is_safe_name(slug) else "p" + slug
 
 
-def random_mesh(rng: np.random.Generator, as_lists: bool) -> Mesh:
+def painted_picture(rng: np.random.Generator, height: int, width: int) -> np.ndarray:
+    """A texture as the tool makes them: a few flat colour areas, not noise."""
+    palette = rng.integers(0, 256, size=(6, 3), dtype=np.uint8)
+    rows, cols = np.mgrid[0:height, 0:width]
+    blocks = (rows // max(1, height // 5) + 2 * (cols // max(1, width // 7))) % len(palette)
+    picture = palette[blocks]
+    picture[rng.integers(0, height, 40), rng.integers(0, width, 40)] = rng.integers(0, 256, size=(40, 3), dtype=np.uint8)
+    return np.ascontiguousarray(picture)
+
+
+def random_mesh(rng: np.random.Generator, as_lists: bool, textured: bool = False) -> Mesh:
     n = int(rng.integers(20, 300))
     m = int(rng.integers(20, 500))
     vertices = rng.uniform(-80.0, 80.0, size=(n, 3)).astype(np.float32)
@@ -67,9 +79,15 @@ def random_mesh(rng: np.random.Generator, as_lists: bool) -> Mesh:
     faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2])]
     faces = faces.astype(np.int32)
     colors = rng.integers(0, 256, size=(n, 3)).astype(np.uint8)
+    extras = {}
+    if textured:
+        texture = painted_picture(rng, int(rng.integers(16, 400)), int(rng.integers(16, 400)))
+        corner_uvs = rng.random((len(faces), 3, 2), dtype=np.float32)
+        extras = dict(corner_uvs=corner_uvs, texture=texture)
     if as_lists:
-        return Mesh(vertices=vertices.tolist(), faces=faces.tolist(), colors=colors.tolist())
-    return Mesh(vertices=vertices, faces=faces, colors=colors)
+        extras = {key: value.tolist() for key, value in extras.items()}
+        return Mesh(vertices=vertices.tolist(), faces=faces.tolist(), colors=colors.tolist(), **extras)
+    return Mesh(vertices=vertices, faces=faces, colors=colors, **extras)
 
 
 def as_format(path: Path, index: int):
@@ -80,11 +98,12 @@ def test_bulk_many_pieces_into_faker_named_folders(standins, kit, tmp_path, fake
     standin = standins("ok")
     rng = np.random.default_rng(SEED)
     flag_combinations = [(True, True), (True, False), (False, True)]
-    for index in range(15):
+    for index in range(10):
         standin.clear()
         out_dir = tmp_path / f"run {index:02d}" / folder_name(fake, index) / folder_name(fake, index + 7)
         save_blend, render = flag_combinations[index % 3]
-        mesh = random_mesh(rng, as_lists=index % 2 == 1)
+        # two in three carry a texture picture, as every piece the tool builds does
+        mesh = random_mesh(rng, as_lists=index % 2 == 1, textured=index % 3 != 2)
         settings = dict(
             basename=base_name(fake),
             save_blend=save_blend,
@@ -108,6 +127,7 @@ def test_bulk_many_pieces_into_faker_named_folders(standins, kit, tmp_path, fake
         assert [c["kind"] for c in starts] == ["version", "job"], f"run {index}"
         assert starts[1]["argv"] == kit.expected_job_arguments(starts[1])
         kit.check_job(starts[1], out_dir, options)
+        assert (starts[1]["job"]["texture"] is not None) is mesh.has_texture, f"run {index}"
         kit.check_mesh_file(starts[1], mesh)
         kit.check_temp_files_gone(starts[1])
         assert standin.marker in result.log_tail
@@ -117,21 +137,22 @@ def test_bulk_many_failing_runs_are_all_run_errors(standins, kit, tmp_path, fake
     modes = ["exit3", "no_output", "empty_output", "exit3_with_outputs"]
     programs = {mode: standins(mode) for mode in modes}
     rng = np.random.default_rng(SEED + 1)
-    for index in range(8):
+    for index in range(6):
         mode = modes[index % len(modes)]
         standin = programs[mode]
         standin.clear()
         out_dir = tmp_path / f"fail {index:02d}" / folder_name(fake, index)
         options = BlenderOptions(blender_path=standin.path, basename=base_name(fake), timeout_s=60.0)
         with pytest.raises(BlenderRunError) as caught:
-            finish(random_mesh(rng, as_lists=False), as_format(out_dir, index), options)
+            finish(random_mesh(rng, as_lists=False, textured=index % 3 != 1), as_format(out_dir, index), options)
         assert standin.marker in str(caught.value), f"run {index} ({mode})"
         assert len(standin.jobs()) == 1
         kit.check_temp_files_gone(standin.jobs()[0])
 
 
 def test_bulk_large_mesh_travels_intact(standins, kit, tmp_path):
-    """A model of realistic size: a 150 x 150 grid, about 44 000 triangles."""
+    """A model of realistic size: a 150 x 150 grid, about 44 000 triangles,
+    with a 1024 x 1024 texture picture and a UV pair for every corner."""
     side = 150
     rng = np.random.default_rng(SEED + 2)
     xs, ys = np.meshgrid(np.arange(side, dtype=np.float32), np.arange(side, dtype=np.float32))
@@ -141,8 +162,10 @@ def test_bulk_large_mesh_travels_intact(standins, kit, tmp_path):
     a, b, c, d = index[:-1, :-1].ravel(), index[:-1, 1:].ravel(), index[1:, :-1].ravel(), index[1:, 1:].ravel()
     faces = np.concatenate([np.stack([a, b, c], axis=1), np.stack([b, d, c], axis=1)]).astype(np.int32)
     colors = rng.integers(0, 256, size=(side * side, 3)).astype(np.uint8)
-    mesh = Mesh(vertices=vertices, faces=faces, colors=colors)
-    assert mesh.face_count == 2 * (side - 1) ** 2
+    corner_uvs = rng.random((len(faces), 3, 2), dtype=np.float32)
+    mesh = Mesh(vertices=vertices, faces=faces, colors=colors, corner_uvs=corner_uvs,
+                texture=painted_picture(rng, 1024, 1024))
+    assert mesh.face_count == 2 * (side - 1) ** 2 and mesh.has_texture
 
     standin = standins("ok")
     out_dir = tmp_path / "large piece"

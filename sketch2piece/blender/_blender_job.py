@@ -17,10 +17,15 @@ tried.
 What it does, in order
     1. reads the job file named after ``--`` on the command line
     2. loads the model (points, triangles, one colour per point; millimetres,
-       already Z-up with the front of the piece facing -Y)
+       already Z-up with the front of the piece facing -Y) and, when the job
+       names a texture picture, the spot on that picture for every triangle
+       corner
     3. starts from an empty scene
     4. builds one object named job["name"]: smooth-shaded, the colours stored
-       as the colour attribute "Col" and wired into the material
+       as the colour attribute "Col".  With a texture: a UV map "UVMap", the
+       picture loaded and PACKED into the .blend, and an Image Texture node
+       wired into the material's Base Color.  Without one: the colour
+       attribute is wired into Base Color
     5. sets the scene to millimetres, adds a camera that frames the piece
        from the front, slightly right and above, two sun lights and a light
        grey surrounding
@@ -45,6 +50,7 @@ import traceback
 PREFIX = "sketch2piece-blender: "
 
 COLOR_ATTRIBUTE = "Col"
+UV_MAP = "UVMap"
 ROUGHNESS = 0.6
 
 # Where the camera stands, seen from the piece: in front of it (-Y), turned
@@ -134,7 +140,7 @@ def read_job(argv):
         raise ValueError("the job file names no model file ('mesh')")
 
     outputs = {}
-    for key in ("blend", "render"):
+    for key in ("texture", "blend", "render"):
         value = job.get(key)
         if value is not None and (not isinstance(value, str) or not value):
             raise ValueError("the job file's '%s' must be a file path or null" % key)
@@ -150,6 +156,7 @@ def read_job(argv):
 
     return {
         "mesh": mesh,
+        "texture": outputs["texture"],
         "blend": outputs["blend"],
         "render": outputs["render"],
         "render_size": size,
@@ -158,15 +165,22 @@ def read_job(argv):
 
 
 def load_model(path):
-    """(points float32 (N, 3), triangles int32 (M, 3), colours uint8 (N, 3))
-    from the .npz file, checked so that a damaged file gives a clear message
-    instead of a broken mesh."""
+    """(points float32 (N, 3), triangles int32 (M, 3), colours uint8 (N, 3),
+    corner_uvs float32 (M, 3, 2) or None) from the .npz file, checked so that
+    a damaged file gives a clear message instead of a broken mesh.
+
+    ``corner_uvs`` is None when the file has no such entry (a model without
+    a texture).  Its ``v`` already counts upward, the way Blender wants it.
+    """
     import numpy as np
 
     with np.load(path, allow_pickle=False) as data:
         points = np.ascontiguousarray(data["vertices"], dtype=np.float32)
         triangles = np.ascontiguousarray(data["faces"], dtype=np.int32)
         colors = np.ascontiguousarray(data["colors"], dtype=np.uint8)
+        corner_uvs = None
+        if "corner_uvs" in data.files:
+            corner_uvs = np.ascontiguousarray(data["corner_uvs"], dtype=np.float32)
 
     if points.ndim != 2 or points.shape[1] != 3 or len(points) < 3:
         raise ValueError("the model file's 'vertices' must be at least 3 rows of x, y, z")
@@ -178,7 +192,46 @@ def load_model(path):
         raise ValueError("the model file contains a point that is not a number")
     if int(triangles.min()) < 0 or int(triangles.max()) >= len(points):
         raise ValueError("the model file has a triangle that uses a point that does not exist")
-    return points, triangles, colors
+    if corner_uvs is not None:
+        if corner_uvs.shape != (len(triangles), 3, 2):
+            raise ValueError("the model file's 'corner_uvs' must hold one (u, v) pair per triangle corner")
+        if not np.isfinite(corner_uvs).all():
+            raise ValueError("the model file's 'corner_uvs' contains something that is not a number")
+    return points, triangles, colors, corner_uvs
+
+
+def corners_in_loop_order(loop_points, triangles, corner_uvs):
+    """The UVs as (3 * M, 2), in the order Blender keeps the face corners.
+
+    loop_points  for every face corner as Blender stores them, the number of
+                 the point it sits on (3 * M whole numbers), or None when
+                 that could not be read
+    triangles    the faces as they were handed to Blender, (M, 3)
+    corner_uvs   the UVs in the same layout, (M, 3, 2)
+
+    Normally Blender keeps the corners exactly as given and this is a plain
+    reshape.  Should a face list its three corners from a different starting
+    point, each UV is matched to its corner by the point it belongs to.
+    Raises RuntimeError when the faces themselves are not the ones given.
+    """
+    import numpy as np
+
+    flat = corner_uvs.reshape(-1, 2)
+    if loop_points is None:
+        return flat
+    stored = np.asarray(loop_points).reshape(-1, 3)
+    if np.array_equal(stored, triangles):
+        return flat
+    out = np.zeros_like(corner_uvs)
+    matched = np.zeros(stored.shape, dtype=bool)
+    for stored_corner in range(3):
+        for given_corner in range(3):
+            same = stored[:, stored_corner] == triangles[:, given_corner]
+            out[same, stored_corner] = corner_uvs[same, given_corner]
+            matched[:, stored_corner] |= same
+    if not matched.all():
+        raise RuntimeError("Blender changed the faces of the mesh, so the texture cannot be placed on it")
+    return out.reshape(-1, 2)
 
 
 def linear_rgba(colors):
@@ -278,8 +331,112 @@ def find_node(tree, kind, type_name):
     return tree.nodes.new(type_name)
 
 
-def build_material(bpy, name, attribute_name):
-    """A material whose base colour comes from the colour attribute."""
+def fill(collection, attribute, values, per_item):
+    """Write a flat float32 array into every item of a Blender collection at
+    once (``per_item`` numbers each).  Raises RuntimeError when Blender holds
+    a different number of items than there are values for."""
+    if len(collection) * per_item != len(values):
+        raise RuntimeError(
+            "Blender holds %d '%s' entries where %d were expected"
+            % (len(collection), attribute, len(values) // per_item)
+        )
+    try:
+        collection.foreach_set(attribute, values)
+    except Exception:
+        collection.foreach_set(attribute, values.tolist())
+
+
+def add_uv_map(mesh, triangles, corner_uvs):
+    """Give the mesh a UV map: for every face corner, its spot on the
+    texture picture.  Returns the name of the UV map."""
+    import numpy as np
+
+    corners = len(triangles) * 3
+    if len(mesh.loops) != corners:
+        raise RuntimeError("Blender made %d face corners where %d were expected" % (len(mesh.loops), corners))
+    try:
+        loop_points = np.zeros(corners, dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", loop_points)
+    except Exception as error:
+        warn("could not check the order of the face corners; assuming Blender kept it", error)
+        loop_points = None
+    ordered = corners_in_loop_order(loop_points, triangles, corner_uvs)
+    values = np.ascontiguousarray(ordered, dtype=np.float32).reshape(-1)
+
+    try:
+        layer = mesh.uv_layers.new(name=UV_MAP)
+        if layer is None:  # Blender can answer "none" instead of failing
+            raise RuntimeError("Blender made no UV map")
+    except Exception as error:
+        warn("could not add a UV map the usual way; using a generic attribute", error)
+        layer = mesh.attributes.new(name=UV_MAP, type="FLOAT2", domain="CORNER")
+        uv_name = layer.name
+        fill(layer.data, "vector", values, 2)
+        return uv_name
+
+    uv_name = layer.name
+    try:
+        # the way Blender 3.5 and later prefer (the older ".data" makes
+        # Blender add three helper layers nobody needs here)
+        fill(layer.uv, "vector", values, 2)
+    except Exception as error:
+        warn("could not fill the UV map the newer way; using the older one", error)
+        fill(mesh.uv_layers[uv_name].data, "uv", values, 2)
+    return uv_name
+
+
+def is_packed(image):
+    """True or False - or None when this Blender offers no way to tell."""
+    answer = None
+    try:
+        if image.packed_file is not None:
+            return True
+        answer = False
+    except Exception:
+        pass
+    try:
+        if len(image.packed_files) > 0:
+            return True
+        answer = False
+    except Exception:
+        pass
+    return answer
+
+
+def load_texture(bpy, path, name):
+    """Load the texture picture and pack it INTO the .blend, so that the
+    .blend needs no other file.  Returns the image."""
+    if not has_content(path):
+        raise RuntimeError("the texture picture is missing: %s" % path)
+    image = bpy.data.images.load(path)
+    if int(image.size[0]) <= 0 or int(image.size[1]) <= 0:
+        raise RuntimeError("Blender could not read the texture picture %s" % path)
+    try:
+        image.colorspace_settings.name = "sRGB"
+    except Exception as error:
+        warn("could not mark the texture picture as sRGB", error)
+
+    try:
+        image.pack()
+    except Exception as error:
+        warn("could not pack the texture picture directly; packing all files instead", error)
+        bpy.ops.file.pack_all()
+    packed = is_packed(image)
+    if packed is False:
+        raise RuntimeError("Blender did not pack the texture picture into the file")
+    if packed is None:
+        say("warning: could not confirm that the texture picture was packed into the file")
+
+    try:
+        image.name = name + "_texture"
+    except Exception:
+        pass
+    return image
+
+
+def build_material(bpy, name, attribute_name, image):
+    """A material whose base colour comes from the texture picture when
+    there is one (``image``), and from the colour attribute otherwise."""
     material = bpy.data.materials.new(name)
     try:
         material.use_nodes = True  # needed up to Blender 4.x, always on in 5.x
@@ -294,13 +451,27 @@ def build_material(bpy, name, attribute_name):
     if not output.inputs[0].is_linked:
         tree.links.new(shader.outputs[0], output.inputs[0])
 
-    try:
-        source = tree.nodes.new("ShaderNodeAttribute")
-        source.attribute_name = attribute_name
-    except Exception as error:
-        warn("could not use an Attribute node; using a Color Attribute node instead", error)
-        source = tree.nodes.new("ShaderNodeVertexColor")
-        source.layer_name = attribute_name
+    if image is not None:
+        # An Image Texture node with nothing plugged into it uses the mesh's
+        # UV map, which is exactly what is wanted.
+        source = tree.nodes.new("ShaderNodeTexImage")
+        source.image = image
+        try:
+            source.extension = "EXTEND"  # the UVs stay inside the picture: no wrap-around at its edges
+        except Exception as error:
+            warn("could not stop the texture picture from repeating at its edges", error)
+        try:
+            tree.nodes.active = source  # the picture the 3D view shows in its 'Texture' colour mode
+        except Exception:
+            pass
+    else:
+        try:
+            source = tree.nodes.new("ShaderNodeAttribute")
+            source.attribute_name = attribute_name
+        except Exception as error:
+            warn("could not use an Attribute node; using a Color Attribute node instead", error)
+            source = tree.nodes.new("ShaderNodeVertexColor")
+            source.layer_name = attribute_name
     tree.links.new(source.outputs["Color"], shader.inputs["Base Color"])
 
     try:
@@ -308,14 +479,19 @@ def build_material(bpy, name, attribute_name):
     except Exception as error:
         warn("could not set the roughness", error)
     try:
-        source.location = (shader.location[0] - 260.0, shader.location[1])
+        source.location = (shader.location[0] - 320.0, shader.location[1])
     except Exception:
         pass
     return material
 
 
-def build_piece(bpy, scene, name, points, triangles, colors):
-    """The object itself: mesh, smooth shading, colours, material."""
+def build_piece(bpy, scene, name, points, triangles, colors, corner_uvs, texture_path):
+    """The object itself: mesh, smooth shading, colours, material.
+
+    With ``texture_path`` (and ``corner_uvs``) the mesh also gets a UV map
+    and the material takes its colour from that picture; the colours per
+    point are stored on the mesh either way.
+    """
     mesh = bpy.data.meshes.new(name)
     mesh.from_pydata(points.tolist(), [], triangles.tolist())
     mesh.update()
@@ -339,13 +515,15 @@ def build_piece(bpy, scene, name, points, triangles, colors):
         warn("could not add a colour attribute the usual way; using a generic attribute", error)
         layer = mesh.attributes.new(name=COLOR_ATTRIBUTE, type="FLOAT_COLOR", domain="POINT")
     attribute_name = layer.name
-    if len(layer.data) != len(points):
-        raise RuntimeError("the colour attribute has %d entries for %d points" % (len(layer.data), len(points)))
-    values = linear_rgba(colors).reshape(-1)
-    try:
-        layer.data.foreach_set("color", values)
-    except Exception:
-        layer.data.foreach_set("color", values.tolist())
+    fill(layer.data, "color", linear_rgba(colors).reshape(-1), 4)
+
+    # texture: a UV map on the mesh and the picture packed into the file
+    # (added after the colours are filled in: adding one layer can move another)
+    image = None
+    if texture_path:
+        add_uv_map(mesh, triangles, corner_uvs)
+        image = load_texture(bpy, texture_path, name)
+
     try:
         mesh.color_attributes.active_color = mesh.color_attributes[attribute_name]
         mesh.color_attributes.render_color_index = mesh.color_attributes.find(attribute_name)
@@ -353,7 +531,7 @@ def build_piece(bpy, scene, name, points, triangles, colors):
         warn("could not mark the colour attribute as the active one", error)
     mesh.update()
 
-    mesh.materials.append(build_material(bpy, name, attribute_name))
+    mesh.materials.append(build_material(bpy, name, attribute_name, image))
 
     piece = bpy.data.objects.new(name, mesh)
     scene.collection.objects.link(piece)
@@ -452,13 +630,15 @@ def set_world(bpy, scene):
     background.inputs[1].default_value = 1.0
 
 
-def prepare_viewports(bpy, scene, centre, reach):
+def prepare_viewports(bpy, scene, centre, reach, color_type):
     """So that opening the .blend shows the piece in its colours straight
-    away (not grey, not far too close).  Every 3D view is tried on its own;
-    the last problem, if any, is reported once."""
+    away (not grey, not far too close).  ``color_type`` is what the plain
+    3D view colours the piece with: "TEXTURE" (the texture picture) or
+    "VERTEX" (the colour per point).  Every 3D view is tried on its own; the
+    last problem, if any, is reported once."""
     problem = None
     try:
-        scene.display.shading.color_type = "VERTEX"
+        scene.display.shading.color_type = color_type
     except Exception as error:
         problem = error
     for screen in bpy.data.screens:
@@ -469,7 +649,7 @@ def prepare_viewports(bpy, scene, centre, reach):
                 if space.type != "VIEW_3D":
                     continue
                 try:
-                    space.shading.color_type = "VERTEX"
+                    space.shading.color_type = color_type
                     view = getattr(space, "region_3d", None)
                     if view is not None:
                         view.view_location = centre
@@ -571,13 +751,21 @@ def main():
     any failure; the caller at the bottom of this file turns that into a
     clear last line and a non-zero exit code."""
     job = read_job(sys.argv)
-    points, triangles, colors = load_model(job["mesh"])
+    points, triangles, colors, corner_uvs = load_model(job["mesh"])
+    if job["texture"] and corner_uvs is None:
+        raise ValueError("the job names a texture picture, but the model file has no 'corner_uvs' to place it with")
 
     import bpy
 
     say(
-        "Blender %s - '%s': %d points, %d triangles"
-        % (getattr(bpy.app, "version_string", "?"), job["name"], len(points), len(triangles))
+        "Blender %s - '%s': %d points, %d triangles, %s"
+        % (
+            getattr(bpy.app, "version_string", "?"),
+            job["name"],
+            len(points),
+            len(triangles),
+            "with a texture picture" if job["texture"] else "coloured per point (no texture)",
+        )
     )
 
     low = points.min(axis=0)
@@ -587,13 +775,21 @@ def main():
     reach = math.sqrt(sum(value * value for value in half_size))
 
     scene = empty_scene(bpy)
-    build_piece(bpy, scene, job["name"], points, triangles, colors)
+    build_piece(bpy, scene, job["name"], points, triangles, colors, corner_uvs, job["texture"])
     cosmetic("set the scene to millimetres", set_units, scene)
     add_camera(bpy, scene, centre, half_size)
     for name, azimuth, elevation, strength in (KEY_LIGHT, FILL_LIGHT):
         add_sun(bpy, scene, centre, reach, name, azimuth, elevation, strength)
     cosmetic("set up the grey surrounding", set_world, bpy, scene)
-    cosmetic("set up every 3D view to show the piece in colour", prepare_viewports, bpy, scene, centre, reach)
+    cosmetic(
+        "set up every 3D view to show the piece in colour",
+        prepare_viewports,
+        bpy,
+        scene,
+        centre,
+        reach,
+        "TEXTURE" if job["texture"] else "VERTEX",
+    )
     engine = set_render(scene, job["render_size"])
 
     if job["blend"]:

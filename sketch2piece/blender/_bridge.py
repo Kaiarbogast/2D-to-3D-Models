@@ -15,8 +15,10 @@ import json
 import os
 import re
 import shutil
+import struct
 import tempfile
 import time
+import zlib
 from pathlib import Path
 from typing import Union
 
@@ -47,8 +49,11 @@ _VERSION_LINE = re.compile(r"^\s*Blender\s+(\d+(?:\.\d+)+)")
 _SCRIPT_SOURCE = "_blender_job.py"
 _SCRIPT_NAME = "sketch2piece_blender_job.py"
 _MESH_NAME = "mesh.npz"
+_TEXTURE_NAME = "texture.png"
 _JOB_NAME = "job.json"
 _TEMP_PREFIX = "sketch2piece_blender_"
+_PNG_CHUNK = 64 * 1024
+"""The PNG's picture data is written in pieces of this many bytes."""
 
 
 def finish(
@@ -79,6 +84,13 @@ def finish(
         * The script, the job file and the model file live in a private
           temporary folder that is removed afterwards, whether or not the run
           succeeded.
+        * When the mesh carries a texture (``mesh.has_texture``) the same
+          folder also gets the picture as a PNG that decodes to exactly
+          ``mesh.texture``; the job's ``"texture"`` entry is its path and the
+          model file also holds ``corner_uvs`` (with ``v`` counted up from
+          the bottom, as Blender wants it).  Blender packs the picture into
+          the ``.blend``.  Without a texture ``"texture"`` is null and the
+          colours per point are used instead.
         * Files from an earlier run with the same names are removed before
           Blender starts, so an old file is never mistaken for a new one.
           Nothing else in the folder is touched.
@@ -182,7 +194,13 @@ def _checked_mesh(mesh: object) -> Mesh:
     try:
         # Re-validating costs a copy and catches a Mesh whose arrays were
         # tampered with after it was built.
-        return Mesh(vertices=mesh.vertices, faces=mesh.faces, colors=mesh.colors)
+        return Mesh(
+            vertices=mesh.vertices,
+            faces=mesh.faces,
+            colors=mesh.colors,
+            corner_uvs=mesh.corner_uvs,
+            texture=mesh.texture,
+        )
     except Exception as error:
         raise BlenderInputError(f"The model is not a valid Mesh: {error}") from None
 
@@ -321,9 +339,39 @@ def _script_bytes() -> bytes:
             return handle.read()
 
 
+def _write_png(path: str, picture: np.ndarray) -> None:
+    """Write a uint8 (H, W, 3) sRGB picture, row 0 at the top, as a PNG file.
+
+    A plain 8-bit RGB PNG with nothing optional in it: every program that
+    reads PNG reads it back to exactly the same numbers (PNG is lossless).
+    Written with the standard library only (zlib), so no picture library is
+    needed here.
+    """
+    height, width = int(picture.shape[0]), int(picture.shape[1])
+    rows = np.empty((height, 1 + width * 3), dtype=np.uint8)
+    rows[:, 0] = 0  # every row starts with its "filter" byte; 0 = stored as it is
+    rows[:, 1:] = np.asarray(picture, dtype=np.uint8).reshape(height, width * 3)
+    packed = zlib.compress(memoryview(rows.reshape(-1)), 6)
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        """One PNG building block: length, four-letter kind, data, checksum."""
+        checksum = zlib.crc32(data, zlib.crc32(kind)) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", checksum)
+
+    with open(path, "wb") as handle:
+        handle.write(b"\x89PNG\r\n\x1a\n")
+        # width, height, 8 bits per channel, colour type 2 (RGB), then the
+        # three fixed zeros: compression, filter method, no interlacing
+        handle.write(chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)))
+        for start in range(0, len(packed), _PNG_CHUNK):
+            handle.write(chunk(b"IDAT", packed[start : start + _PNG_CHUNK]))
+        handle.write(chunk(b"IEND", b""))
+
+
 def _write_job(workdir: str, mesh: Mesh, targets: dict[str, str], opts: BlenderOptions) -> tuple[str, str]:
-    """Write script, model and job file into ``workdir``.  Returns the paths
-    of the script and of the job file."""
+    """Write script, model, texture picture (if the mesh has one) and job
+    file into ``workdir``.  Returns the paths of the script and of the job
+    file."""
     script = os.path.join(workdir, _SCRIPT_NAME)
     with open(script, "wb") as handle:
         handle.write(_script_bytes())
@@ -335,14 +383,30 @@ def _write_job(workdir: str, mesh: Mesh, targets: dict[str, str], opts: BlenderO
     vertices[:, 0] = source[:, 0]
     vertices[:, 1] = -source[:, 2]
     vertices[:, 2] = source[:, 1]
-    faces = np.ascontiguousarray(mesh.faces, dtype=np.int32)
-    colors = np.ascontiguousarray(mesh.colors, dtype=np.uint8)
+    arrays = {
+        "vertices": vertices,
+        "faces": np.ascontiguousarray(mesh.faces, dtype=np.int32),
+        "colors": np.ascontiguousarray(mesh.colors, dtype=np.uint8),
+    }
+
+    texture_file = None
+    if mesh.texture is not None and mesh.corner_uvs is not None:
+        # Blender counts v upward from the bottom of the picture:
+        # file (u, v) = mesh (u, 1 - v).
+        uvs = np.empty(mesh.corner_uvs.shape, dtype=np.float32)
+        uvs[..., 0] = mesh.corner_uvs[..., 0]
+        uvs[..., 1] = np.float32(1.0) - mesh.corner_uvs[..., 1]
+        arrays["corner_uvs"] = uvs
+        texture_file = os.path.join(workdir, _TEXTURE_NAME)
+        _write_png(texture_file, mesh.texture)
+
     mesh_file = os.path.join(workdir, _MESH_NAME)
     with open(mesh_file, "wb") as handle:
-        np.savez(handle, vertices=vertices, faces=faces, colors=colors)  # plain arrays: nothing pickled
+        np.savez(handle, **arrays)  # plain arrays: nothing pickled
 
     job = {
         "mesh": mesh_file,
+        "texture": texture_file,
         "blend": targets.get(BLEND_KEY),
         "render": targets.get(RENDER_KEY),
         "render_size": int(opts.render_size),

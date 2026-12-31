@@ -3,7 +3,8 @@
 Black box: only ``find_blender`` and ``finish`` are used, and Blender itself
 is replaced by the stand-in program from conftest.py.  Test names carry the
 rule they check (F1-F4, the search order of ``find_blender``, the "HOW
-BLENDER IS RUN" protocol, the three error types).
+BLENDER IS RUN" protocol - including how a texture travels - and the three
+error types).
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from PIL import Image
 from pydantic import ValidationError
 
 from contracts.blender import (
@@ -31,7 +33,8 @@ from contracts.blender import (
     BlenderResult,
     BlenderRunError,
 )
-from contracts.common import Sketch2PieceError
+from contracts.common import RESERVED_NAMES, Sketch2PieceError, is_safe_name
+from contracts.mesh import MAX_TEXTURE, MIN_TEXTURE, Mesh
 from sketch2piece.blender import find_blender, finish
 
 WINDOWS = os.name == "nt"
@@ -73,9 +76,12 @@ class TestStandIn:
         script.write_text("import bpy\n", encoding="utf-8")
         mesh = tmp_path / "m.npz"
         np.savez(mesh, vertices=np.zeros((3, 3), np.float32))
+        texture = tmp_path / "t.png"
+        Image.new("RGB", (16, 16), (1, 2, 3)).save(texture)
         job = tmp_path / "job.json"
         job.write_text(
-            json.dumps({"mesh": str(mesh), "blend": str(blend), "render": None, "render_size": 64, "name": "x"}),
+            json.dumps({"mesh": str(mesh), "texture": str(texture), "blend": str(blend), "render": None,
+                        "render_size": 64, "name": "x"}),
             encoding="utf-8",
         )
         run = subprocess.run(
@@ -89,7 +95,11 @@ class TestStandIn:
         assert blend.stat().st_size > 0
         kinds = [c["kind"] for c in standin.calls()]
         assert kinds == ["version", "job"]
-        assert standin.jobs()[0]["job"]["name"] == "x"
+        call = standin.jobs()[0]
+        assert call["job"]["name"] == "x"
+        assert call["mesh_is_file"] is True and call["texture_is_file"] is True
+        assert Path(call["texture_copy"]).read_bytes() == texture.read_bytes()
+        assert Path(call["script_copy"]).read_text(encoding="utf-8") == "import bpy\n"
 
     def test_standin_failure_modes(self, standins, tmp_path):
         assert subprocess.run([str(standins("version_fail").path), "--version"], capture_output=True).returncode == 1
@@ -127,6 +137,31 @@ class TestBlenderOptions:
     def test_options_basename_rejects_unsafe_names(self, name):
         with pytest.raises(ValidationError):
             BlenderOptions(basename=name)
+
+    @pytest.mark.parametrize("name", ["piece\n", "a\n", "dragon-2\r\n", "x" * 64 + "\n", "\npiece", "pie\nce"])
+    def test_options_basename_rejects_a_line_break_even_at_the_very_end(self, name):
+        assert not is_safe_name(name)
+        with pytest.raises(ValidationError):
+            BlenderOptions(basename=name)
+
+    @pytest.mark.parametrize("name", sorted(RESERVED_NAMES))
+    def test_options_basename_rejects_windows_device_names_in_any_letter_case(self, name):
+        for spelling in (name, name.lower(), name.capitalize(), name[0].lower() + name[1:]):
+            assert not is_safe_name(spelling)
+            with pytest.raises(ValidationError):
+                BlenderOptions(basename=spelling)
+
+    def test_the_documented_device_names(self):
+        assert RESERVED_NAMES == {"CON", "PRN", "AUX", "NUL"} | {
+            f"{port}{number}" for port in ("COM", "LPT") for number in range(1, 10)
+        }
+
+    @pytest.mark.parametrize(
+        "name", ["CON1", "console", "nul_", "NULL", "x-con", "COM0", "COM10", "LPT0", "lpt10", "aux2", "PRN-1", "com"]
+    )
+    def test_options_basename_accepts_names_that_only_resemble_device_names(self, name):
+        assert is_safe_name(name)
+        assert BlenderOptions(basename=name).basename == name
 
     @pytest.mark.parametrize("size", [64, 65, 800, 4096])
     def test_options_render_size_accepts_64_to_4096(self, size):
@@ -399,10 +434,136 @@ class TestFinishOutput:
         # mesh vertex 0 is (1.5, 2.25, 3.75): Blender gets (x, -z, y)
         assert first == [1.5, -3.75, 2.25]
 
+    def test_F2_protocol_job_always_has_a_texture_key_null_without_a_texture(self, standins, kit, tmp_path):
+        standin = standins("ok")
+        mesh = kit.tetra_mesh()
+        assert not mesh.has_texture
+        finish(mesh, tmp_path / "out", opts(standin))
+        job = standin.jobs()[0]["job"]
+        assert "texture" in job, 'the job must have a "texture" key even when the mesh has no texture'
+        assert job["texture"] is None
+        assert set(job) == {"mesh", "texture", "blend", "render", "render_size", "name"}
+
+    def test_F2_protocol_mesh_file_has_no_corner_uvs_without_a_texture(self, standins, kit, tmp_path):
+        standin = standins("ok")
+        finish(kit.tetra_mesh(), tmp_path / "out", opts(standin))
+        with np.load(standin.jobs()[0]["mesh_copy"], allow_pickle=False) as data:
+            assert "corner_uvs" not in data.files
+
+    def test_F2_protocol_textured_mesh_job_names_a_png_in_the_temporary_folder(self, standins, kit, tmp_path):
+        standin = standins("ok")
+        out_dir = tmp_path / "out"
+        options = opts(standin)
+        mesh = kit.textured_mesh()
+        finish(mesh, out_dir, options)
+        call = standin.jobs()[0]
+        kit.check_job(call, out_dir, options)
+        texture = call["job"]["texture"]
+        assert isinstance(texture, str) and os.path.isabs(texture) and texture.lower().endswith(".png")
+        assert call["texture_is_file"] is True, "the texture file must exist while Blender runs"
+        # (the folder is compared inside check_texture_file: the same temporary
+        # folder as the mesh file, the job file or the script)
+        kit.check_texture_file(call, mesh)
+
+    def test_F2_protocol_textured_mesh_png_decodes_to_exactly_the_texture(self, standins, kit, tmp_path):
+        standin = standins("ok")
+        mesh = kit.textured_mesh()
+        finish(mesh, tmp_path / "out", opts(standin))
+        call = standin.jobs()[0]
+        kit.check_texture_file(call, mesh)
+        with Image.open(call["texture_copy"]) as picture:
+            assert picture.size == (36, 20), "36 pixels wide, 20 high - not turned on its side"
+            pixels = picture.convert("RGB")
+            # row 0 is the top of the picture: (column 0, row 0) and (column 35, row 19)
+            assert pixels.getpixel((0, 0)) == tuple(int(c) for c in mesh.texture[0, 0])
+            assert pixels.getpixel((35, 19)) == tuple(int(c) for c in mesh.texture[19, 35])
+            assert pixels.getpixel((35, 0)) == tuple(int(c) for c in mesh.texture[0, 35])
+
+    def test_F2_protocol_textured_mesh_file_has_corner_uvs_with_v_flipped(self, standins, kit, tmp_path):
+        standin = standins("ok")
+        mesh = kit.textured_mesh()
+        finish(mesh, tmp_path / "out", opts(standin))
+        call = standin.jobs()[0]
+        kit.check_mesh_file(call, mesh)
+        with np.load(call["mesh_copy"], allow_pickle=False) as data:
+            uvs = data["corner_uvs"]
+        assert uvs.dtype == np.float32 and uvs.shape == (4, 3, 2)
+        # mesh triangle 0: (0, 0), (1, 0.125), (0.25, 1)  ->  u unchanged, v counted from the bottom
+        assert uvs[0].tolist() == [[0.0, 1.0], [1.0, 0.875], [0.25, 0.0]]
+        assert np.allclose(uvs[..., 0], mesh.corner_uvs[..., 0], rtol=0.0, atol=1e-6), "u must not change"
+        assert np.allclose(uvs[..., 1], 1.0 - mesh.corner_uvs[..., 1], rtol=0.0, atol=1e-6), "v must become 1 - v"
+
+    def test_F2_protocol_textured_mesh_still_has_vertices_faces_and_colors(self, standins, kit, tmp_path):
+        standin = standins("ok")
+        mesh = kit.textured_mesh()
+        finish(mesh, tmp_path / "out", opts(standin))
+        with np.load(standin.jobs()[0]["mesh_copy"], allow_pickle=False) as data:
+            assert {"vertices", "faces", "colors", "corner_uvs"} <= set(data.files)
+            assert np.array_equal(data["vertices"], kit.to_blender_axes(mesh.vertices))
+            assert np.array_equal(data["faces"], mesh.faces)
+            assert np.array_equal(data["colors"], mesh.colors)
+
+    @pytest.mark.parametrize(
+        "height, width",
+        [(MIN_TEXTURE, MIN_TEXTURE), (130, MIN_TEXTURE), (300, 517)],
+        ids=["smallest", "tall", "odd-sized"],
+    )
+    def test_F2_protocol_texture_of_any_allowed_size_travels_exactly(self, standins, kit, tmp_path, height, width):
+        standin = standins("ok")
+        mesh = kit.textured_mesh(height=height, width=width)
+        out_dir = tmp_path / "out"
+        options = opts(standin)
+        result = finish(mesh, out_dir, options)
+        kit.check_result(result, standin.path, out_dir, options)
+        call = standin.jobs()[0]
+        kit.check_job(call, out_dir, options)
+        kit.check_mesh_file(call, mesh)
+        kit.check_temp_files_gone(call)
+
+    def test_F2_protocol_texture_of_the_tools_default_size_travels_exactly(self, standins, kit, tmp_path):
+        """2048 x 2048 is what the shape builder makes unless told otherwise."""
+        standin = standins("ok")
+        rng = np.random.default_rng(7)
+        base = kit.tetra_mesh()
+        # big flat patches (as a real texture has) with a sprinkle of noise
+        texture = np.repeat(np.repeat(rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8), 64, axis=0), 64, axis=1)
+        texture[::97, ::89] = rng.integers(0, 256, size=texture[::97, ::89].shape, dtype=np.uint8)
+        assert texture.shape == (2048, 2048, 3) and 2048 <= MAX_TEXTURE
+        mesh = Mesh(vertices=base.vertices, faces=base.faces, colors=base.colors,
+                    corner_uvs=rng.random((4, 3, 2), dtype=np.float32), texture=texture)
+        finish(mesh, tmp_path / "out", opts(standin, timeout_s=120.0))
+        call = standin.jobs()[0]
+        kit.check_mesh_file(call, mesh)
+        kit.check_temp_files_gone(call)
+
+    def test_F2_protocol_uvs_on_the_edges_of_the_picture(self, standins, kit, tmp_path):
+        standin = standins("ok")
+        base = kit.textured_mesh()
+        corner_uvs = np.zeros((4, 3, 2), dtype=np.float32)
+        corner_uvs[1] = 1.0
+        corner_uvs[2, :, 0] = 1.0
+        corner_uvs[3, :, 1] = 1.0
+        mesh = Mesh(vertices=base.vertices, faces=base.faces, colors=base.colors, corner_uvs=corner_uvs, texture=base.texture)
+        finish(mesh, tmp_path / "out", opts(standin))
+        with np.load(standin.jobs()[0]["mesh_copy"], allow_pickle=False) as data:
+            uvs = data["corner_uvs"]
+        assert uvs[0].tolist() == [[0.0, 1.0]] * 3
+        assert uvs[1].tolist() == [[1.0, 0.0]] * 3
+        assert uvs[2].tolist() == [[1.0, 1.0]] * 3
+        assert uvs[3].tolist() == [[0.0, 0.0]] * 3
+
     def test_F2_temporary_files_are_removed_after_success(self, standins, kit, tmp_path):
         standin = standins("ok")
         finish(kit.tetra_mesh(), tmp_path / "out", opts(standin))
         kit.check_temp_files_gone(standin.jobs()[0])
+
+    def test_F2_temporary_texture_is_removed_after_success(self, standins, kit, tmp_path):
+        standin = standins("ok")
+        finish(kit.textured_mesh(), tmp_path / "out", opts(standin))
+        call = standin.jobs()[0]
+        assert call["texture_is_file"] is True
+        assert not os.path.exists(call["job"]["texture"]), "the temporary texture PNG was left behind"
+        kit.check_temp_files_gone(call)
 
     @pytest.mark.parametrize("mode", ["exit3", "no_output", "empty_output"])
     def test_F2_temporary_files_are_removed_after_failure(self, standins, kit, tmp_path, mode):
@@ -410,6 +571,31 @@ class TestFinishOutput:
         with pytest.raises(BlenderRunError):
             finish(kit.tetra_mesh(), tmp_path / "out", opts(standin))
         kit.check_temp_files_gone(standin.jobs()[0])
+
+    @pytest.mark.parametrize("mode", ["exit3", "no_output"])
+    def test_F2_temporary_texture_is_removed_after_failure(self, standins, kit, tmp_path, mode):
+        standin = standins(mode)
+        with pytest.raises(BlenderRunError):
+            finish(kit.textured_mesh(), tmp_path / "out", opts(standin))
+        call = standin.jobs()[0]
+        assert call["texture_is_file"] is True
+        assert not os.path.exists(call["job"]["texture"]), "the temporary texture PNG was left behind"
+        kit.check_temp_files_gone(call)
+
+    def test_F1_textured_mesh_gives_the_same_two_files_and_nothing_else_is_listed(self, standins, kit, tmp_path):
+        standin = standins("ok")
+        out_dir = tmp_path / "out"
+        options = opts(standin, basename="painted")
+        result = finish(kit.textured_mesh(), out_dir, options)
+        kit.check_result(result, standin.path, out_dir, options)
+        assert set(result.files) == {BLEND_KEY, RENDER_KEY}, "the temporary texture is not one of the results"
+
+    def test_F3_nothing_asked_with_a_textured_mesh_still_starts_no_job(self, standins, kit, tmp_path):
+        standin = standins("ok")
+        result = finish(kit.textured_mesh(), tmp_path / "out", opts(standin, save_blend=False, render=False))
+        assert result.files == {}
+        assert standin.jobs() == []
+        assert [c["kind"] for c in standin.starts()] == ["version"]
 
     def test_F3_nothing_asked_means_no_job_run_and_no_files(self, standins, kit, tmp_path):
         standin = standins("ok")
@@ -567,9 +753,27 @@ class TestFinishOutput:
         assert np.array_equal(mesh.faces, before[1])
         assert np.array_equal(mesh.colors, before[2])
 
-    def test_mesh_built_from_plain_lists_is_accepted(self, standins, kit, tmp_path):
-        from contracts.mesh import Mesh
+    def test_textured_mesh_is_never_modified(self, standins, kit, tmp_path):
+        mesh = kit.textured_mesh()
+        before = (mesh.vertices.copy(), mesh.faces.copy(), mesh.colors.copy(), mesh.corner_uvs.copy(), mesh.texture.copy())
+        finish(mesh, tmp_path / "out", opts(standins("ok")))
+        with pytest.raises(BlenderRunError):
+            finish(mesh, tmp_path / "out2", opts(standins("no_output")))
+        after = (mesh.vertices, mesh.faces, mesh.colors, mesh.corner_uvs, mesh.texture)
+        for was, now in zip(before, after):
+            assert np.array_equal(was, now)
 
+    def test_textured_mesh_built_from_plain_lists_is_accepted(self, standins, kit, tmp_path):
+        source = kit.textured_mesh()
+        mesh = Mesh(
+            vertices=source.vertices.tolist(), faces=source.faces.tolist(), colors=source.colors.tolist(),
+            corner_uvs=source.corner_uvs.tolist(), texture=source.texture.tolist(),
+        )
+        standin = standins("ok")
+        finish(mesh, tmp_path / "out", opts(standin))
+        kit.check_mesh_file(standin.jobs()[0], mesh)
+
+    def test_mesh_built_from_plain_lists_is_accepted(self, standins, kit, tmp_path):
         mesh = Mesh(
             vertices=[[0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 10]],
             faces=[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
@@ -687,7 +891,8 @@ def timed_out(kit, tmp_path_factory):
     error = result = None
     started = time.perf_counter()
     try:
-        result = finish(kit.tetra_mesh(), home / "out", options)
+        # (a textured mesh, so that the temporary texture's clean-up is covered too)
+        result = finish(kit.textured_mesh(), home / "out", options)
     except BaseException as exc:  # noqa: BLE001 - the tests look at whatever came out
         error = exc
     elapsed = time.perf_counter() - started
@@ -761,7 +966,10 @@ class TestFinishRunErrors:
         assert timed_out.standin.marker in str(timed_out.error)
 
     def test_F2_temporary_files_are_removed_after_a_timeout(self, timed_out, kit):
-        kit.check_temp_files_gone(timed_out.standin.jobs()[0])
+        call = timed_out.standin.jobs()[0]
+        kit.check_temp_files_gone(call)
+        assert isinstance(call["job"].get("texture"), str), "the textured mesh's job named no texture file"
+        assert not os.path.exists(call["job"]["texture"])
 
     def test_error_run_is_a_blender_error_and_a_sketch2piece_error(self, standins, kit, tmp_path):
         with pytest.raises(Sketch2PieceError) as caught:

@@ -119,6 +119,7 @@ __all__ = [
     "HIDDEN_FILE_KEYS",
     "DRAWINGS_DIR",
     "MARKER_FILE",
+    "SAVE_RETRY_SECONDS",
     "BUILD_SETTINGS_FILE",
     "ServerConfig",
     "PieceRequest",
@@ -159,6 +160,11 @@ MARKER_FILE = ".sketch2piece"
 """An empty file the server puts into a piece's folder the moment it creates
 the folder - before any drawing is saved there.  It is how the server
 recognises its own unfinished folders after a crash (rule S14)."""
+
+SAVE_RETRY_SECONDS = 3.0
+"""How long the server keeps trying to save one of its own small files (a
+piece's record, its settings) when another program is holding that file for
+a moment - see rule S21."""
 
 BUILD_SETTINGS_FILE = "build_settings.json"
 """Private to the server: what the piece was first asked for.  Never handed
@@ -676,6 +682,15 @@ class PieceServerModule(Protocol):
                 folder and a drawing sent with the failed request are
                 removed, and an item's previous drawing is still the one
                 kept.
+                A FILE HELD FOR A MOMENT IS NOT A FAILURE.  On Windows an
+                antivirus program or the search index often opens a file the
+                instant it has been written, and for that instant it cannot
+                be replaced.  When the server cannot save a piece's record or
+                another small file of its own because another program holds
+                it, it tries again for up to SAVE_RETRY_SECONDS before giving
+                up: a file that is released within one second never fails a
+                request.  This holds wherever the server saves a record - a
+                new piece, an item change, a build that finished.
             S22 NO GAP.  While a change is being rebuilt the piece answers
                 exactly as before it: status DONE, the old revision, the old
                 files.  When the rebuild succeeds, the document and the files

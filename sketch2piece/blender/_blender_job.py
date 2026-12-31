@@ -24,8 +24,11 @@ What it does, in order
     4. builds one object named job["name"]: smooth-shaded, the colours stored
        as the colour attribute "Col".  With a texture: a UV map "UVMap", the
        picture loaded and PACKED into the .blend, and an Image Texture node
-       wired into the material's Base Color.  Without one: the colour
-       attribute is wired into Base Color
+       wired into the material's Base Color.  Once packed, the path Blender
+       remembers for the picture is replaced by the bare name
+       "//<name>_texture.png", so that the .blend does not carry the path of
+       the temporary folder.  Without a texture: the colour attribute is
+       wired into Base Color
     5. sets the scene to millimetres, adds a camera that frames the piece
        from the front, slightly right and above, two sun lights and a light
        grey surrounding
@@ -403,19 +406,10 @@ def is_packed(image):
     return answer
 
 
-def load_texture(bpy, path, name):
-    """Load the texture picture and pack it INTO the .blend, so that the
-    .blend needs no other file.  Returns the image."""
-    if not has_content(path):
-        raise RuntimeError("the texture picture is missing: %s" % path)
-    image = bpy.data.images.load(path)
-    if int(image.size[0]) <= 0 or int(image.size[1]) <= 0:
-        raise RuntimeError("Blender could not read the texture picture %s" % path)
-    try:
-        image.colorspace_settings.name = "sRGB"
-    except Exception as error:
-        warn("could not mark the texture picture as sRGB", error)
-
+def pack_picture(bpy, image):
+    """Put the picture's file INTO the .blend.  Raises RuntimeError when
+    Blender can be seen not to have done it; prints a warning when this
+    Blender offers no way to tell."""
     try:
         image.pack()
     except Exception as error:
@@ -427,10 +421,114 @@ def load_texture(bpy, path, name):
     if packed is None:
         say("warning: could not confirm that the texture picture was packed into the file")
 
+
+def can_show(image):
+    """True when Blender can produce the picture from what it holds now.
+
+    Blender's copy in memory is dropped first, so the answer is about what
+    the saved file will be able to show, not about what is still in memory.
+    """
+    try:
+        image.buffers_free()
+    except Exception:
+        pass
+    try:
+        return int(image.size[0]) > 0 and int(image.size[1]) > 0
+    except Exception:
+        return False
+
+
+def stored_paths(image):
+    """The file paths Blender keeps with a picture: the picture's own and
+    one for every packed copy.  What cannot be read is left out."""
+    paths = []
+    try:
+        paths.append(str(image.filepath))
+    except Exception:
+        pass
+    try:
+        for entry in image.packed_files:
+            paths.append(str(entry.filepath))
+    except Exception:
+        pass
+    return paths
+
+
+def set_stored_paths(image, path):
+    """Write ``path`` everywhere Blender keeps a file path with a picture.
+    Returns the problems met (an empty list when all went well)."""
+    problems = []
+    try:
+        # "raw": only the remembered path changes; Blender does not go and
+        # read the picture again from that place
+        image.filepath_raw = path
+    except Exception as error:
+        problems.append(error)
+    try:
+        for entry in image.packed_files:
+            entry.filepath = path
+    except Exception as error:
+        problems.append(error)
+    return problems
+
+
+def forget_source_path(bpy, image, name, source_path):
+    """Replace the path Blender remembers for the packed picture by the bare
+    name "//<name>_texture.png" ("//" is Blender's way of writing "next to
+    the .blend"), so that the saved .blend does not carry the path of the
+    temporary folder the picture was read from.
+
+    This is a nice-to-have: when Blender refuses, a warning is printed and
+    the job carries on with the old path.  Should replacing the path cost
+    the picture itself (no longer packed, or no longer showable), the old
+    path is put back and the picture packed again - a .blend without its
+    picture would be worse than one that remembers a folder name.  Only when
+    that repair fails too does this raise (from ``pack_picture``).
+
+    Returns True when the temporary folder's path is gone from the picture.
+    """
+    wanted = "//" + name + "_texture.png"
+    shown_before = can_show(image)
+    if not shown_before:
+        say("warning: could not confirm that Blender can show the texture picture from the packed copy")
+
+    problems = set_stored_paths(image, wanted)
+    if is_packed(image) is False or (shown_before and not can_show(image)):
+        say("warning: replacing the texture picture's path made Blender drop the picture; putting the old path back")
+        set_stored_paths(image, source_path)
+        pack_picture(bpy, image)
+        return False
+
+    left = [path for path in stored_paths(image) if path != wanted]
+    if problems:
+        warn("could not replace the texture picture's path; the .blend may still mention the temporary folder", problems[0])
+        return False
+    if left:
+        say("warning: Blender kept the texture picture's old path; the .blend may still mention the temporary folder")
+        return False
+    return True
+
+
+def load_texture(bpy, path, name):
+    """Load the texture picture, pack it INTO the .blend (so that the .blend
+    needs no other file) and make the .blend forget the temporary folder the
+    picture came from.  Returns the image."""
+    if not has_content(path):
+        raise RuntimeError("the texture picture is missing: %s" % path)
+    image = bpy.data.images.load(path)
+    if int(image.size[0]) <= 0 or int(image.size[1]) <= 0:
+        raise RuntimeError("Blender could not read the texture picture %s" % path)
+    try:
+        image.colorspace_settings.name = "sRGB"
+    except Exception as error:
+        warn("could not mark the texture picture as sRGB", error)
+
+    pack_picture(bpy, image)
     try:
         image.name = name + "_texture"
     except Exception:
         pass
+    forget_source_path(bpy, image, name, path)  # only after packing: the file is needed until then
     return image
 
 

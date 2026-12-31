@@ -89,8 +89,10 @@ def finish(
           ``mesh.texture``; the job's ``"texture"`` entry is its path and the
           model file also holds ``corner_uvs`` (with ``v`` counted up from
           the bottom, as Blender wants it).  Blender packs the picture into
-          the ``.blend``.  Without a texture ``"texture"`` is null and the
-          colours per point are used instead.
+          the ``.blend`` and is then told to remember it under the bare name
+          ``//<basename>_texture.png``, so that the ``.blend`` does not carry
+          the temporary folder's path.  Without a texture ``"texture"`` is
+          null and the colours per point are used instead.
         * Files from an earlier run with the same names are removed before
           Blender starts, so an old file is never mistaken for a new one.
           Nothing else in the folder is touched.

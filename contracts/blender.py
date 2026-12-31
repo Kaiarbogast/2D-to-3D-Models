@@ -66,6 +66,8 @@ from .mesh import Mesh
 
 __all__ = [
     "BLENDER_ENV_VAR",
+    "TEMP_PREFIX",
+    "STALE_TEMP_HOURS",
     "BLEND_KEY",
     "RENDER_KEY",
     "BlenderOptions",
@@ -79,6 +81,13 @@ __all__ = [
 
 BLENDER_ENV_VAR = "SKETCH2PIECE_BLENDER"
 """Environment variable that may hold the full path of the Blender program."""
+
+TEMP_PREFIX = "sketch2piece_blender_"
+"""Every temporary folder this module makes has a name starting with this."""
+
+STALE_TEMP_HOURS = 2
+"""A temporary folder of this module older than this many hours cannot belong
+to a running job (no job may run that long) and is a leftover (rule F6)."""
 
 BLEND_KEY = "blend"
 RENDER_KEY = "render"
@@ -195,6 +204,18 @@ class BlenderBridge(Protocol):
                 in the job), so the file does not carry the temporary
                 folder's path, which holds the computer's account name.  Like
                 F4 this can only be confirmed in a real Blender.
+            F6  NO LEFTOVERS PILE UP.  A job whose process is killed outright
+                cannot remove its temporary folder, and on a server that runs
+                for weeks such folders would add up.  So every call that is
+                about to start Blender first removes the leftovers: folders
+                directly inside the system's temporary directory whose names
+                start with TEMP_PREFIX and that were last changed more than
+                STALE_TEMP_HOURS hours ago.  A leftover that cannot be
+                removed is left where it is, without an error and without a
+                word in the result.  Nothing else in the temporary directory
+                is touched - no younger folder, no folder with another name,
+                no file - and a call that does not start Blender (F3)
+                removes nothing.
 
         Errors
             BlenderInputError     mesh is not a Mesh; out_dir is not a str or

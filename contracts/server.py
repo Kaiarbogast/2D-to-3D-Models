@@ -82,9 +82,15 @@ WHAT IS KEPT WHERE (one folder per piece)
     <data_dir>/<id>/drawings/item-<item id> one drawing per item
     <data_dir>/<id>/base_recipe.json        the piece's own recipe, reused
                                             whenever its items change
-    The drawings are the players' own pictures.  They are kept only so that a
-    piece can be rebuilt, no address hands them out, and they are deleted
-    together with the piece.
+    <data_dir>/<id>/build_settings.json     what the piece was first asked for
+                                            (description, name, formats ...),
+                                            so it can be rebuilt after a
+                                            restart
+    <data_dir>/<id>/.sketch2piece           an empty marker: "this folder was
+                                            made by the server" (rule S14)
+    The drawings are the players' own pictures and the settings hold the
+    player's own words.  They are kept only so that a piece can be rebuilt,
+    no address hands them out, and they are deleted together with the piece.
 """
 
 from __future__ import annotations
@@ -112,6 +118,8 @@ __all__ = [
     "PIECE_DOCUMENT_FILE",
     "HIDDEN_FILE_KEYS",
     "DRAWINGS_DIR",
+    "MARKER_FILE",
+    "BUILD_SETTINGS_FILE",
     "ServerConfig",
     "PieceRequest",
     "ItemRequest",
@@ -146,6 +154,15 @@ HIDDEN_FILE_KEYS = ("report",)
 """Files of a build that are NOT handed out: ``report.json`` holds the
 server's own folder names.  Everything in it that a caller needs is in the
 PieceDocument instead."""
+
+MARKER_FILE = ".sketch2piece"
+"""An empty file the server puts into a piece's folder the moment it creates
+the folder - before any drawing is saved there.  It is how the server
+recognises its own unfinished folders after a crash (rule S14)."""
+
+BUILD_SETTINGS_FILE = "build_settings.json"
+"""Private to the server: what the piece was first asked for.  Never handed
+out."""
 
 DRAWINGS_DIR = "drawings"
 """Folder inside a piece's folder where the uploaded drawings are kept.
@@ -556,10 +573,20 @@ class PieceServerModule(Protocol):
                 with status DONE or FAILED is known again, with its items and
                 revision; its items can be changed again as long as its
                 folder still holds its drawings and base recipe (otherwise
-                S23).  Anything else in ``data_dir`` is ignored and left
-                untouched.  A piece that was QUEUED or RUNNING when the server
+                S23).  A piece that was QUEUED or RUNNING when the server
                 stopped is not brought back, and a change that was being
                 rebuilt is forgotten (the piece is as it was before it).
+                NO DRAWING OUTLIVES ITS PIECE: the server puts the empty
+                marker file MARKER_FILE into every piece folder the moment it
+                creates it - before the drawing is saved there - and the
+                marker stays for the folder's life.  A folder directly inside
+                ``data_dir`` whose name is a piece id, that holds the marker
+                MARKER_FILE and has no valid ``piece.json`` with status DONE
+                or FAILED - a piece that was still being made when the server
+                was stopped or killed - is REMOVED on start with everything
+                in it, its drawing included.  Anything else in ``data_dir``
+                (a folder without the marker, a folder whose name is not a
+                piece id, a file) is ignored and left untouched.
             S15 THE PAGE.  ``GET /`` answers 200 with one self-contained HTML
                 page (``text/html``) from which a person can pick a sketch,
                 type a description, send it and see and download the result

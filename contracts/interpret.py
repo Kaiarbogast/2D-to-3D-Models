@@ -566,6 +566,24 @@ class Interpreter(Protocol):
                 and ``questions`` - for a custom backend, with the picture and
                 FULL.  The reply is read by ``parse_response`` in the same way
                 whichever question was asked.
+            I11 A WORD THAT COULD NOT BE FOLLOWED IS REPORTED.  When the
+                description contains one of the PAWN_WORDS but the drawing
+                cannot be spun (B9), ``warnings`` says so in a plain sentence
+                that contains the word "spun" - whether or not a model was
+                asked - so that someone who typed "pawn" and got a figure
+                knows why.  (When a model's reply also said "pawn", R9 has
+                already said it: one such warning is enough.)
+            I12 AN EXPLICIT STAND COMES FIRST.  When the description contains
+                one of NO_BASE_PHRASES, SQUARE_BASE_PHRASES or
+                DISC_BASE_PHRASES, the recipe's ``base`` is the one the
+                built-in rules take from it (B5), whatever a model answered.
+                A model's different ``base`` is not used and is not listed in
+                ``used_fields``, and a warning says that the description's
+                own words were kept.  A model that gave the same ``base``
+                changes nothing and earns no warning.  (Asked the short
+                question, a small model has to answer something for the
+                stand and usually gives the everyday one; "no base" typed by
+                the player must not be lost that way.)
 
         Errors
             InterpretInputError    description not a str, analysis not a

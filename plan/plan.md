@@ -181,6 +181,16 @@ them 1.5 to 4.5 out of 5.
 | Nothing drawn is lost: a feature too thin for the building grid is built as thin as the grid allows instead of being left out | Whiskers, hairs and dots were vanishing; the stated height and the drawing's real height disagreed |
 | The building grid goes by the drawing's longer side, not its height alone | A single drawn line became a model of two million triangles and took half a minute |
 | The client passes the server's error wording on unchanged (the password is still blotted out) | The calling game should see what the server actually said |
+
+### Revision 3.1 (2026-12-31) — rulings and gaps found while building revision 3
+| Change | Why |
+|---|---|
+| The kept picture is never smaller than the player drew it | Two sentences of the rule disagreed; a drawing could lose a tenth of its sharpness |
+| An item is kept wherever it is placed, also wholly beside or above the piece's picture | A sword held out beside a piece whose drawing fills its picture vanished |
+| The server marks every piece folder as its own and, when it starts, removes folders of pieces that were never finished | A piece being made when the server was killed left its folder - with the player's drawing - on disk for good |
+| The Blender hand-off clears its own temporary folders older than two hours before each job | A job killed outright cannot tidy up after itself |
+| A warning when the word "pawn" could not be followed; an explicit "no base" / "square base" in the description beats a model's answer | Someone who typed it should know why, and a weak model must not overrule the player's own words |
+| `prompt --questions basic`; one rule for an item's default name on the command line and in the client | The short question could not be written out by hand; the two default names differed for awkward file names |
 | Items: new `items` module, stacked drawings in `sketch`, outfit in `pipeline`, three item requests in `server` and `client` | User wants to add, remove and modify armour, weapons and other items during the game |
 | The server keeps the uploaded drawings with the piece (privately) | A piece can only be rebuilt with different items from its drawings |
 

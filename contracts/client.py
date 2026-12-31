@@ -343,9 +343,10 @@ class PieceClient(Protocol):
             drawing    the item's picture: a file's path, or its bytes
             item_id    the item's name within the piece; None = the drawing's
                        file name without ending, with every character that is
-                       not a letter, digit, '-' or '_' replaced by '_' and
-                       cut to 40 characters ("item" for bytes or when nothing
-                       usable is left)
+                       not a letter, digit, '-' or '_' replaced by '_', any
+                       '_' and '-' at the start dropped, and cut to 40
+                       characters ("item" for bytes or when nothing usable is
+                       left)
             placement  how it is worn: "front" (the server's default),
                        "beside", "behind", "painted" or "erase"
             x, y       where the centre of the drawing goes on the piece's

@@ -62,6 +62,7 @@ THE COMMAND LINE (``main``)
                         [--blender auto|off|require] [--blender-path FILE]
     sketch2piece prompt --sketch FILE [--desc TEXT | --desc-file FILE]
                         [--out DIR] [--name NAME] [--work-size N]
+                        [--questions full|basic]
     sketch2piece check  [--blender-path FILE]
 
     * ``--name`` defaults to the sketch's file name without extension, with
@@ -75,14 +76,19 @@ THE COMMAND LINE (``main``)
     * ``--questions basic`` asks the model only three multiple-choice
       questions (style, thickness, base) - fast, and reliable with a very
       small model.  ``full`` (the default) asks about every part as well.
+      The ``prompt`` command takes it too, so that the short question can be
+      written out and put to a model by hand.
     * ``--item SPEC`` puts an item on the piece; it can be given several
       times, a later item lying on top of an earlier one.  SPEC is the item's
       picture file, optionally followed by settings separated by commas::
 
           --item sword.png,placement=beside,x=0.85,y=0.45,scale=0.5,rotate=30
 
-      Settings: ``id`` (default: the file name without ending, cleaned like
-      ``--name`` and cut to 40 characters), ``placement`` (front | beside | behind | painted | erase),
+      Settings: ``id`` (default: the file name without ending, with every
+      character that is not a letter, digit, '-' or '_' replaced by '_', any
+      '_' and '-' at the start dropped, and cut to 40 characters; "item" if
+      nothing usable is left - the same rule as the client's),
+      ``placement`` (front | beside | behind | painted | erase),
       ``x``, ``y``, ``scale``, ``rotate``, ``flip`` (true | false),
       ``thickness`` (flat | thin | normal | round), ``hidden`` (true | false)
       - see contracts/items.py.  A picture whose file name contains a comma

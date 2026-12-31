@@ -373,7 +373,11 @@ class Interpreter(Protocol):
                 values of the matching recipe enums.  ``parts`` is an array of
                 objects with properties name, regions (array of integers),
                 build, thickness, layer - their enums again exactly the recipe
-                enums.
+                enums, except that ``build`` leaves out "skip": a model is
+                not offered the choice of leaving out something the player
+                drew (R11), and neither ``system`` nor the instructions in
+                ``user`` mention it (the word "skip" appears in the prompt
+                only if the description or a region line contains it).
             P4  ``image_png`` is PNG data (longer side at most 512 px) when
                 ``include_image`` is True, otherwise None.
             P5  Same inputs give the identical bundle.
@@ -454,7 +458,8 @@ class Interpreter(Protocol):
                 first Markdown code fence (``` or ```json) whose content
                 parses as a JSON object, or failing that the first balanced
                 ``{ ... }`` in the text that parses as a JSON object.  If
-                there is none: baseline, with a warning.
+                there is none: R10 is tried, and failing that the baseline is
+                returned with a warning.
             R3  TOLERANCES while parsing: a trailing comma before ``}`` or
                 ``]``; Python-style ``True`` / ``False`` / ``None``.
             R4  FIELD BY FIELD.  Keys are matched ignoring case.  For each of
@@ -500,6 +505,35 @@ class Interpreter(Protocol):
                 baseline's style stays, ``style`` is not listed in
                 ``used_fields``, and a warning says that the drawing is not
                 symmetric enough to be spun.
+            R10 A CUT-OFF ANSWER IS STILL AN ANSWER (revision 3.1).  Small
+                models often stop in the middle of their reply.  When R2
+                finds no complete JSON object, but the text (think blocks
+                removed) holds a ``{`` that is never closed, then - counted
+                from the first such ``{``, reading strings as strings - what
+                the model had finished is used:
+                  * a member of that top object counts when its value was
+                    finished before the cut: a string with its closing quote,
+                    a list or object with its closing bracket, or any value
+                    that is followed by a comma;
+                  * an unfinished ``parts`` list counts when at least one of
+                    its items was finished (closed with ``}``) before the
+                    cut; it is read as the list of those finished items;
+                  * everything else is dropped.
+                The members that count are read by R3-R9 and R11 exactly as
+                if the reply had been a JSON object holding just them (same
+                recipe, same ``used_fields``, same warnings), and ONE more
+                warning, containing the words "cut off", says that the
+                model's answer was cut off and only what it had finished was
+                used.  When no member counts: the baseline with the R2
+                warning, as before.  (Texts with several unclosed ``{`` are
+                read as well as can be; only R1 is promised for them.)
+            R11 THE MODEL CANNOT LEAVE OUT WHAT THE PLAYER DREW (revision
+                3.1).  A part item whose build is SKIP - the word itself or
+                one of its synonyms - is read as PAINT, and a warning says
+                that the model wanted to leave something out and that it
+                stays on the piece as colour.  (SKIP remains a valid recipe
+                value for a person who edits recipe.json by hand; only a
+                model's reply cannot choose it.)
 
         Errors
             InterpretInputError  text or description is not a str, or analysis

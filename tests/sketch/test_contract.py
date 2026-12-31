@@ -39,6 +39,17 @@ outline still is.  The tests of A9 follow those of A8; ``check_guarantees`` now
 holds every region - the paper-coloured ones too - to the box of its own
 picture.
 
+And rule A10 - the piece keeps its regions: an item must not change how the
+piece itself is read.  While a stack fits the limit of A8, every region of the
+piece that no extra covers or rubs is in the stack with exactly the same
+pixels, colour and kind as on its own, and when there are more regions than
+MAX_REGIONS it is the items that give some up.  With it came two points of A9:
+a rubber is read like any other picture (a closed ring rubs out the whole
+disc, on white paper and on a see-through sheet alike) and a stack carries no
+warning sentence twice.  These tests follow those of A9; ``check_guarantees``
+holds the regions of the base of a stack to G5 and G7 in the form A10 gives
+them.
+
 Test names carry the rule they check (``test_G4_...``, ``test_A3_...``).
 """
 
@@ -4406,7 +4417,7 @@ def item_around(kit, base, spot: str):
 @pytest.mark.parametrize("work_size", [128, 256])
 @pytest.mark.parametrize("spot", AROUND)
 @pytest.mark.parametrize("name", sorted(DETAILED))
-def test_A8_A4_the_regions_of_the_piece_keep_their_kinds_and_shares(kit, name, spot, work_size, coarser_words):
+def test_A8_A4_A10_the_regions_of_the_piece_keep_their_kinds_and_shares(kit, name, spot, work_size, coarser_words):
     options = SketchOptions(work_size=work_size)
     base = DETAILED[name](kit)
     alone = analyze(base, options)
@@ -4420,6 +4431,9 @@ def test_A8_A4_the_regions_of_the_piece_keep_their_kinds_and_shares(kit, name, s
     compared = assert_regions_kept(kit, alone, result, base_box, there)
     if spot != "behind":
         assert compared == len(alone.regions)  # the item is a tenth of the drawing away: it comes near nothing
+    # A10: and more than their kinds and shares - no item here covers anything of the piece, so every
+    # one of its regions is in the stack pixel for pixel as on its own (see the tests of A10 below)
+    assert kit.check_piece_kept(alone, result, base_box, [] if layer.under else [there], options) == len(alone.regions)
     # the picture of the piece is as fine as on its own
     assert result.picture_scale == alone.picture_scale
 
@@ -4842,6 +4856,422 @@ def test_A9_the_opening_warning_appears_only_when_a_picture_on_its_own_gives_it(
         )
         told[name] = on_its_own
     assert sum(told.values()) == 3 and len(told) == 12, told  # the test's own cases: three with an opening of their own
+
+
+# ---- revision 3.1, rule A10: the piece keeps its regions ------------------------------------------------
+# An item must not change how the piece itself is read: a cape behind a piece
+# must not make the piece's eyes disappear or turn a solid shape into an
+# outline.  While the stack fits the limit of A8 at the piece's own resolution,
+# every region of the piece read alone of which no pixel is covered or rubbed
+# out is in the stack with exactly the same pixels (moved by the raster's
+# offset), the same colour and the same kind - its smallest size (G5) and its
+# kind (G7) are judged within the piece alone.
+#
+# ``kit.check_piece_kept`` holds a stack against the piece read alone.  Which
+# regions an item on top or a rubber may touch is worked out from where the
+# test puts it, with two working pixels to spare; those regions are left to A4.
+PIECES = {**DETAILED, "small_parts": lambda kit: kit.small_parts_piece()[0]}  # (body, arm, eye and button)
+WORN_HOW = ("a_large_cape_behind", "a_bar_behind", "beside", "above", "below", "on_it", "rubbed")
+_READ_ALONE: dict = {}
+
+
+def read_alone(kit, name: str, work_size: int):
+    """A piece of PIECES analysed on its own (worked out once per working size)."""
+    if (name, work_size) not in _READ_ALONE:
+        _READ_ALONE[(name, work_size)] = analyze(PIECES[name](kit), SketchOptions(work_size=work_size))
+    return _READ_ALONE[(name, work_size)]
+
+
+def worn(kit, base, how: str):
+    """What a crisp piece wears in the tests of A10: a large cape behind it
+    (larger than the piece, sticking out all round), a bar behind its middle,
+    a block beside, above or below it, a block on it, or a rubber on it.
+    Returns the layers, the box of the piece's drawing, the boxes of what the
+    extras draw and the boxes of what lies ABOVE the piece (canvas pixels)."""
+    if how == "a_large_cape_behind":
+        layer, there, base_box = kit.cape_behind(base)
+        return [layer], base_box, [there], []
+    if how in ("on_it", "rubbed"):
+        height, width = base.shape[:2]
+        left, top, right, bottom = base_box = kit.drawn_box(base)
+        half = round(0.06 * max(right - left, bottom - top))
+        x, y = (left + right) // 2, top + round(0.75 * (bottom - top))  # on its lower half
+        layer, there = block_at(kit, (x - half, y - half, x + half, y + half), kit.PURPLE, canvas=(width, height), erase=how == "rubbed")
+        return [layer], base_box, ([] if how == "rubbed" else [there]), [there]
+    layer, there, base_box = item_around(kit, base, "behind" if how == "a_bar_behind" else how)
+    return [layer], base_box, [there], ([] if layer.under else [there])
+
+
+# (the four detailed pieces with a bar behind them and a block beside, above and below them are held to
+# A10 where those stacks are already read: in the test of A8 and A4 above, at working sizes 128 and 256)
+A10_CASES = (
+    [("small_parts", how, 128) for how in WORN_HOW]
+    + [(name, how, 128) for name in sorted(DETAILED) for how in ("a_large_cape_behind", "on_it", "rubbed")]
+    + [(name, "a_large_cape_behind", 64) for name in sorted(PIECES)]
+    + [(name, "a_large_cape_behind", 256) for name in ("outlined_figure", "small_parts")]
+)
+
+
+@pytest.mark.parametrize("name, how, work_size", A10_CASES)
+def test_A10_the_piece_keeps_its_regions_whatever_it_wears(kit, name, how, work_size, coarser_words):
+    options = SketchOptions(work_size=work_size)
+    base = PIECES[name](kit)
+    alone = read_alone(kit, name, work_size)
+    assert len(alone.regions) >= 2
+    layers, base_box, boxes, above = worn(kit, base, how)
+    whole = kit.whole_box(base_box, *boxes)
+    assert kit.stack_fits(alone, base_box, whole, options) is True, "the test's own arithmetic: this stack fits"
+    result = stack(kit, base, layers, options)
+    assert not said_coarser(kit, result, coarser_words), f"A8: the stack fits, yet: {result.warnings}"
+    held = kit.check_piece_kept(alone, result, base_box, above, options)
+    if how in ("on_it", "rubbed"):
+        # the block lies on the largest part of the piece and takes a corner of it at most:
+        # that part is left to A4 - it keeps a successor - and every other region is held
+        assert 1 <= held < len(alone.regions), f"the test's own arithmetic: {held} of {len(alone.regions)} regions are clear of the block"
+        assert None not in result.base_ids, f"A4: a region of the piece lost its successor: {result.base_ids}"
+    else:
+        assert held == len(alone.regions)
+        assert of_layer(result, 1), "the item is not in the result"
+
+
+@pytest.mark.parametrize("work_size, mark", [(64, 8), (128, 6), (256, 5)])
+def test_A10_the_small_parts_of_a_piece_are_still_there_in_front_of_a_large_cape(kit, work_size, mark):
+    # The case that prompted the rule.  A slim piece with an eye and a button
+    # that are just large enough to be regions of the piece - and a LARGE cape
+    # behind it.  Counted against the whole stack (G5 before A10) eye and
+    # button are too small and would be merged away; and the slim body and the
+    # arm - coloured strokes that are solid shapes on their own - now have the
+    # cape along their whole edge, which in ONE drawing makes a stroke an
+    # outline (G7).  A10: the piece is read as on its own.
+    options = SketchOptions(work_size=work_size)
+    base, facts = kit.small_parts_piece(mark)
+    alone = analyze(base, options)
+    part_of = {name: alone.region(kit.label_at(alone, facts.box, spot)) for name, spot in facts.spots.items()}
+    assert len(alone.regions) == 4 and len({r.id for r in part_of.values()}) == 4, (
+        f"G5: body, arm, eye and button are four regions of the piece; found {[(r.id, r.color, r.area_px) for r in alone.regions]}"
+    )
+    cape, there, base_box = kit.cape_behind(base)
+    assert base_box == facts.box and all(there[k] < base_box[k] for k in (0, 1)) and all(there[k] > base_box[k] for k in (2, 3))
+    assert kit.stack_fits(alone, base_box, kit.whole_box(base_box, there), options) is True, "the test's own arithmetic: this stack fits"
+    result = stack(kit, base, [cape], options)
+    assert of_layer(result, 1) and result.regions[0].layer == 1, "the cape is the largest region of the stack (G3)"
+
+    alone_floor = max(4.0, options.min_region_fraction * alone.silhouette_area_px)
+    stack_floor = max(4.0, options.min_region_fraction * result.silhouette_area_px)
+    for name in ("eye", "button"):
+        old = part_of[name]
+        assert alone_floor <= old.area_px < stack_floor, (
+            f"the test's own arithmetic: the {name} has {old.area_px} px, G5 allows {alone_floor:.1f} for the piece "
+            f"alone and {stack_floor:.1f} counted against the whole stack"
+        )
+        assert old.kind is DETAIL
+        new_id = result.base_ids[old.id - 1]
+        assert new_id is not None, f"A10: the {name} of the piece ({old.area_px} px) disappeared when the cape was put behind it"
+        new = result.region(new_id)
+        assert (new.layer, new.kind, new.area_px) == (0, DETAIL, old.area_px), (
+            f"A10: on its own the {name} is a detail of {old.area_px} px; in front of the cape it is {new.kind.value}, {new.area_px} px"
+        )
+        assert kit.region_at(result, base_box, *facts.spots[name]).id == new_id
+    for name in ("body", "arm"):
+        old = part_of[name]
+        assert old.kind is FILL, f"G7: on its own the {name} is a solid shape, not {old.kind.value}"
+        new_id = result.base_ids[old.id - 1]
+        assert new_id is not None
+        new = result.region(new_id)
+        assert new.kind is FILL, (
+            f"A10 / G7: the {name} of the piece is a solid shape on its own and {new.kind.value} now that the cape lies along its edge"
+        )
+    assert kit.check_piece_kept(alone, result, base_box, options=options) == 4
+    # ids and their order are those of the stack (G3); base_ids says which is which
+    assert sorted(result.base_ids) == sorted(r.id for r in of_layer(result, 0)) and 1 not in result.base_ids
+
+
+def test_A10_a_coloured_stroke_is_not_made_an_outline_by_the_cape_behind_it(kit):
+    bar, cloth = (50, 94, 150, 106), (20, 40, 180, 160)  # an orange stroke of 100 x 12 and a large purple shape
+    # drawn in ONE picture, the stroke lies across a solid shape: an outline (G7) ...
+    one = kit.item_picture(cloth, kit.PURPLE)
+    kit.put_rect(one, bar[1], bar[0], bar[3], bar[2], kit.ORANGE)
+    as_one = analyze(one, BIG)
+    assert as_one.region(kit.label_at(as_one, cloth, (100, 100))).kind is OUTLINE, "G7: a coloured stroke across a shape"
+    # ... as the PIECE, with the shape as a cape behind it, it is the solid shape it is on its own
+    base = kit.item_picture(bar, kit.ORANGE)
+    for options in (MID, BIG):
+        alone = analyze(base, options)
+        assert [r.kind for r in alone.regions] == [FILL]
+        cape, there = block_at(kit, cloth, kit.PURPLE, under=True)
+        assert kit.stack_fits(alone, bar, kit.whole_box(bar, there), options) is True, "the test's own arithmetic: this stack fits"
+        result = stack(kit, base, [cape], options)
+        stroke = result.region(result.base_ids[0])
+        assert stroke.kind is FILL, f"A10 / G7: the piece, a solid shape on its own, is {stroke.kind.value} in front of its cape"
+        assert kit.check_piece_kept(alone, result, bar, options=options) == 1
+        assert [r.layer for r in result.regions] == [1, 0]
+
+
+def test_A10_the_fifteen_per_cent_of_G7_are_counted_within_the_piece_alone(kit):
+    # a patch inside the body that covers a fifth of the piece is a region in
+    # its own right (FILL: not under 15 % of the drawing).  Behind the piece a
+    # large cape: of the whole stack the patch is well under 15 % - in ONE
+    # drawing a detail.  A10: its kind is judged within the piece alone.
+    base = kit.body_picture()  # 80 x 120
+    kit.put_rect(base, 60, 80, 108, 120, kit.SKY)  # 40 x 48: 20 % of the piece, inside the body
+    kit.put_rect(base, 130, 94, 142, 106, kit.YELLOW)  # 12 x 12: 1.5 %, a button
+    for options in (MID, BIG):
+        alone = analyze(base, options)
+        patch = alone.region(kit.label_at(alone, kit.BODY_BOX, (100, 84)))
+        button = alone.region(kit.label_at(alone, kit.BODY_BOX, (100, 136)))
+        assert len(alone.regions) == 3 and patch.id != button.id
+        assert patch.inside is not None and 0.17 < patch.area_px / alone.silhouette_area_px < 0.23
+        assert (patch.kind, button.kind) == (FILL, DETAIL), "G7 for the piece alone"
+        cape, there, base_box = kit.cape_behind(base, grow=0.25)
+        assert kit.stack_fits(alone, base_box, kit.whole_box(base_box, there), options) is True, "the test's own arithmetic: this stack fits"
+        result = stack(kit, base, [cape], options)
+        new_patch, new_button = (result.region(result.base_ids[r.id - 1]) for r in (patch, button))
+        assert new_patch.area_px < 0.12 * result.silhouette_area_px, "the test's own arithmetic: of the stack the patch is under 15 %"
+        assert new_patch.kind is FILL, f"A10 / G7: the patch covers a fifth of the piece, yet in front of the cape it is {new_patch.kind.value}"
+        assert new_button.kind is DETAIL
+        assert kit.check_piece_kept(alone, result, base_box, options=options) == 3
+
+
+CROWDS = {
+    # dots on the piece (columns, rows), dots on the item, where the item goes.  A block with its dots
+    # is 1 + columns x rows regions; together piece and item always have more than MAX_REGIONS
+    "many_on_the_piece_and_many_on_the_item_beside_it": ((4, 5), (4, 5), "beside"),
+    "a_crowded_piece_and_a_few_on_the_item": ((5, 6), (2, 3), "beside"),
+    "many_on_the_piece_and_many_on_the_cape_behind_it": ((4, 5), (3, 6), "behind"),
+    "a_crowded_piece_in_front_of_a_dotted_cape": ((5, 6), (3, 6), "behind"),
+}
+CROWD_PIECE, CROWD_ITEM, CROWD_CAPE = (20, 30, 100, 170), (110, 30, 190, 170), (4, 10, 196, 190)
+
+
+@pytest.mark.parametrize("case", sorted(CROWDS))
+def test_A10_G6_regions_of_items_are_given_up_before_regions_of_the_piece(kit, case):
+    piece_dots, item_dots, where = CROWDS[case]
+    base = kit.dotted_block(CROWD_PIECE, *piece_dots)
+    alone = analyze(base, BIG)
+    assert len(alone.regions) == 1 + piece_dots[0] * piece_dots[1] <= MAX_REGIONS, f"the test's own piece: {len(alone.regions)} regions"
+    if where == "beside":
+        page = kit.dotted_block(CROWD_ITEM, *item_dots, color=kit.RED, dot_color=kit.SKY)
+        layer, there, above = SketchLayer(source=page), CROWD_ITEM, [CROWD_ITEM]
+    else:  # a cape behind the piece and larger than it, with its dots where they show: to the right of the piece
+        left, top, right, bottom = CROWD_CAPE
+        page = kit.dotted_block((104, top, right, bottom), *item_dots, dot=14, color=kit.RED, dot_color=kit.SKY)
+        kit.put_rect(page, top, left, bottom, 104, kit.RED)
+        layer, there, above = SketchLayer(source=page, under=True), CROWD_CAPE, []
+    on_its_own = analyze(page, BIG)
+    assert len(on_its_own.regions) == 1 + item_dots[0] * item_dots[1], f"the test's own item: {len(on_its_own.regions)} regions"
+    assert len(alone.regions) + len(on_its_own.regions) > MAX_REGIONS
+    assert kit.stack_fits(alone, CROWD_PIECE, kit.whole_box(CROWD_PIECE, there), BIG) is True, "the test's own arithmetic: this stack fits"
+
+    result = stack(kit, base, [layer])
+    assert len(result.regions) <= MAX_REGIONS  # G6
+    kept = len(of_layer(result, 0))
+    assert kept == len(alone.regions), (
+        f"A10 / G6: the piece has {len(alone.regions)} regions on its own and {kept} in the stack, "
+        f"while the item kept {len(of_layer(result, 1))}"
+    )
+    assert kit.check_piece_kept(alone, result, CROWD_PIECE, above, BIG) == len(alone.regions)
+    assert of_layer(result, 1), "the item gave up ALL its regions although there is room for some"
+    assert kit.layer_at(result, CROWD_PIECE, there[2] - 3, there[3] - 3) == 1, "the item is not shown where it lies"
+
+
+# ---- A9: a rubber is read like any other picture ------------------------------------------------------
+# "It rubs wherever its picture has drawing, and that includes the paper its own
+# outline encloses - on white paper and on a see-through sheet alike."  So a
+# rubber that is a closed ring takes out the whole disc: the stroke and what
+# the stroke encloses.
+RINGS = {
+    # the middle of a ring 60 canvas pixels across, stroke 6, on the standard body (columns 60..140, rows 40..160)
+    "in_the_middle_of_the_piece": (100, 100),
+    "across_the_edge_of_the_piece": (134, 100),
+    "across_a_corner_of_the_piece": (130, 150),
+}
+SHEETS = {
+    "on_white_paper": None,
+    "on_a_see_through_sheet": (0, 0, 0),
+    "on_a_see_through_sheet_with_white_under_it": (255, 255, 255),
+}
+RING_OUTER, RING_LINE = 30, 6
+
+
+def ring_page(kit, centre, gap: int = 0) -> np.ndarray:
+    """A black ring on a white 200 x 200 page, RING_OUTER in radius with a
+    stroke of RING_LINE, with an opening ``gap`` pixels wide in its right side."""
+    page = kit.canvas(200, 200)
+    kit.put_disc(page, centre[1], centre[0], RING_OUTER, kit.BLACK)
+    kit.put_disc(page, centre[1], centre[0], RING_OUTER - RING_LINE, kit.WHITE)
+    if gap:
+        kit.put_rect(page, centre[1] - gap // 2, centre[0], centre[1] - gap // 2 + gap, 200, kit.WHITE)
+    return page
+
+
+def on_sheet(kit, page, sheet: str):
+    return page if SHEETS[sheet] is None else kit.see_through(page, behind=SHEETS[sheet])
+
+
+def disc_of(centre) -> np.ndarray:
+    rows, cols = np.ogrid[:200, :200]
+    return (rows - centre[1]) ** 2 + (cols - centre[0]) ** 2 <= RING_OUTER**2
+
+
+def assert_disc_rubbed_out(kit, result, centre) -> None:
+    """The whole disc of a ring rubber at ``centre`` is gone from the standard
+    body: the stroke, and the paper the stroke encloses."""
+    body = np.zeros((200, 200), dtype=bool)
+    body[40:160, 60:140] = True
+    spots = {"the middle of the ring": (0, 0), "a spot inside the ring": (12, -9), "a spot inside the ring, lower": (-10, 14)}
+    spots.update({"the stroke on the left": (-27, 0), "the stroke at the top": (0, -27), "the stroke at the bottom": (0, 27)})
+    checked = 0
+    for what, (dx, dy) in spots.items():
+        x, y = centre[0] + dx, centre[1] + dy
+        if not body[y - 3 : y + 4, x - 3 : x + 4].all():
+            continue  # this spot of the ring lies beside the piece: there was nothing to rub
+        checked += 1
+        assert kit.layer_at(result, kit.BODY_BOX, x, y) is None, (
+            f"A9: a rubber that is a closed ring rubs out the whole disc, yet {what} ({x}, {y}) is still part of the model"
+        )
+        assert kit.same_colour(kit.picture_at(result, kit.BODY_BOX, x, y), kit.WHITE), f"A5: {what} does not show the paper"
+    assert checked >= 3, "the test's own arithmetic"
+    assert kit.layer_at(result, kit.BODY_BOX, 70, 50) == 0  # the rest of the piece is still there
+    # a hole (background) - not a patch of paper colour, and nothing else left over
+    assert [(r.layer, kit.nearest(r.color)) for r in result.regions] == [(0, "green")], (
+        f"A9: after rubbing, the regions are {[(r.id, r.layer, r.color, r.area_px) for r in result.regions]}"
+    )
+    left = body & ~disc_of(centre)
+    least, most = kit.drawn_in_stack(result, kit.BODY_BOX, *kit.drawn_facts(left))
+    assert least <= result.silhouette_area_px <= most, (
+        f"A9: {int(left.sum())} canvas pixels of the body are left outside the disc - {least:.0f} to {most:.0f} working "
+        f"pixels - yet the stack has {result.silhouette_area_px} drawn pixels"
+    )
+
+
+@pytest.mark.parametrize("sheet", sorted(SHEETS))
+@pytest.mark.parametrize("case", sorted(RINGS))
+def test_A9_a_rubber_that_is_a_closed_ring_rubs_out_the_whole_disc(kit, case, sheet, opening_words):
+    centre = RINGS[case]
+    source = on_sheet(kit, ring_page(kit, centre), sheet)
+    for options in (MID, BIG):
+        result = stack(kit, kit.body_picture(), [SketchLayer(source=source, erase=True)], options)
+        assert_disc_rubbed_out(kit, result, centre)
+        assert of_layer(result, 1) == []  # A2: a rubber has no regions
+        assert not said_opening(kit, result, opening_words), result.warnings
+        kit.check_regions_in_their_boxes(result)
+
+
+@pytest.mark.parametrize("case", sorted(RINGS))
+def test_A9_a_ring_rubber_on_white_paper_and_on_a_see_through_sheet_give_the_same_result(kit, case):
+    # "alike": the same hole, whichever way the rubber's picture was saved.
+    # (Along the rim of the disc a pixel may fall on either side - how a
+    # half-covered pixel is counted is left free - so the two region maps may
+    # differ there, by no more pixels than the rim is long.)
+    centre = RINGS[case]
+    page = ring_page(kit, centre)
+    for options in (MID, BIG):
+        on_paper = stack(kit, kit.body_picture(), [SketchLayer(source=page, erase=True)], options)
+        rim = 2 * math.pi * RING_OUTER * kit.stack_scale(on_paper, kit.BODY_BOX)
+        for sheet in ("on_a_see_through_sheet", "on_a_see_through_sheet_with_white_under_it"):
+            on_film = stack(kit, kit.body_picture(), [SketchLayer(source=on_sheet(kit, page, sheet), erase=True)], options)
+            assert (on_film.width, on_film.height) == (on_paper.width, on_paper.height)
+            assert on_film.layer_boxes[0] == on_paper.layer_boxes[0] and on_film.base_ids == on_paper.base_ids
+            assert [(r.layer, r.kind) for r in on_film.regions] == [(r.layer, r.kind) for r in on_paper.regions]
+            differ = int((on_film.labels != on_paper.labels).sum())
+            assert differ <= rim, (
+                f"A9: the same ring rubber {sheet} and on white paper: the two region maps differ in {differ} pixels "
+                f"(the rim of the disc is {rim:.0f} pixels long)"
+            )
+            assert abs(on_film.silhouette_area_px - on_paper.silhouette_area_px) <= rim
+
+
+def test_A9_a_rubber_that_is_a_nearly_closed_ring_rubs_out_its_inside_too(kit):
+    # "the paper that picture itself encloses - G13 included": the inside of
+    # this ring is 48 canvas pixels across and its opening 5 wide - a tenth,
+    # which G13 encloses (up to a fifth) - so the rubber takes the inside as
+    # well.  Through the opening itself nothing was drawn: the body stays there.
+    centre = RINGS["in_the_middle_of_the_piece"]
+    nearly = ring_page(kit, centre, gap=5)
+    for options in (MID, BIG):
+        own = analyze(nearly, options)
+        assert kit.label_at(own, kit.drawn_box(nearly), centre) != 0, "G13: on its own the ring encloses its inside"
+        result = stack(kit, kit.body_picture(), [SketchLayer(source=nearly, erase=True)], options)
+        for what, (dx, dy) in {"the middle of the ring": (0, 0), "a spot inside the ring": (-10, 14), "the stroke on the left": (-27, 0)}.items():
+            assert kit.layer_at(result, kit.BODY_BOX, centre[0] + dx, centre[1] + dy) is None, (
+                f"A9 / G13: a rubber that is a nearly closed ring rubs out what it encloses, yet {what} is still part of the model"
+            )
+        assert [(r.layer, kit.nearest(r.color)) for r in result.regions] == [(0, "green")]
+        whole = stack(kit, kit.body_picture(), [SketchLayer(source=ring_page(kit, centre), erase=True)], options)
+        assert result.silhouette_area_px >= whole.silhouette_area_px - 2, "G13: no ink is added - the opening itself rubs nothing"
+
+
+# ---- A9: no warning sentence is repeated ----------------------------------------------------------------
+def test_A9_a_warning_that_several_pictures_give_is_carried_once(kit, opening_words):
+    assert opening_words, "G13: this module never says that an opening was treated as closed"
+    nearly, _ = kit.ring_with_gap(0.1)  # 160 across on its 200 x 200 page
+    box, _ = kit.box_with_gap(0.1)
+    body = kit.body_picture()
+    small = {"scale": 0.3}  # the ring 48 canvas pixels across
+    hole = block_at(kit, (90, 90, 110, 110), erase=True)[0]  # a plain rubber: it takes a spot out of the ring's inside
+    idle = block_at(kit, (150, 184, 180, 198), erase=True)[0]  # a plain rubber in a corner, where there is nothing to rub
+    stacks = {
+        "a nearly closed ring with a nearly closed ring on it": (nearly, [SketchLayer(source=nearly, **small)]),
+        "a nearly closed ring with a nearly closed ring beside it": (nearly, [SketchLayer(source=nearly, x=1.15, **small)]),
+        "a nearly closed ring with a nearly closed box behind it": (nearly, [SketchLayer(source=box, x=1.15, under=True, **small)]),
+        "the body between two nearly closed rings": (
+            body,
+            [SketchLayer(source=nearly, x=0.13, **small), SketchLayer(source=nearly, x=0.87, **small)],
+        ),
+        "a nearly closed ring with three more": (
+            nearly,
+            [SketchLayer(source=nearly, x=1.15, y=y, **small) for y in (0.2, 0.5)] + [SketchLayer(source=nearly, **small)],
+        ),
+        "a nearly closed ring and a plain rubber": (nearly, [hole]),
+        "a nearly closed ring and a rubber with nothing to rub": (nearly, [idle]),
+        "a nearly closed ring, a nearly closed item and a rubber": (nearly, [SketchLayer(source=nearly, x=1.15, **small), hole]),
+    }
+    options = SketchOptions(work_size=96)
+    own_words: dict = {}  # what each picture says about an opening when it is read on its own
+
+    def own(picture) -> list:
+        if id(picture) not in own_words:
+            own_words[id(picture)] = said_opening(kit, analyze(picture, options), opening_words)
+        return own_words[id(picture)]
+
+    for name, (base, extras) in stacks.items():
+        sentences = {text for picture in (base, *(extra.source for extra in extras)) for text in own(picture)}
+        assert sentences, "the test's own case: a picture with an opening that is treated as closed"
+        result = stack(kit, base, extras, options)
+        assert len(set(result.warnings)) == len(result.warnings), f"A9: {name}: a warning sentence is repeated: {list(result.warnings)}"
+        said = said_opening(kit, result, opening_words)
+        if len(sentences) == 1:  # every picture that gives the warning gives the same sentence: the stack carries it once
+            assert len(said) == 1, (
+                f"A9: {name}: the stack carries the warning about a closed opening {len(said)} times: {list(result.warnings)}"
+            )
+        else:
+            assert 1 <= len(said) <= len(sentences), f"A9: {name}: {list(result.warnings)}"
+
+
+WARNERS = {
+    # pictures that bring a warning of their own (see the tests of the warnings of ``analyze``), and the options that go with it
+    "colours_merged": (lambda kit: kit.stripes(), dict(work_size=64, max_colors=1)),
+    "a_very_small_picture": (lambda kit: kit.item_picture((1, 1, 6, 6), size=(7, 7)), dict(work_size=64)),
+    "a_nearly_closed_outline": (lambda kit: kit.box_with_gap(0.1)[0], dict(work_size=96)),
+}
+
+
+@pytest.mark.parametrize("case", sorted(WARNERS))
+def test_A9_no_warning_sentence_is_repeated_when_a_picture_is_stacked_on_itself(kit, case):
+    make, how = WARNERS[case]
+    picture, options = make(kit), SketchOptions(**how)
+    alone = analyze(picture, options)
+    assert alone.warnings, "the test's own case: a picture that brings a warning"
+    for extras in (
+        [SketchLayer(source=picture, scale=0.5, x=0.75)],
+        [SketchLayer(source=picture, scale=0.5, x=0.75, under=True), SketchLayer(source=picture, scale=0.4, x=0.3, y=0.3)],
+        [SketchLayer(source=picture, scale=0.3, erase=True)],
+    ):
+        result = stack(kit, picture, extras, options)
+        twice = sorted({text for text in result.warnings if result.warnings.count(text) > 1})
+        assert not twice, f"A9: a warning sentence is repeated in the stack: {twice}"
+        for text in alone.warnings:  # what the piece says on its own is said at most once
+            assert result.warnings.count(text) <= 1
 
 
 # ---- errors ------------------------------------------------------------------------------------------

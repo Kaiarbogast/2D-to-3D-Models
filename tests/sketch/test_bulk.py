@@ -34,6 +34,11 @@ does not.  The older tests of stacks no longer hold a stack to ``work_size``.
 Revision 3.1, rule A9, adds: made-up pieces with a made-up item on one of
 their four sides, piece and item together all but surrounding - or surrounding
 - the paper between them.  That paper stays paper.
+
+Revision 3.1, rule A10, adds: made-up pieces with small parts - an eye, a few
+buttons, an arm - wearing a large cape, a bar, an item or a rubber, in every
+form of source, JPEG included.  Every region of the piece that nothing covers
+or rubs is in the stack exactly as the piece has it on its own.
 """
 
 from __future__ import annotations
@@ -782,12 +787,15 @@ def test_bulk_pieces_keep_their_detail_while_they_wear_items(kit, tmp_path):
     one of its regions keeps its colour, its kind and its share (A4), the
     picture keeps its scale and nothing says the piece is read coarser.  When
     it does not fit, the raster is as large as the limit allows and a warning
-    says so."""
+    says so.
+
+    Rule A10: while it fits, every region of the piece is in the stack pixel
+    for pixel as on its own - none of these items covers the piece."""
     fake = make_fake("worn")
     coarser, nothing = stack_words(kit)
     work_sizes = [64, 96, 128, 160]
     forms = [form for form in ITEM_FORMS if form != "jpg_bytes"]  # (JPEG's soft edges are no flat blocks)
-    verdicts, shares, at_the_largest = Counter(), 0, Counter()
+    verdicts, shares, at_the_largest, pixel_for_pixel = Counter(), 0, Counter(), 0
     for index in range(66):
         picture, paper, base_box = made_up_piece(fake)
         canvas = (picture.shape[1], picture.shape[0])
@@ -825,6 +833,13 @@ def test_bulk_pieces_keep_their_detail_while_they_wear_items(kit, tmp_path):
         if fits is True:
             assert not [text for text in told if kit.plain_warning(text) in coarser], f"piece {index} ({spot}) fits, yet: {told}"
             shares += kit.check_regions_kept(alone, result, base_box, *boxes)  # nothing here covers the piece
+            above = [there for layer, there in zip(layers, boxes) if not layer.under]
+            try:
+                held = kit.check_piece_kept(alone, result, base_box, above, options)  # A10
+            except AssertionError as problem:
+                raise AssertionError(f"piece {index} ({spot}, work_size {work_size}): {problem}") from problem
+            assert held == len(alone.regions), f"the test's own arithmetic: piece {index} ({spot}): an item comes close to the piece"
+            pixel_for_pixel += held
             if alone.picture_scale is not None:
                 assert result.picture_scale == alone.picture_scale
         elif fits is False:
@@ -832,6 +847,7 @@ def test_bulk_pieces_keep_their_detail_while_they_wear_items(kit, tmp_path):
             assert limit - 6 <= max(result.width, result.height)
     assert verdicts[True] >= 30 and verdicts[False] >= 15, dict(verdicts)
     assert shares >= 100, f"only {shares} shares of regions were compared"
+    assert pixel_for_pixel >= 120, f"only {pixel_for_pixel} regions were compared pixel for pixel"
     assert sum(at_the_largest.values()) == 3 and at_the_largest[True] >= 1 and at_the_largest[False] >= 1, dict(at_the_largest)
 
 
@@ -918,6 +934,116 @@ def test_bulk_paper_between_made_up_pieces_and_their_items_stays_paper(kit, tmp_
             raise AssertionError(f"piece {index} ({scene.kind}, way out {gap}, work_size {options.work_size}): {problem}") from problem
         ways_out["none" if gap == 0 else "into the piece" if gap < 0 else "narrow"] += 1
     assert ways_out == {"none": 8, "into the piece": 8, "narrow": 32}, dict(ways_out)
+
+
+def made_up_piece_with_small_parts(fake: Faker):
+    """A crisp made-up piece on a page of made-up size and paper: a body, a
+    head, feet, an eye, two to five small buttons on the body and an arm held
+    out to one side - every part of its own made-up colour.  Returns the
+    picture, the paper colour, the box of everything drawn and the box of the
+    body (left, top, right, bottom)."""
+    width, height = fake.random_int(170, 280), fake.random_int(190, 300)
+    unit = min(width, height)
+    paper = fake.random_element(PAPERS)
+    inks: list = []
+    while len(inks) < 6:
+        colour = ink_far_from(fake, paper)
+        if all(distance(colour, other) > 90 for other in inks):
+            inks.append(colour)
+    page = np.full((height, width, 3), paper, dtype=np.uint8)
+    body_w, body_h = 2 * fake.random_int(unit // 8, unit // 6), 2 * fake.random_int(unit // 6, unit // 4)
+    head = 2 * (body_w // 4)
+    feet_w, feet_h = 2 * (body_w // 3), body_w // 3
+    arm_long, arm_thick = fake.random_int(unit // 8, unit // 5), fake.random_int(5, 9)
+    left = (width - body_w) // 2
+    top = head + fake.random_int(height // 12, height // 8)
+    middle = left + body_w // 2
+    page[top : top + body_h, left : left + body_w] = inks[0]
+    page[top - head : top, middle - head // 2 : middle + head // 2] = inks[1]
+    page[top + body_h : top + body_h + feet_h, middle - feet_w // 2 : middle + feet_w // 2] = inks[2]
+    eye = fake.random_int(5, 9)
+    page[top + 4 : top + 4 + eye, left + 4 : left + 4 + eye] = inks[3]
+    for k in range(fake.random_int(2, 5)):  # buttons down the middle of the body
+        size = fake.random_int(4, 8)
+        y = top + 16 + k * (body_h - 28) // 5
+        page[y : y + size, middle - size // 2 : middle - size // 2 + size] = inks[4]
+    arm_top = top + body_h // 3
+    to_the_right = fake.boolean()
+    if to_the_right:
+        page[arm_top : arm_top + arm_thick, left + body_w : left + body_w + arm_long] = inks[5]
+    else:
+        page[arm_top : arm_top + arm_thick, left - arm_long : left] = inks[5]
+    box = (left - (0 if to_the_right else arm_long), top - head, left + body_w + (arm_long if to_the_right else 0), top + body_h + feet_h)
+    return page, paper, box, (left, top, left + body_w, top + body_h)
+
+
+WORN_WITH_SMALL_PARTS = ["cape", "cape", "bar_behind", "right", "above", "below", "on_it", "rubber", "cape_and_rubber", "cape_and_on_it"]
+
+
+def test_bulk_made_up_pieces_keep_every_region_nothing_covers(kit, tmp_path):
+    """20 made-up pieces with small parts - an eye, buttons, an arm - each
+    wearing a large cape behind it (larger than the piece, sticking out all
+    round), a bar behind it, a block beside, above or below it, a block on it,
+    a rubber, or a cape with one of those; pieces and items as arrays,
+    cut-outs, bytes and files, the pieces as JPEG too; at working sizes from
+    64 to 128.
+
+    Rule A10: every one of these stacks fits the limit of A8, so the piece
+    keeps its own resolution - and every region the piece has on its own that
+    no item on top and no rubber reaches is in the stack with exactly the same
+    pixels, the same colour and the same kind.  Nothing of the piece is merged
+    away because the cape made the drawing larger, and nothing changes its
+    kind because the cape lies along its edge."""
+    fake = make_fake("small parts")
+    coarser, _nothing = stack_words(kit)
+    work_sizes = [64, 96, 128]
+    item_forms = [form for form in ITEM_FORMS if form != "jpg_bytes"]  # (JPEG's soft edges would blur where an item ends)
+    base_forms = ITEM_FORMS  # the piece is compared with itself, so any form will do
+    held_in_all, small_kept, behind = 0, 0, 0
+    for index in range(20):
+        picture, paper, base_box, body = made_up_piece_with_small_parts(fake)
+        canvas = (picture.shape[1], picture.shape[0])
+        options = SketchOptions(work_size=work_sizes[index % len(work_sizes)])
+        wears = WORN_WITH_SMALL_PARTS[index % len(WORN_WITH_SMALL_PARTS)]
+        layers, drawn, above = [], [], []
+        for one in wears.split("_and_"):
+            if one == "cape":
+                layer, there, _ = kit.cape_behind(picture, grow=fake.random_element([0.12, 0.18, 0.24]), color=ink_far_from(fake, (255, 255, 255)), paper=paper)
+            elif one == "bar_behind":
+                layer, there = worn_item(kit, fake, "behind", canvas, base_box)
+            elif one in ("on_it", "rubber"):  # a block on the lower half of the body, a third of its width
+                side = 2 * max(3, (body[2] - body[0]) // 6)
+                x, y = (body[0] + body[2]) // 2 - side // 2, body[3] - side - fake.random_int(2, 10)
+                layer, there = kit.block_at((x, y, x + side, y + side), ink_far_from(fake, (255, 255, 255)), canvas, erase=one == "rubber")
+            else:
+                layer, there = worn_item(kit, fake, one, canvas, base_box)
+                layer = layer.model_copy(update={"under": False})
+            form = item_forms[(index + len(layers)) % len(item_forms)]
+            layers.append(layer.model_copy(update={"source": in_form(layer.source, (255, 255, 255), form, tmp_path / f"{index:02d}-{len(layers)} {fake.first_name()}.png")}))
+            if not layer.erase:
+                drawn.append(there)
+            if not layer.under:
+                above.append(there)
+        base = in_form(picture, paper, base_forms[index % len(base_forms)], tmp_path / f"{index:02d} {fake.last_name()}.png")
+
+        alone = analyze(base, options)
+        assert kit.stack_fits(alone, base_box, kit.whole_box(base_box, *drawn), options) is True, f"piece {index} ({wears}): the test's own arithmetic"
+        result = analyze_layers(base, layers, options)
+        kit.check_guarantees(result, options, extras=layers)
+        assert not [text for text in result.warnings if kit.plain_warning(text) in coarser], f"piece {index} ({wears}) fits, yet: {result.warnings}"
+        try:
+            held = kit.check_piece_kept(alone, result, base_box, above, options)
+        except AssertionError as problem:
+            raise AssertionError(f"piece {index} ({wears}, work_size {options.work_size}): {problem}") from problem
+        if not above:
+            assert held == len(alone.regions), f"piece {index} ({wears})"
+            behind += 1
+            # the parts that G5 would not allow if the piece were counted against the whole stack
+            least = max(4.0, options.min_region_fraction * result.silhouette_area_px)
+            small_kept += sum(1 for r in alone.regions if r.area_px < least)
+        held_in_all += held
+    assert behind >= 6 and held_in_all >= 100, f"{behind} pieces with everything behind them, {held_in_all} regions held"
+    assert small_kept >= 8, f"only {small_kept} regions were small enough to be at risk behind a cape"
 
 
 def names_position(text: str, position: int) -> bool:

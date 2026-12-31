@@ -74,6 +74,10 @@ class Raster:
     inner: tuple[int, int, int, int]
     """(left, top, columns, rows): the part of the raster the drawing was
     scaled onto - everything but the margin."""
+    crowded: tuple[tuple[int, bool], ...] = ()
+    """Only from ``to_frame`` with ``whole``: the extra drawings that could
+    not keep a part of theirs because the stack had too many regions, each
+    with a yes/no: did such a part touch anything else?"""
 
     @property
     def shown(self) -> float:
@@ -212,6 +216,8 @@ def to_frame(
     half_alone: np.ndarray | None = None,
     papers: dict[int, int] | None = None,
     barred: np.ndarray | None = None,
+    whole: dict[int, int] | None = None,
+    floor: float | None = None,
 ) -> Raster | None:
     """Number the regions of a sheet that is already laid out on its working
     grid (a stack of drawings, rule A8): working pixel (r, c) is the block of
@@ -245,6 +251,18 @@ def to_frame(
         barred      optional (rows, cols) bool: working pixels where
                     something was rubbed out - background there is never
                     closed off
+        whole       optional, for a stack whose base keeps its own regions
+                    (rule A10): for the colour number that stands for each
+                    region of the base's own reading (``settle`` puts those
+                    numbers in), how many working pixels that region has
+                    there.  A region that still has every one of them comes
+                    out exactly as it is - whatever lies next to it.
+        floor       with ``whole``: the smallest size a region of the base
+                    may have (the one it has when the base is read on its
+                    own); the other drawings' regions are measured against
+                    the whole stack.  When there are too many regions, those
+                    of the other drawings are given up first (see
+                    ``Raster.crowded``).
 
     Output
         The Raster - its outermost rows and columns are always background -
@@ -261,7 +279,13 @@ def to_frame(
         return None
     if papers and sheet.groups:
         cells = _close_alone(cells, sheet.groups, papers, barred)
-    seg = segment(cells, len(sheet.shades), fraction, list(sheet.groups) if sheet.groups else None, smooth=False)
+    groups = list(sheet.groups) if sheet.groups else None
+    if whole is None or floor is None or groups is None:
+        seg = segment(cells, len(sheet.shades), fraction, groups, smooth=False)
+    else:
+        sizes = np.bincount(cells[cells >= 0], minlength=len(sheet.shades))
+        keep = {number for number, size in whole.items() if int(sizes[number]) == size}
+        seg = segment(cells, len(sheet.shades), fraction, groups, smooth=False, floor=floor, keep=keep)
     rows, cols = seg.labels.shape
     box = bounding_box(seg.labels > 0)
     assert box is not None
@@ -276,6 +300,7 @@ def to_frame(
         sy=sy,
         across=float(max((box[2] - box[0] + 1) * sx, (box[3] - box[1] + 1) * sy)),
         inner=(1, 1, cols - 2, rows - 2),
+        crowded=tuple(seg.crowded),
     )
 
 

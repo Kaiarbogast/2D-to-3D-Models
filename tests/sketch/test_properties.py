@@ -11,7 +11,8 @@ Stacks of drawings (``analyze_layers``) are checked likewise; for revision 3.1
 that includes rule A8 (a piece keeps its size while it wears items, or the
 whole stack is scaled to the limit) and rule A9 (paper between a piece and an
 item beside it is never enclosed; sliding an item past the piece, nothing
-jumps).
+jumps) and rule A10 (whatever a piece wears, every region of it that nothing
+covers or rubs is in the stack exactly as it is on its own).
 
 All runs are derandomised (same examples every time) and keep no database.
 """
@@ -1438,6 +1439,109 @@ def test_A9_sliding_an_item_sideways_past_the_piece_nothing_jumps(kit, work_size
         assert result.base_ids == (body.id,)
         assert not [text for text in result.warnings if kit.plain_warning(text) in opening], result.warnings
     assert closed_rings >= 1, "the test's own arithmetic: the slide never closed a ring"
+
+
+# ---- revision 3.1, rule A10: the piece keeps its regions -------------------------------------------
+MARK_COLOURS = ["sky", "yellow", "red", "white", "black", "purple"]
+
+made_up_pieces = st.fixed_dictionaries(
+    {
+        # the body: its left and top edge and its size, in half pixels of a 200 x 200 page
+        "left": st.integers(30, 40),
+        "top": st.integers(20, 25),
+        "wide": st.integers(20, 40),
+        "high": st.integers(45, 60),
+        # marks on the body: where (shares of the room there is), how large, which colour
+        "marks": st.lists(
+            st.tuples(st.floats(0.0, 1.0), st.floats(0.0, 1.0), st.integers(4, 14), st.sampled_from(MARK_COLOURS)), max_size=5
+        ),
+        # an arm held out to the right: how far down the body (a share), how long, how thick - or none
+        "arm": st.none() | st.tuples(st.floats(0.1, 0.8), st.integers(15, 40), st.integers(6, 12)),
+    }
+)
+worn_things = st.one_of(
+    st.tuples(st.just("cape"), st.sampled_from([0.1, 0.15, 0.2, 0.25])),
+    st.tuples(
+        st.sampled_from(["behind", "on_top", "on_top", "rubber"]),
+        st.floats(0.0, 1.0),  # where, across ...
+        st.floats(0.0, 1.0),  # ... and down, as shares of the room around the piece
+        st.floats(0.1, 0.4),  # how wide ...
+        st.floats(0.1, 0.4),  # ... and how high, as shares of the piece's longer side
+    ),
+)
+
+
+def draw_made_up_piece(kit, spec) -> np.ndarray:
+    """The picture of one of ``made_up_pieces``: a green body with marks on it
+    and maybe an orange arm."""
+    left, top, wide, high = 2 * spec["left"], 2 * spec["top"], 2 * spec["wide"], 2 * spec["high"]
+    page = kit.canvas(200, 200)
+    kit.put_rect(page, top, left, top + high, left + wide, kit.GREEN)
+    for across, down, size, colour in spec["marks"]:
+        x = left + 3 + int(across * (wide - size - 6))
+        y = top + 3 + int(down * (high - size - 6))
+        kit.put_rect(page, y, x, y + size, x + size, kit.PALETTE[colour])
+    if spec["arm"] is not None:
+        down, long, thick = spec["arm"]
+        y = top + int(down * (high - thick))
+        kit.put_rect(page, y, left + wide, y + thick, left + wide + long, kit.ORANGE)
+    return page
+
+
+@settings(max_examples=24, **COMMON)
+@given(spec=made_up_pieces, wears=st.lists(worn_things, min_size=1, max_size=2), work_size=st.sampled_from([48, 64, 96, 128]))
+@example(  # the case that prompted the rule: small marks and an arm in front of a large cape
+    spec=dict(left=40, top=20, wide=20, high=60, marks=[(0.3, 0.1, 6, "sky"), (0.5, 0.6, 6, "yellow")], arm=(0.25, 40, 10)),
+    wears=[("cape", 0.2)],
+    work_size=128,
+)
+@example(  # a rubber and an item on the piece, a cape behind it
+    spec=dict(left=35, top=22, wide=35, high=50, marks=[(0.1, 0.1, 10, "white"), (0.9, 0.9, 8, "black"), (0.5, 0.5, 12, "red")], arm=None),
+    wears=[("cape", 0.15), ("rubber", 0.5, 0.2, 0.2, 0.15)],
+    work_size=64,
+)
+@example(
+    spec=dict(left=30, top=25, wide=40, high=45, marks=[(0.2, 0.8, 14, "purple")], arm=(0.7, 20, 6)),
+    wears=[("on_top", 0.4, 0.4, 0.3, 0.2), ("behind", 1.0, 0.0, 0.4, 0.4)],
+    work_size=96,
+)
+def test_A10_whatever_a_piece_wears_its_untouched_regions_are_as_on_its_own(kit, spec, wears, work_size):
+    """Rule A10 for made-up pieces - a body with up to five marks of any colour
+    on it, paper-coloured and dark ones too, and maybe an arm - wearing one or
+    two things: a large cape behind them, a block behind, a block on top, a
+    rubber, anywhere on the piece or close around it.  Everything stays within
+    a quarter of the piece's size around it, so the stack always fits the
+    limit of A8 and the piece keeps its own resolution.  Then every region of
+    the piece read alone that no item on top and no rubber reaches is in the
+    stack with exactly the same pixels, colour and kind - whatever regions the
+    piece has on its own - and the general promises hold for the stack."""
+    base = draw_made_up_piece(kit, spec)
+    left, top, right, bottom = base_box = kit.drawn_box(base)
+    unit = max(right - left, bottom - top)
+    room = int(0.25 * unit)
+    options = SketchOptions(work_size=work_size)
+    alone = analyze(base, options)
+    layers, drawn, above = [], [], []
+    for thing in wears:
+        if thing[0] == "cape":
+            layer, there, _ = kit.cape_behind(base, grow=thing[1])
+        else:
+            kind, across, down, wide, high = thing
+            wide, high = max(4, int(wide * unit)), max(4, int(high * unit))
+            x = left - room + int(across * (right - left + 2 * room - wide))
+            y = top - room + int(down * (bottom - top + 2 * room - high))
+            layer, there = kit.block_at((x, y, x + wide, y + high), kit.PURPLE, under=kind == "behind", erase=kind == "rubber")
+        layers.append(layer)
+        if not layer.erase:
+            drawn.append(there)
+        if not layer.under:
+            above.append(there)
+    assert kit.stack_fits(alone, base_box, kit.whole_box(base_box, *drawn), options) is True, "the test's own arithmetic: this stack fits"
+    result = analyze_layers(base, layers, options)
+    kit.check_guarantees(result, options, extras=layers)
+    held = kit.check_piece_kept(alone, result, base_box, above, options)
+    if not above:
+        assert held == len(alone.regions)
 
 
 @SOME

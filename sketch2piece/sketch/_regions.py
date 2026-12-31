@@ -48,6 +48,11 @@ class Segmentation:
     """(rows, cols) int64: 0 = background, 1..N = regions, largest first."""
     palette_index: tuple[int, ...]
     """For region id i + 1: which palette colour it carries."""
+    crowded: tuple[tuple[int, bool], ...] = ()
+    """Only for a stack whose base keeps its own regions: the extra pictures
+    that could not keep a part of theirs because there were too many areas,
+    each with a yes/no: did such a part touch anything else?  (See
+    ``_merge``.)  Empty otherwise."""
 
 
 def smooth_cells(cells: np.ndarray, colors: int) -> np.ndarray:
@@ -77,8 +82,13 @@ def smooth_cells(cells: np.ndarray, colors: int) -> np.ndarray:
 
 
 def _merge(
-    comp: np.ndarray, count: int, fraction: float, group: list[int] | None = None
-) -> tuple[np.ndarray, list[int]]:
+    comp: np.ndarray,
+    count: int,
+    fraction: float,
+    group: list[int] | None = None,
+    floor: float | None = None,
+    frozen: bytearray | None = None,
+) -> tuple[np.ndarray, list[int], tuple[tuple[int, bool], ...]]:
     """Merge / drop undersized areas of a numbered map.
 
     Inputs
@@ -87,11 +97,23 @@ def _merge(
         fraction  ``min_region_fraction``
         group     for area id i, ``group[i]`` says which picture it comes
                   from (entry 0 is not used); None = all from one picture
+        floor     only with ``group``, for a stack whose base (picture 0)
+                  keeps its own regions (rule A10): the smallest size an
+                  area of the base may have - the one the base has when it
+                  is read on its own.  None = every area is measured against
+                  the whole map.
+        frozen    only with ``floor``: for area id i, 1 when the area is a
+                  region of the base exactly as the base's own reading has
+                  it.  Such an area is left as it is: never merged, never
+                  removed, and nothing is merged into it.
 
     Output
-        (map, origin): the new map with ids 1..N ordered largest first (ties:
-        top-most, then left-most), and for each new id the old id whose
-        identity it kept (the area that absorbed the others).
+        (map, origin, crowded): the new map with ids 1..N ordered largest
+        first (ties: top-most, then left-most); for each new id the old id
+        whose identity it kept (the area that absorbed the others); and -
+        only with ``floor`` - the pictures other than the base that lost a
+        part to the limit on the number of areas, each with a yes/no: did
+        such a part touch anything else (see below).
 
     Rules: the smallest area goes first.  While it is smaller than
     ``max(4, fraction * drawn pixels)`` - or while there are more than
@@ -107,6 +129,23 @@ def _merge(
     areas leaves all the same is given back in the same way, see ``_plug``.
     Paper that was there before - paper the pictures of a stack surround
     only together, or a rubbed-out spot - is background and stays so.)
+
+    With ``floor`` (rule A10): an area of the base is too small only when it
+    is smaller than ``floor``; the other pictures' areas are measured
+    against the whole map as before.  The base's areas never take over an
+    area of another picture (nor a hole one leaves): an area of another
+    picture that has no neighbour of its own picture goes, in the middle of
+    the drawing, only to an area of a third picture - and is removed when
+    there is none.  (The caller then lets the base show again where the
+    base itself has drawing under what was removed, see ``to_frame``.)
+    Frozen areas take no part at all: an area of the base that could only
+    go to a frozen one is removed instead.
+    When there are more than MAX_REGIONS areas, the other pictures' areas
+    are given up before any of the base (smallest first).  One that can be
+    merged into a neighbour of its own picture is.  Any other is lost to
+    its picture, which is reported in ``crowded``: a part that touches
+    nothing else is simply removed; for a part that does touch something
+    the caller builds the stack again without that picture.
     """
     h, w = comp.shape
     area = np.bincount(comp.ravel(), minlength=count + 1).astype(np.int64).tolist()
@@ -145,29 +184,75 @@ def _merge(
     alive = count
     parent = list(range(count + 1))
     gone = bytearray(count + 1)
-    heap = [(area[i], i) for i in range(1, count + 1)]
-    heapq.heapify(heap)
-    while heap:
-        size, i = heap[0]
-        if gone[i] or size != area[i]:
-            heapq.heappop(heap)
-            continue
-        if alive <= 1:
-            break
-        if not (size < max(4.0, fraction * total)) and alive <= MAX_REGIONS:
-            break
-        heapq.heappop(heap)
+    fixed = frozen if frozen is not None else bytearray(count + 1)
+    # The areas that may be merged or removed wait in heaps, smallest first.
+    # Ordinarily there is one heap.  With ``floor`` there are two: the areas
+    # of the other pictures - given up first when there are too many areas -
+    # and then those of the base, which have a smallest size of their own.
+    if floor is None:
+        heaps = [[(area[i], i) for i in range(1, count + 1) if not fixed[i]]]
+    else:
+        assert group is not None
+        heaps = [
+            [(area[i], i) for i in range(1, count + 1) if not fixed[i] and group[i] != 0],
+            [(area[i], i) for i in range(1, count + 1) if not fixed[i] and group[i] == 0],
+        ]
+    for heap in heaps:
+        heapq.heapify(heap)
+
+    def smallest(heap: list[tuple[int, int]]) -> tuple[int, int] | None:
+        while heap:
+            size, i = heap[0]
+            if gone[i] or size != area[i]:
+                heapq.heappop(heap)
+                continue
+            return size, i
+        return None
+
+    crowded: dict[int, bool] = {}
+    while alive > 1:
+        tops = [smallest(heap) for heap in heaps]
+        pick = None
+        for which, top in enumerate(tops):
+            if top is None:
+                continue
+            least = floor if (floor is not None and which == 1) else max(4.0, fraction * total)
+            if top[0] < least and (pick is None or top < tops[pick]):  # type: ignore[operator]
+                pick = which
+        too_many = False
+        if pick is None:
+            if alive <= MAX_REGIONS:
+                break
+            too_many = True
+            pick = next((which for which, top in enumerate(tops) if top is not None), None)
+            if pick is None:
+                break
+        size, i = heapq.heappop(heaps[pick])
         near = adjacency[i]
         assert near is not None
         gone[i] = 1
         alive -= 1
         choice = near
+        stays_whole = False  # merged into a neighbour of its own picture
         if group is not None and near:
-            own = {q: n for q, n in near.items() if group[q] == group[i]}
+            own = {q: n for q, n in near.items() if group[q] == group[i] and not fixed[q]}
             if own:
                 choice = own
+                stays_whole = True
             elif on_rim[i]:
                 choice = {}
+            elif floor is not None:
+                # the base's own regions are not changed by what lies next to
+                # them: an area of the base may go to any area that is not
+                # frozen, an area of another picture only to an area that is
+                # not the base's
+                choice = {
+                    q: n for q, n in near.items()
+                    if not fixed[q] and (group[i] == 0 or group[q] != 0)
+                }
+        if too_many and floor is not None and group[i] != 0 and not stays_whole:  # type: ignore[index]
+            picture = group[i]  # type: ignore[index]
+            crowded[picture] = crowded.get(picture, False) or bool(near)
         if not choice:
             parent[i] = 0
             total -= size
@@ -196,7 +281,8 @@ def _merge(
             other[j] = other.get(j, 0) + shared
             target[q] = target.get(q, 0) + shared
         adjacency[i] = None
-        heapq.heappush(heap, (area[j], j))
+        into = heaps[0] if floor is None or group[j] != 0 else heaps[1]  # type: ignore[index]
+        heapq.heappush(into, (area[j], j))
 
     # where did every original area end up?  (0 = removed)
     root = [0] * (count + 1)
@@ -211,7 +297,10 @@ def _merge(
         root[i] = j
     merged = np.asarray(root, dtype=np.int64)[comp]
     if group is not None:
-        _plug(merged, comp == 0)
+        closed_to_holes = None
+        if floor is not None:  # no area of the base takes a hole over
+            closed_to_holes = bytearray(1 if (i and group[i] == 0) else 0 for i in range(count + 1))
+        _plug(merged, comp == 0, closed_to_holes)
 
     survivors = sorted({r for r in root if r != 0})
     keys = []
@@ -224,14 +313,17 @@ def _merge(
     for new_id, (_, _, _, r) in enumerate(keys, start=1):
         renumber[r] = new_id
         origin.append(r)
-    return renumber[merged], origin
+    return renumber[merged], origin, tuple(sorted(crowded.items()))
 
 
-def _plug(merged: np.ndarray, paper: np.ndarray) -> None:
+def _plug(merged: np.ndarray, paper: np.ndarray, frozen: bytearray | None = None) -> None:
     """Give back the holes that removing areas has left inside the drawing.
 
     ``merged`` is a numbered map (0 = background) and is changed in place;
-    ``paper`` says where the map was background before anything was removed.
+    ``paper`` says where the map was background before anything was removed;
+    ``frozen`` (optional, by area number) marks areas that take no hole
+    over (the areas of the base, for a stack whose base keeps its own
+    regions).
 
     Removing an area must not make a hole.  An area removed at the rim of
     the drawing normally leaves none - but one made of parts that touch only
@@ -239,7 +331,8 @@ def _plug(merged: np.ndarray, paper: np.ndarray) -> None:
     background.  Each such hole goes to the area it shares the longest
     border with (the lowest number wins a tie), as an area in the middle of
     the drawing would have.  A hole that holds paper which was there before
-    is not of this kind and is left alone.
+    is not of this kind and is left alone; so is one that only ``frozen``
+    areas lie against.
     """
     h, w = merged.shape
     empty = np.ones((h + 2, w + 2), dtype=bool)
@@ -262,8 +355,12 @@ def _plug(merged: np.ndarray, paper: np.ndarray) -> None:
     width = int(padded.max()) + 1
     votes = np.zeros(ids.size * width, dtype=np.int64)
     inner = holes[1:-1, 1:-1]  # a hole never reaches the added frame
+    may_take = np.ones(width, dtype=bool)
+    may_take[0] = False
+    if frozen is not None:
+        may_take &= ~np.frombuffer(bytes(frozen), dtype=np.uint8)[:width].astype(bool)
     for beside in (padded[1:-1, 2:], padded[1:-1, :-2], padded[2:, 1:-1], padded[:-2, 1:-1]):
-        pick = inner & (beside > 0)
+        pick = inner & may_take[beside]
         votes += np.bincount(slot[areas[1:-1, 1:-1][pick]] * width + beside[pick], minlength=votes.size)
     winner = votes.reshape(ids.size, width).argmax(axis=1)
     merged[inner] = winner[slot[areas[1:-1, 1:-1][inner]]]
@@ -271,7 +368,7 @@ def _plug(merged: np.ndarray, paper: np.ndarray) -> None:
 
 def segment(
     cells: np.ndarray, colors: int, fraction: float, groups: list[int] | None = None,
-    smooth: bool = True,
+    smooth: bool = True, floor: float | None = None, keep: "set[int] | None" = None,
 ) -> Segmentation:
     """Turn the working grid of colour numbers into ordered regions.
 
@@ -284,12 +381,20 @@ def segment(
                   several pictures are stacked (see ``_merge``); None for a
                   single picture
         smooth    False when ``smooth_cells`` has been applied already
+        floor     only with ``groups``, for a stack whose base (picture 0)
+                  keeps its own regions (rule A10): the smallest size an
+                  area of the base may have (see ``_merge``)
+        keep      only with ``floor``: colour numbers that each stand for
+                  one region of the base exactly as the base's own reading
+                  has it.  Each must be a single connected area; it comes
+                  out as a region with exactly the same pixels.
 
     Output
-        A Segmentation in which every region is one 8-connected area, none
-        (unless it is the only one) is smaller than
-        ``max(4, fraction * drawn pixels)``, and there are at most
-        MAX_REGIONS of them.
+        A Segmentation in which every region is one 8-connected area and
+        there are at most MAX_REGIONS of them.  Unless it is the only one,
+        none is smaller than ``max(4, fraction * drawn pixels)`` - with
+        ``floor``, none of the base is smaller than ``floor`` and none of
+        another picture smaller than ``max(4, fraction * drawn pixels)``.
     """
     if smooth:
         cells = smooth_cells(cells, colors)
@@ -301,11 +406,20 @@ def segment(
     count = int(ids.size)
     color_of = np.zeros(count + 1, dtype=np.int64)
     color_of[comp[inside]] = cells[inside]
+    if groups is None:
+        floor = None
     group = None
-    if groups is not None and len(set(groups)) > 1:
+    if groups is not None and (floor is not None or len(set(groups)) > 1):
         group = [0] + [int(groups[int(c)]) for c in color_of[1:].tolist()]
-    labels, origin = _merge(comp, count, fraction, group)
-    return Segmentation(labels, tuple(int(color_of[o]) for o in origin))
+    frozen = None
+    if floor is not None:
+        frozen = bytearray(count + 1)
+        if keep:
+            for i, c in enumerate(color_of[1:].tolist(), start=1):
+                if int(c) in keep:
+                    frozen[i] = 1
+    labels, origin, crowded = _merge(comp, count, fraction, group, floor, frozen)
+    return Segmentation(labels, tuple(int(color_of[o]) for o in origin), crowded)
 
 
 def rescue(
@@ -338,7 +452,7 @@ def rescue(
     old_ids, compact = np.unique(big[big > 0], return_inverse=True)
     comp = np.zeros(big.shape, dtype=np.int64)
     comp[big > 0] = compact.reshape(-1) + 1
-    merged, origin = _merge(comp, int(old_ids.size), fraction)
+    merged, origin, _ = _merge(comp, int(old_ids.size), fraction)
     kept = Segmentation(merged, tuple(seg.palette_index[int(old_ids[o - 1]) - 1] for o in origin))
     return kept, (x0, y0, w / float(cols), h / float(rows))
 
@@ -451,6 +565,7 @@ def classify(
     labels: np.ndarray,
     colors: list[tuple[int, int, int]],
     papery: list[bool] | None = None,
+    given: "list[RegionKind | None] | None" = None,
 ) -> list[RegionKind]:
     """Guess the kind of every region of the finished map (rule G7).
 
@@ -485,9 +600,18 @@ def classify(
     is an outline (a drawing of bare pen strokes); the largest stroke is
     then labelled FILL instead.
 
+    ``given`` (rule A10, a stack whose base keeps its own regions): for
+    every region either None - it is judged here, as above - or the kind it
+    already has, which is taken as it is.  The regions that are judged see
+    the given ones as what they are given as (their outlines are looked
+    through like any other).  If that leaves no FILL at all, the largest
+    region that was judged here becomes FILL - or, when every kind was
+    given, the largest region.
+
     Inputs: the label map (0 = background, 1..N), N colours and, optionally,
     N yes/no answers to "does this region just show the paper?" (None = no
-    region does).  Output: N kinds, ``kinds[i]`` for region id ``i + 1``.
+    region does) and the N entries of ``given``.  Output: N kinds,
+    ``kinds[i]`` for region id ``i + 1``.
     """
     facts = derive_regions(labels, colors)
     count = len(facts)
@@ -511,16 +635,26 @@ def classify(
             solid += int(borders[i + 1, j + 1])
         if solid > 0 and _STROKE_RATIO * solid >= edge[i]:
             outline[i] = True
-    if all(outline):
-        outline[0] = False  # regions come largest first
+    judged = list(range(count))  # regions come largest first
+    if given is not None:
+        judged = [i for i in range(count) if given[i] is None]
+        for i in range(count):
+            if given[i] is not None:
+                outline[i] = given[i] is RegionKind.OUTLINE
+    if all(outline) and judged:
+        outline[judged[0]] = False
     kinds = [RegionKind.OUTLINE if line else RegionKind.FILL for line in outline]
     # "inside" depends on which regions are outlines, so it is asked for only now
     drawn = int(np.count_nonzero(labels))
     for region in derive_regions(labels, colors, kinds):
-        if (
+        if given is not None and given[region.id - 1] is not None:
+            kinds[region.id - 1] = given[region.id - 1]  # type: ignore[assignment]
+        elif (
             region.kind is not RegionKind.OUTLINE
             and region.inside is not None
             and region.area_px < _DETAIL_SHARE * drawn
         ):
             kinds[region.id - 1] = RegionKind.DETAIL
+    if given is not None and RegionKind.FILL not in kinds:
+        kinds[judged[0] if judged else 0] = RegionKind.FILL
     return kinds

@@ -581,12 +581,35 @@ class PieceServerModule(Protocol):
                 creates it - before the drawing is saved there - and the
                 marker stays for the folder's life.  A folder directly inside
                 ``data_dir`` whose name is a piece id, that holds the marker
-                MARKER_FILE and has no valid ``piece.json`` with status DONE
-                or FAILED - a piece that was still being made when the server
-                was stopped or killed - is REMOVED on start with everything
-                in it, its drawing included.  Anything else in ``data_dir``
-                (a folder without the marker, a folder whose name is not a
-                piece id, a file) is ignored and left untouched.
+                MARKER_FILE (a plain file of that name, empty or not) and has
+                no ``piece.json`` that says the piece is finished - a piece
+                that was still being made when the server was stopped or
+                killed - is REMOVED on start with everything in it, its
+                drawing included.  Anything else in ``data_dir`` (a folder
+                without the marker, a folder whose name is not a piece id, a
+                link, a file) is ignored and left untouched; links inside a
+                folder being removed are removed as links, never followed.
+                A FINISHED PIECE IS NEVER REMOVED ON A GUESS.  A
+                ``piece.json`` says the piece is finished when it can be read
+                as a JSON object whose ``"status"`` is ``"done"`` or
+                ``"failed"`` - whether or not the rest of it is a valid
+                PieceDocument for this version of the program.  A folder with
+                such a record that cannot be taken in (written by another
+                version, or naming another piece id) is left untouched and is
+                not listed; so is a folder whose ``piece.json`` exists but
+                cannot be read at that moment.  One line on standard error
+                tells the operator how many pieces were left alone for this
+                reason, and one how many unfinished pieces were removed;
+                neither line contains a folder path.
+                A removal that cannot be completed at once (a file held open
+                by another program) never stops the start or an answer: the
+                record and the drawings go first and the marker goes last, so
+                that what is left still counts as unfinished, and the removal
+                is finished later - at the latest by the next start.
+                ONE SERVER PER DATA FOLDER: a second server started on a
+                ``data_dir`` that another running server is using would take
+                that server's pieces in the making for leftovers.  This is
+                not supported and not guarded against.
             S15 THE PAGE.  ``GET /`` answers 200 with one self-contained HTML
                 page (``text/html``) from which a person can pick a sketch,
                 type a description, send it and see and download the result

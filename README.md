@@ -9,9 +9,16 @@ dragon.png  +  "a green dragon with red wings"   →   out/dragon/dragon.glb, sp
 
 The pieces are made to be **used in a game**: the colours travel inside the
 model file, and a ready-made sheet of pictures lets a game with no 3D engine
-show the piece from any side. The tool can also run as a **small server on your
-own network**, so another application - on another computer - can ask it for
-pieces.
+show the piece from any side. Pieces can **wear items** - armour, a weapon, a
+hat - that are added, changed and taken off again as the game goes on. The
+tool can also run as a **small server on your own network**, so another
+application - on another computer - can ask it for pieces.
+
+**It stays the player's drawing.** The tool works out depth and nothing else.
+The front of the piece shows the drawing itself - every wobbly stroke,
+scribbled fill and stray mark - not a tidied or recoloured version of it. If a
+drawing is lopsided, so is the piece. That is on purpose: the person who drew
+it should recognise their own work.
 
 It will not be perfect. A front-view sketch has no depth in it, so thickness and
 the back of the piece are educated guesses. The aim is a recognisable piece every
@@ -21,9 +28,9 @@ time, which you can then nudge by editing a small text file.
 
 | Step | What happens | Who does it |
 |---|---|---|
-| 1. Read the sketch | Finds the drawing on the paper and splits it into numbered colour areas ("regions") | our code |
+| 1. Read the sketch | Finds the drawing on the paper and splits it into numbered colour areas ("regions"); item drawings are stacked on top | our code |
 | 2. Get the recipe | Decides what kind of piece it is and which regions are wings, shields, hats… | a small AI model **or** built-in keyword rules |
-| 3. Build the shape | Puffs up, spins or slabs the outline, adds a stand, colours it from the sketch and makes the texture picture | our code (the algorithm) |
+| 3. Build the shape | Puffs up, spins or slabs the outline, adds a stand, and paints the front with the drawing itself | our code (the algorithm) |
 | 4. Write the files | 3D model files, a four-view picture, a 3D viewer page, a sprite sheet | our code |
 | 5. Blender (optional) | A ready-to-edit `.blend` file and a lit render | Blender, if installed |
 
@@ -65,8 +72,9 @@ Blender).
 The piece lands in `out\dragon\`. Open **`viewer.html`** (double-click) to spin it
 around, or **`preview.png`** for four still views.
 
-Five rough example sketches are in `examples\`; `examples\make_examples.py`
-redraws them.
+Five rough example sketches are in `examples\`, and twelve finger-drawn,
+phone-style doodles in `examples\doodles\` (`make_examples.py` and
+`make_doodles.py` redraw them).
 
 A piece takes a few seconds with the built-in rules; with a model, add however
 long the model takes to answer.
@@ -80,13 +88,21 @@ Useful extras on the `build` command:
 | `--sprites 32` | How many directions the sprite sheet shows (default 16; 0 = no sprite sheet) |
 | `--work-size 384` | Read the sketch in more detail (default 256) |
 | `--formats glb,stl` | Write only these model files |
+| `--item sword.png,placement=beside` | Put an item on the piece - see "Items" below. Can be given several times |
+| `--questions basic` | With an AI model: ask it only three multiple-choice questions (what kind of piece, how thick, which stand). Quicker, and more dependable with a very small model |
 
 ### Tips for sketches
 
 - One object, seen from the front, on plain paper or a plain background.
 - Flat colours work best. Outlines are fine. Small is fine (a 200-pixel doodle
   from Paint is plenty).
-- Close your outlines. Small gaps are bridged; big ones let the "paper" leak in.
+- Outlines do not have to be perfectly closed: a small opening is treated as
+  closed (a warning says when that happened). A wide opening is left open on
+  purpose - a letter C is not a disc.
+- Thin things are kept: whiskers, hairs and dots are built as thin as the model
+  allows, never dropped.
+- A piece is always the height you ask for, so a very wide, low drawing gives a
+  very wide piece.
 - Phone photos of paper work less well than drawings made on the computer
   (shadows become shapes). Crop tightly and use even light.
 
@@ -123,8 +139,8 @@ with `OLLAMA_HOST=0.0.0.0` on the machine that runs it.
 ```
 
 This writes `out\dragon\prompt.txt` (the exact question) and `regions.png` (the
-picture that goes with it). Put the question to a model, save its answer in a
-text file, then:
+picture that goes with it); add `--questions basic` for the short question. Put
+the question to a model, save its answer in a text file, then:
 
 ```powershell
 .\.venv\Scripts\python.exe -m sketch2piece build --sketch examples\dragon.png --desc "a green dragon with red wings" `
@@ -137,7 +153,15 @@ rules. Add `--strict-model` to make it stop instead.
 **Model size.** The form is small on purpose so that models under 4B parameters
 can fill it in. Models that can see images (Qwen3-VL 2B, Qwen3.5 2B) get the
 numbered region picture as well as the text; text-only models (Qwen3 1.7B) work
-from the text table alone.
+from the text table alone. For the smallest models use `--questions basic`:
+three multiple-choice answers instead of a list of parts.
+
+Whatever a model answers, it cannot spoil the drawing: it can never take the
+piece's main body away or leave out anything that was drawn, a drawing is only
+"spun" like a pawn when its two sides match, and "no base" or "square base"
+typed in the description wins over the model's own idea. Each time the tool
+overrules a model it says so in the warnings. An answer that stops in the
+middle (small models do that) is used as far as it got.
 
 ## The recipe — changing a piece without the AI
 
@@ -163,6 +187,7 @@ Every build saves `recipe.json` next to the piece. Edit it in Notepad and rebuil
 | `tuning.texture_size` | 256–4096 | Size of the colour picture that travels with the model (default 2048) |
 | `tuning.smooth` | 0–10 | Surface smoothing (0 keeps every wobble) |
 | `tuning.paint_outlines` | `true`, `false` | Whether outline strokes are painted on |
+| `tuning.flat_colors` | `true`, `false` | `true` paints each area in one flat colour instead of showing the drawing itself (default `false`) |
 
 A part looks like this:
 
@@ -172,10 +197,88 @@ A part looks like this:
 
 - `build`: `inflate` (own puffy shape), `lathe` (own round shape), `slab` (own
   flat plate), `paint` (colour only — what every unlisted region is), `skip`
-  (leave it out completely).
+  (leave it out completely — only you can choose this here; a model cannot).
 - `layer`: `front` (on top of the body), `middle` (beside it), `back` (behind it).
 
 A misspelled setting is refused with a message that names it.
+
+## Items - armour, weapons and anything else a piece picks up
+
+During a game a piece can gain things and lose them again. Each thing is an
+**item**: one more small drawing, plus where it goes and how it is worn. Three
+things can be done with items: **add** one, **remove** one, **change** one
+(move, turn, resize, wear it differently, hide it, or swap its drawing).
+
+A piece with items is always built again from the drawings - the piece's own
+and the items' - never by cutting up the old model. So taking an item off gives
+back exactly the piece as it was. A piece can wear up to 12 items.
+
+**How an item is worn**
+
+| `placement` | What it does | Good for |
+|---|---|---|
+| `front` (default) | Its own shallow shape lying on the front of the piece | shield, chest plate, mask |
+| `beside` | In line with the piece, joined on at its edge | sword held out, hat on top |
+| `behind` | Behind the piece; only what sticks out is seen | cape, wings, backpack |
+| `painted` | Colour on the surface only, no shape of its own | scar, tattoo, war paint |
+| `erase` | A rubber: removes what the drawing covers | a bite out of it, a lost arm |
+
+**Where it goes.** The easy way: let the player draw the item on a see-through
+canvas the same shape as the piece's drawing (on top of a faint copy of the
+piece). Then it lands exactly where it was drawn and no numbers are needed.
+For a stand-alone picture give the position: `x` and `y` are the centre of the
+item, from 0 to 1 across and down the piece's picture (values below 0 or above
+1 put it outside the picture - a hat above the head); `scale` is its height as
+a share of the picture's height; `rotate` turns it clockwise in degrees;
+`flip` mirrors it.
+
+**Good to know**
+
+- An item never changes the piece itself. The piece keeps its size, its
+  detail and its colours; only what the item covers is hidden.
+- The space between a piece and an item held beside it stays empty. An item
+  that does not touch the piece hangs in the air next to it - fine in a game,
+  not for a 3D printer.
+- The stand goes under the lowest thing drawn. A cape that hangs below the
+  piece's feet reaches the stand and the piece becomes taller by that much.
+- An item placed very far from the piece, or one several times its size, makes
+  the whole thing be read more coarsely; a warning says so.
+
+**On the command line**
+
+```powershell
+.\.venv\Scripts\python.exe -m sketch2piece build --sketch examples\doodles\robot.png --desc "a robot" `
+    --item examples\doodles\crown.png,placement=beside,x=0.5,y=0.0,scale=0.22 `
+    --item examples\doodles\sword.png,placement=beside,x=0.93,y=0.52,scale=0.55,rotate=25
+```
+
+Next to the piece you then also find `outfit.json` (the list of items and how
+they are worn) and `base_recipe.json` (the recipe of the piece without items -
+the one to edit and to pass to `--recipe`). Run the same command without an
+`--item` and the piece is exactly as it was before.
+
+**Through the server (Python client)**
+
+```python
+piece = s2p.build("knight.png", "a knight")
+
+piece = s2p.add_item(piece["id"], "helmet.png")                          # drawn on the piece's canvas
+piece = s2p.add_item(piece["id"], "sword.png", placement="beside", x=0.9, y=0.45, scale=0.5)
+piece = s2p.change_item(piece["id"], "sword", rotate_deg=30)             # turn it
+piece = s2p.change_item(piece["id"], "helmet", hidden=True)              # take it off but keep it
+piece = s2p.remove_item(piece["id"], "sword")                            # gone for good
+
+s2p.download(piece["id"], "assets/knight", keys=["glb", "sprites", "sprites_meta"])
+```
+
+Each call returns when the piece has been rebuilt, with the new list of files.
+Until then the server keeps handing out the old model, so the game never sees
+a half-finished piece; if a change cannot be built, the piece stays exactly as
+it was and the call says why.
+
+From another language these are `POST /api/pieces/<id>/items`,
+`PATCH /api/pieces/<id>/items/<item id>` and
+`DELETE /api/pieces/<id>/items/<item id>` - see `contracts/server.yaml`.
 
 ## What ends up in the folder
 
@@ -189,6 +292,7 @@ A misspelled setting is refused with a message that names it.
 | `preview.png` | Front, side, back and three-quarter pictures |
 | `viewer.html` | Double-click to turn the piece around in a web browser (works offline) |
 | `recipe.json` | The recipe that was used; edit and rebuild |
+| `outfit.json`, `base_recipe.json` | Only with items: what the piece wears, and the recipe of the piece itself without the items (with items, edit this one) |
 | `regions.png` | The sketch as numbered colour areas |
 | `prompt.txt`, `reply_schema.json` | Exactly what a model was (or would be) asked |
 | `response.txt` | Exactly what the model answered, if one did |
@@ -199,7 +303,9 @@ A misspelled setting is refused with a message that names it.
 
 | What you see | Where to look | What to try |
 |---|---|---|
-| Parts of the drawing missing, or paper included | `regions.png` | Cleaner background; close gaps in the outline; `--work-size 384` for fine detail |
+| Parts of the drawing missing, or paper included | `regions.png` | Cleaner background; `--work-size 384` for fine detail |
+| A drawn shape came out as a hollow loop | the warnings in `report.json` | Its outline has a wide opening. Small openings are closed for you (a warning says so); wide ones are left open on purpose. Close the outline in the drawing |
+| An item is in the wrong place, or cannot be seen | `outfit.json`; warnings starting with `items:` | Change `x`, `y`, `scale`, `rotate` or the placement |
 | Regions are right but the piece is the wrong kind of thing | `recipe.json`, `response.txt` | Edit `recipe.json` and rebuild with `--recipe`; make the description more specific |
 | Too thin / too fat | `recipe.json` | `thickness`, or `tuning.thickness_scale` |
 | A wing or shield is just painted on | `recipe.json` | Add it to `parts` with its region numbers |
@@ -209,6 +315,11 @@ A misspelled setting is refused with a message that names it.
 | No `.blend` file | `sketch2piece check` | Install Blender, or pass `--blender-path` |
 | Another computer cannot reach the server | the address the server printed when it started | Start it with `--host 0.0.0.0`; allow the port in the server computer's firewall; open `http://<address>:8765/api/health` in a browser to test |
 | "Unauthorized" from the server | — | The server has a password set; the caller must use the same one |
+| "Busy" when changing an item on the server | — | Another change of the same piece is still being built; try again in a moment |
+| "NotChangeable" from the server | — | The server no longer has that piece's drawings; make the piece again |
+| The server says at start that it "left pieces alone" | the `served` folder | Those pieces were saved by a different version of the tool. Nothing was deleted; they are not listed. Run the version that made them, or delete their folders by hand |
+| A warning says the model's answer was "cut off" | `response.txt` | The model stopped mid-answer; what it had finished was used. If it happens often, raise the answer-length limit in the model server's own settings, or use `--questions basic` |
+| "The picture could not be analysed" followed by a technical name in brackets (such as `TypeError`) | the line itself | That is a fault in the tool, not in the picture. Try the same picture without items or at another `--work-size`, and pass the exact line on to whoever maintains the tool |
 | A plain error line | the line itself | It says what was wrong and usually what to try |
 
 ## Using the pieces in a game
@@ -314,10 +425,22 @@ the same variable where your application runs). Without it, anyone on the
 network can use the server — it says so when it starts.
 
 **What the server keeps.** Finished pieces, in a folder called `served` next to
-where it was started — the newest 200; older ones are removed. The sketch you
-upload is deleted as soon as the piece is built. A caller can never choose
-where files go on the server, which model it asks or which programs it runs;
-those are fixed when you start it.
+where it was started — the newest 200; older ones are removed. **It also keeps
+the drawings that were uploaded** (the piece's own and its items') and the
+description that came with them, because a piece can only be rebuilt with
+different items from its drawings. They are kept privately: no web address
+hands them out, they are not in the zip, and they are deleted together with
+the piece. If the drawings are personal, treat the `served` folder on the
+server computer accordingly. A caller can never choose where files go on the
+server, which model it asks or which programs it runs; those are fixed when
+you start it.
+
+**Stopping and starting again.** Finished pieces are there again after a
+restart, items included. A piece that was still being made when the server
+was stopped or crashed is not: its half-made folder, drawing included, is
+removed the next time the server starts, and the server says how many it
+removed. Run only **one server per `served` folder** — a second one started
+on the same folder would clear away pieces the first is still making.
 
 ## Privacy and safety
 
@@ -326,6 +449,8 @@ those are fixed when you start it.
   regions and a simplified region picture go to that address. The original
   sketch file is never sent.
 - No accounts, no telemetry, no keys stored in files.
+- A `.blend` file written by Blender records the folder it was saved in. Start
+  the server with `--blender off` if you do not want `.blend` files handed out.
 - The tool never installs or downloads anything by itself.
 - The server is for your own home or office network, never the internet. It has
   no encryption of its own, so on the network the password and the pictures
@@ -335,8 +460,8 @@ those are fixed when you start it.
 
 - `contracts/` holds the typed interface of every module; `plan/plan.md` the
   design. Modules talk only through those contracts.
-- `sketch2piece/` holds the eight modules: `sketch`, `interpret`, `shape`,
-  `export`, `blender`, `pipeline`, `server`, `client`.
+- `sketch2piece/` holds the nine modules: `sketch`, `interpret`, `shape`,
+  `items`, `export`, `blender`, `pipeline`, `server`, `client`.
 - Tests (black-box, written from the contracts):
 
   ```powershell

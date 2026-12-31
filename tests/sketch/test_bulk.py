@@ -20,6 +20,10 @@ Revision 3 adds: the player's own picture for many made-up flat-colour
 drawings (every flat colour must come back unchanged), and stacks of made-up
 items on a base drawing - every form of source, every kind of placement,
 blank and unusable items.
+
+Revision 3.1 adds: the picture scale judged by the sum of rule G12 for every
+made-up drawing that sits clearly inside one band, and made-up items placed
+wholly outside the canvas on every side (they are kept and shown there).
 """
 
 from __future__ import annotations
@@ -37,7 +41,7 @@ from PIL import Image, ImageDraw
 
 from contracts.common import RESERVED_NAMES, is_safe_name
 import sketch2piece.sketch as sketch_module
-from contracts.sketch import MAX_PICTURE_SCALE, RegionKind, SketchEmptyError, SketchInputError, SketchLayer, SketchOptions
+from contracts.sketch import RegionKind, SketchEmptyError, SketchInputError, SketchLayer, SketchOptions
 from sketch2piece.sketch import analyze
 
 
@@ -409,7 +413,7 @@ def test_bulk_picture_keeps_every_flat_colour(kit, tmp_path, form):
     the original is one flat colour, the picture shows exactly that colour."""
     fake = make_fake("picture", form)
     compared = 0
-    scales = set()
+    scales = []
     for index in range(20):
         paper = PAPERS[index % len(PAPERS)]
         page = crisp_drawing(fake, paper)
@@ -428,25 +432,32 @@ def test_bulk_picture_keeps_every_flat_colour(kit, tmp_path, form):
         result = analyze(source, options)
         kit.check_guarantees(result, options)
         compared += kit.check_picture(result, page, paper=paper)
-        # the scale: the smallest that does not shrink the original.  Whether
-        # "shrink" is measured against the whole raster or against the working
-        # pixels the drawing takes is not said, so anything between the two
-        # readings is accepted (two pixels of slack)
+        # the scale (revision 3.1): with k = how many pixels of the original
+        # one working pixel covers, the smallest whole number from 1 to
+        # MAX_PICTURE_SCALE that is at least k.  k is measured on the result:
+        # the drawing's longer side in the original against the working pixels
+        # it takes.  A drawing whose k is too close to a whole number to be
+        # told from outside is not judged; every other one must match exactly.
         left, top, right, bottom = kit.drawn_box(page, paper)
         c0, r0, c1, r1 = result.silhouette_bbox
-        original, on_raster = max(right - left, bottom - top), max(c1 - c0 + 1, r1 - r0 + 1)
-        scale = result.picture_scale
-        if scale < MAX_PICTURE_SCALE:
-            assert scale * (max(result.width, result.height) + 2) >= original
-        if scale > 1:
-            assert (scale - 1) * (on_raster - 2) < original
-        scales.add(scale)
+        if right - left >= bottom - top:
+            original, on_raster = right - left, c1 - c0 + 1
+        else:
+            original, on_raster = bottom - top, r1 - r0 + 1
+        expected = kit.picture_scale_for(original, on_raster)
+        if expected is not None:
+            assert result.picture_scale == expected, (
+                f"G12: drawing {index} is {original} pixels long and takes {on_raster} working pixels (reduced about "
+                f"{original / on_raster:.2f} times), yet its picture has {result.picture_scale} pixels per working pixel"
+            )
+            scales.append(expected)
         if index % 4 == 0:  # and without the picture everything else is the same
             bare = analyze(source, options.model_copy(update={"keep_picture": False}))
             assert bare.picture is None
             kit.assert_identical(result, bare, picture=False)
     assert compared > 3000, f"only {compared} spots were compared"
-    assert len(scales) >= 3  # small, medium and large originals all occurred
+    assert len(scales) >= 12, f"the scale of only {len(scales)} of the 20 drawings could be judged"
+    assert len(set(scales)) >= 3  # small, medium and large originals all occurred
 
 
 # --------------------------------------------------------------------------
@@ -573,6 +584,70 @@ def test_bulk_items_on_top_land_where_they_are_put(kit):
         )
         per_pixel = kit.stack_scale(result, kit.BODY_BOX)
         assert int(mask.sum()) == pytest.approx(width * height * factor**2 * per_pixel**2, rel=0.25)
+
+
+def test_bulk_items_placed_outside_the_canvas_are_kept_and_shown(kit, tmp_path):
+    """48 made-up items - blocks of made-up size and colour on pages of made-up
+    size, as arrays, cut-outs, bytes and files - each put wholly outside the
+    canvas of the same body: to its left, to its right, above or below it, up
+    to the limits of x and y, resized, turned and mirrored.  Revision 3.1:
+    every one is kept and shown where its placement puts it, with its layer
+    box, the body keeps its region, and no warning says it has nothing to
+    show."""
+    fake = make_fake("outside")
+    options = SketchOptions(work_size=160)
+    base = kit.body_picture()
+    quiet = analyze(base, options).warnings
+    sides = ["right", "left", "below", "above"]
+    for index in range(48):
+        page_w, page_h = fake.random_int(120, 300), fake.random_int(120, 300)
+        width, height = fake.random_int(40, 60), fake.random_int(30, 48)
+        left = min(max(2, page_w // 2 + fake.random_int(-40, 40) - width // 2), page_w - width - 2)
+        top = min(max(2, page_h // 2 + fake.random_int(-40, 40) - height // 2), page_h - height - 2)
+        box = (left, top, left + width, top + height)
+        ink = ink_far_from(fake, (255, 255, 255))
+        factor = fake.random_int(90, 150) / 100  # canvas pixels per pixel of the item's page
+        picture = kit.item_picture(box, ink, size=(page_h, page_w))
+        form = ITEM_FORMS[index % (len(ITEM_FORMS) - 1)]  # (not JPEG: its soft edges are no flat block)
+        placement = dict(
+            source=in_form(picture, (255, 255, 255), form, tmp_path / f"{index:02d} {fake.first_name()}.png"),
+            scale=factor * page_h / 200,
+            rotate_deg=fake.random_element([0, 90, -90, 180, fake.random_int(-180, 180)]),
+            flip=fake.boolean(),
+            under=fake.boolean(chance_of_getting_true=25),
+        )
+        # how far the block can reach from the middle of its page, in canvas pixels
+        reach = factor * max(math.hypot(x - page_w / 2, y - page_h / 2) for x in (left, left + width) for y in (top, top + height))
+        side = sides[index % 4]
+        far = min(2.0, 1 + (reach + 6) / 200 + fake.random_int(0, 40) / 100)  # the middle of the page, beyond the canvas
+        along = fake.random_int(20, 80) / 100
+        x, y = {"right": (far, along), "left": (1 - far, along), "below": (along, far), "above": (along, 1 - far)}[side]
+        layer = SketchLayer(x=x, y=y, **placement)
+        there = kit.placed_box(box, (page_w, page_h), (200, 200), layer)
+        assert kit.outside_canvas(there, (200, 200)), "the test's own arithmetic: the item is not outside"
+        whole = kit.whole_box(kit.BODY_BOX, there)
+
+        result = analyze_layers(base, [layer], options)
+        kit.check_guarantees(result, options, extras=[layer])
+        items = [r for r in result.regions if r.layer == 1]
+        assert items, f"item {index}, placed {side} of the canvas, is not in the result"
+        assert distance(max(items, key=lambda r: r.area_px).color, ink) < 60
+        wanted = kit.spread_box(result, whole, there)
+        found = kit.mask_centre(kit.layer_mask(result, 1))
+        assert abs(found[0] + 0.5 - (wanted[0] + wanted[2]) / 2) <= 3 and abs(found[1] + 0.5 - (wanted[1] + wanted[3]) / 2) <= 3, (
+            f"item {index} is at {found}, expected in the middle of {tuple(round(v, 1) for v in wanted)}"
+        )
+        entry = result.layer_boxes[1]
+        assert entry is not None, f"A3: item {index} is shown but has no layer box"
+        off = max(abs(entry[0] - wanted[0]), abs(entry[1] - wanted[1]), abs(entry[2] + 1 - wanted[2]), abs(entry[3] + 1 - wanted[3]))
+        assert off <= 3.5, f"layer_boxes[1] of item {index} is {entry}, expected about {tuple(round(v, 1) for v in wanted)}"
+        # A4: the body keeps its region
+        assert len(result.base_ids) == 1 and result.base_ids[0] is not None
+        body = result.region(result.base_ids[0])
+        assert body.layer == 0 and distance(body.color, kit.GREEN) < 40
+        # A6 does not apply
+        told = [text for text in result.warnings if text not in quiet]
+        assert not any(names_position(text, 1) for text in told), f"item {index}: {told}"
 
 
 def names_position(text: str, position: int) -> bool:

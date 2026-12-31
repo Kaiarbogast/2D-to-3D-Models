@@ -71,7 +71,6 @@ still be seen."""
 _BOX = Image.Resampling.BOX
 
 NOTE_BLANK = "extra {n} has nothing to show: its picture is blank (nothing is drawn on it)"
-NOTE_OFF = "extra {n} has nothing to show: it was placed off the canvas (none of it lies on the base picture)"
 NOTE_COVERED = "extra {n} has nothing to show: it is completely covered by the drawings above it (or rubbed out)"
 NOTE_TINY = "extra {n} has nothing to show: at this size it is too small to leave a mark"
 NOTE_NO_RUB = "extra {n} has nothing to show: it is a rubber, and nothing lies under it to rub out"
@@ -124,16 +123,27 @@ def analyze_layers(
           options)``: the id here of the base region that holds most of
           what can still be seen of it, or None when (almost) nothing can.
         * ``picture`` shows the stack: each drawing's own pixels where it
-          is on top, the base's paper colour everywhere else.
+          is on top, the base's paper colour everywhere else.  Its size
+          follows the same rule as for a single picture, counted in the
+          base picture's own pixels: if one working pixel covers k of
+          them, it has the smallest whole number of pixels per working
+          pixel that is at least k (1 to 4).
           ``background_color`` is the base's paper colour.
         * With no extras the result is that of ``analyze(base, options)``
           plus ``layer_boxes`` (one entry) and ``base_ids`` (every region
           as itself).
-        * An extra with nothing to show - blank, placed where none of it
-          lies on the base picture, completely covered, or too small to
-          leave a mark - is not an error: a warning names its position in
-          ``extras``, counting from 1.  An extra that lies partly on the
-          base picture is kept whole, including what sticks out.
+        * An extra is kept WHEREVER its placement puts it - on the base
+          picture, partly on it, or wholly beside, above or below it (a
+          sword held out beside the piece).  Nothing is cut off: the raster
+          covers everything that was drawn.  The whole stack still has to
+          fit the working size, so the further out an item sits, the
+          smaller - and the more coarsely read - the base drawing becomes;
+          parts of it that shrink below the smallest allowed region size
+          are tidied away like any other speck.
+        * An extra with nothing to show - a blank picture, one completely
+          covered or rubbed out, one too small at this size to leave a
+          mark, or a rubber with nothing under it - is not an error: a
+          warning names its position in ``extras``, counting from 1.
         * The same inputs always give the same result.
 
     Errors
@@ -228,9 +238,11 @@ class _Drawing:
         assert self.located is not None
         return self.step * min(self.located.view.fx, self.located.view.fy)
 
-    def measure(self, canvas: tuple[int, int]) -> bool:
-        """Work out ``extent``.  Returns True when some of the drawing lies
-        on the canvas."""
+    def measure(self) -> bool:
+        """Work out ``extent``.  Returns False when there is no drawing at
+        all (``extent`` is then None).  Where the drawing lands - on the
+        canvas, partly on it or wholly beside it - makes no difference: it
+        is kept wherever it was placed."""
         matrix = self.view_to_canvas()
         rows, cols = np.nonzero(self.own())
         if rows.size == 0:
@@ -245,8 +257,7 @@ class _Drawing:
             float(xs.max()) + half_x,
             float(ys.max()) + half_y,
         )
-        on = (xs >= 0.0) & (xs <= canvas[0]) & (ys >= 0.0) & (ys <= canvas[1])
-        return bool(on.any())
+        return True
 
 
 def _placing(layer: SketchLayer, size: tuple[int, int], canvas: tuple[int, int]) -> tuple[np.ndarray, float]:
@@ -314,7 +325,7 @@ def _run(base: object, extras: object, options: object) -> SketchAnalysis:
     # ---- every extra on its own ----------------------------------------
     bottom = _Drawing(0, image, np.eye(3), 1.0)
     bottom.reader, bottom.located = alone.reader, alone.located
-    bottom.measure(canvas)
+    bottom.measure()
     items = []
     for number, (layer, picture) in enumerate(zip(wanted, pictures), start=1):
         matrix, step = _placing(layer, picture.size, canvas)
@@ -326,8 +337,8 @@ def _run(base: object, extras: object, options: object) -> SketchAnalysis:
         except SketchEmptyError:
             item.note = NOTE_BLANK.format(n=number)
             continue
-        if not item.measure(canvas):
-            item.note = NOTE_BLANK.format(n=number) if item.extent is None else NOTE_OFF.format(n=number)
+        if not item.measure():
+            item.note = NOTE_BLANK.format(n=number)
 
     # ---- one grid of pixels for all of them ------------------------------
     assert bottom.extent is not None
@@ -348,20 +359,28 @@ def _run(base: object, extras: object, options: object) -> SketchAnalysis:
             bottom.reader, bottom.located = coarse, coarse.locate()
         except SketchEmptyError:
             bottom.reader, bottom.located = alone.reader, alone.located
-        bottom.measure(canvas)
+        bottom.measure()
     assert bottom.located is not None and bottom.reader is not None
     view = bottom.located.view
+    pitch_x, pitch_y = view.fx, view.fy  # canvas pixels per grid pixel, before any refining
+    if longest / min(pitch_x, pitch_y) > _ROOM * ANALYSIS_SIDE:
+        # the base could not be read that coarsely (too little of it would be
+        # left to see): it keeps its finer reading, but the grid must not
+        # grow with the distance of an item - it is made as coarse as the
+        # stack needs
+        grow = longest / (min(pitch_x, pitch_y) * ANALYSIS_SIDE)
+        pitch_x, pitch_y = pitch_x * grow, pitch_y * grow
     finer = 1
     placed = [d for d in items if d.note is None]
     if placed:
         finest = min(d.pitch() for d in placed)
-        coarse_pitch = min(view.fx, view.fy)
+        coarse_pitch = min(pitch_x, pitch_y)
         if finest < coarse_pitch:
             room = int(math.floor(ANALYSIS_SIDE / (longest / coarse_pitch)))
             finer = max(1, min(int(math.ceil(coarse_pitch / finest - 1e-6)), _FINER, room))
-    step_x, step_y = view.fx / finer, view.fy / finer  # canvas pixels per grid pixel
-    start_x = view.box[0] + (math.floor((reach[0] - view.box[0]) / view.fx) - 1) * view.fx
-    start_y = view.box[1] + (math.floor((reach[1] - view.box[1]) / view.fy) - 1) * view.fy
+    step_x, step_y = pitch_x / finer, pitch_y / finer  # canvas pixels per grid pixel
+    start_x = view.box[0] + (math.floor((reach[0] - view.box[0]) / pitch_x) - 1) * pitch_x
+    start_y = view.box[1] + (math.floor((reach[1] - view.box[1]) / pitch_y) - 1) * pitch_y
     grid_w = int(math.ceil((reach[2] - start_x) / step_x)) + 1
     grid_h = int(math.ceil((reach[3] - start_y) / step_y)) + 1
     to_grid = shift_scale(1.0 / step_x, -start_x / step_x, 1.0 / step_y, -start_y / step_y)
@@ -376,7 +395,7 @@ def _run(base: object, extras: object, options: object) -> SketchAnalysis:
             except SketchEmptyError:
                 item.note = NOTE_TINY.format(n=item.number)
                 continue
-            if not item.measure(canvas):
+            if not item.measure():
                 item.note = NOTE_TINY.format(n=item.number)
     placed = [d for d in placed if d.note is None]
 
@@ -611,12 +630,10 @@ def _run(base: object, extras: object, options: object) -> SketchAnalysis:
 
     picture = None
     if opts.keep_picture:
-        # the common grid may be coarser than the canvas, which leaves the
-        # size of the stack uncertain by a grid pixel or two: err towards
-        # the smaller answer exactly on a boundary, as a single drawing does
-        coarse = max(step_x, step_y)
-        shown = raster.shown - (2.0 * coarse if coarse > 1.0 else 0.0)
-        picture = _stack_picture(order, raster, to_grid, background, picture_scale(shown, opts.work_size))
+        # rule G12 for a stack: the pixels that count are the canvas's (the
+        # base picture's own), and what one working pixel covers of them is
+        # exactly how the raster was laid out
+        picture = _stack_picture(order, raster, to_grid, background, picture_scale(raster.shown / raster.span))
 
     return SketchAnalysis.from_labels(
         raster.labels,

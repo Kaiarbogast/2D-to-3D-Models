@@ -106,11 +106,15 @@ def analyze(source: SketchSource, options: SketchOptions | None = None) -> Sketc
 
         ``picture`` holds the player's own picture for the same crop: the
         original pixels, resized to a whole number (1 to 4) of picture
-        pixels per working pixel - the smallest that does not shrink the
-        original - with the paper colour wherever the original is
-        see-through or ends.  Its colours are not reduced, cleaned or
-        changed.  With ``options.keep_picture`` False it is None and
-        everything else is the same.
+        pixels per working pixel, with the paper colour wherever the
+        original is see-through or ends.  The number is chosen so that the
+        drawing is never made smaller than it was drawn, as far as 4
+        allows: if one working pixel covers k pixels of the original, it is
+        the smallest whole number that is at least k (1 for a drawing that
+        was not reduced, 4 for one reduced 3.3 times; a k within a hair of
+        a whole number counts as that number).  Its colours are not
+        reduced, cleaned or changed.  With ``options.keep_picture`` False
+        it is None and everything else is the same.
 
         Unusual things are reported in ``warnings`` (never raised): no
         background found, a very small picture that had to be enlarged,
@@ -264,20 +268,22 @@ def kept_scale(reader: Reader, raster: Raster, fx: float, fy: float) -> int:
     """Picture pixels to keep per working pixel (rule G12) for a picture
     read on its own.
 
-    The rule goes by the size of the drawing in the original picture.  A
-    large picture was examined shrunk, which leaves that size uncertain by
-    a pixel or two of the shrunk view (``fx``, ``fy`` = picture pixels per
-    view pixel); if that makes a difference to the answer, the drawing is
-    measured again on the picture at full size.
+    The rule goes by how many pixels of the original one working pixel
+    covers: the size of the drawing in the original picture divided by the
+    working pixels it was scaled onto.  A large picture was examined shrunk,
+    which leaves that size uncertain (too large, if anything) by a pixel or
+    two of the shrunk view (``fx``, ``fy`` = picture pixels per view pixel);
+    if that makes a difference to the answer, the drawing is measured again
+    on the picture at full size.
     """
-    work = reader.opts.work_size
+    span = float(raster.span)
     shown = raster.shown
     slack = 2.0 * max(fx, fy) if max(fx, fy) > 1.0 else 0.0
-    if slack and picture_scale(shown - slack, work) != picture_scale(shown + slack, work):
+    if slack and picture_scale((shown - slack) / span) != picture_scale(shown / span):
         exact = reader.measure(raster.shown_box)
         if exact is not None:
-            shown = exact
-    return picture_scale(shown, work)
+            shown = min(shown, exact)
+    return picture_scale(shown / span)
 
 
 def papery(colors, background, opts: SketchOptions) -> list[bool]:

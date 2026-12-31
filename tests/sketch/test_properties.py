@@ -18,7 +18,7 @@ import string
 
 import numpy as np
 import pytest
-from hypothesis import HealthCheck, assume, given, settings
+from hypothesis import HealthCheck, assume, example, given, settings
 from hypothesis import strategies as st
 from hypothesis.extra import numpy as hnp
 from PIL import Image
@@ -404,7 +404,14 @@ def test_any_flat_page_is_empty(color, h, w, layout):
 
 
 @FEW
-@given(paper=colors, ink=colors, side=st.integers(4, 20), page=st.integers(30, 60), work_size=st.integers(16, 64))
+@given(paper=colors, ink=colors, side=st.integers(4, 40), page=st.integers(50, 80), work_size=st.integers(16, 64))
+# blobs a little bigger than the working size has room for: they are reduced,
+# so their picture must have more than one pixel per working pixel (G12)
+@example(paper=(255, 255, 255), ink=(30, 60, 200), side=15, page=60, work_size=16)
+@example(paper=(255, 255, 255), ink=(30, 60, 200), side=16, page=60, work_size=16)
+@example(paper=(250, 246, 235), ink=(200, 40, 40), side=24, page=60, work_size=24)
+@example(paper=(30, 30, 40), ink=(240, 220, 60), side=32, page=60, work_size=32)
+@example(paper=(255, 255, 255), ink=(20, 120, 60), side=30, page=60, work_size=16)
 def test_one_clear_blob_is_always_found_as_one_region(kit, paper, ink, side, page, work_size):
     assume(kit.color_distance(paper, ink) > 120)  # far beyond the default tolerance of 48
     picture = np.full((page, page, 3), paper, dtype=np.uint8)
@@ -424,10 +431,17 @@ def test_one_clear_blob_is_always_found_as_one_region(kit, paper, ink, side, pag
     kit.check_picture(result, picture, paper=paper)
     c0, _r0, c1, _r1 = result.silhouette_bbox
     on_raster = c1 - c0 + 1  # working pixels across the blob
-    if side <= on_raster - 2:
-        assert result.picture_scale == 1  # the blob was not shrunk, so one picture pixel per working pixel
-    elif side > max(result.width, result.height) + 2:
-        assert result.picture_scale >= 2  # the blob is bigger than the whole raster: the picture keeps more
+    # The scale of the picture follows how much the blob was reduced (revision
+    # 3.1): a blob that was not reduced gets one picture pixel per working
+    # pixel, one reduced k times the smallest whole number that is at least k.
+    # (Blobs whose k is too close to a whole number to be told from outside
+    # are not judged.)
+    expected = kit.picture_scale_for(side, on_raster)
+    if expected is not None:
+        assert result.picture_scale == expected, (
+            f"G12: a blob {side} pixels across takes {on_raster} working pixels, "
+            f"yet the picture has {result.picture_scale} pixels per working pixel"
+        )
     middle = result.picture[result.picture.shape[0] // 2, result.picture.shape[1] // 2]
     if side >= 8:
         assert kit.same_colour(middle, ink), f"the middle of the blob shows {tuple(middle)}, drawn {ink}"
@@ -465,23 +479,25 @@ def test_G12_picture_scale_never_shrinks_the_original_more_than_it_must(kit, lon
     kit.check_guarantees(result, options)
     scale = result.picture_scale
     c0, r0, c1, r1 = result.silhouette_bbox
-    on_raster = max(c1 - c0 + 1, r1 - r0 + 1)  # working pixels the drawing's longer side takes
-    raster = max(result.width, result.height)  # ... and the whole raster, margin included
-    # The smallest scale that does not shrink the original, or the largest
-    # allowed.  The contract can be read two ways - the drawing measured against
-    # the whole raster (its two examples: "1 for a drawing no bigger than the
-    # raster") or against the working pixels it really takes ("does not shrink
-    # the original").  Any scale between the two readings is accepted, with two
-    # working pixels of slack for where exactly the edges fall.
-    if scale < MAX_PICTURE_SCALE:
-        assert scale * (raster + 2) >= long_side, f"scale {scale} shrinks a drawing {long_side} long (raster {raster})"
-    if scale > 1:
-        assert (scale - 1) * (on_raster - 2) < long_side, f"scale {scale - 1} would already have been enough"
-    # and the two cases the contract spells out
+    on_raster = (r1 - r0 + 1) if tall else (c1 - c0 + 1)  # working pixels the drawing's longer side takes
+    # Revision 3.1 settles the rule: with k = how many pixels of the original
+    # one working pixel covers (here long_side / on_raster, give or take the
+    # rounding at the two ends), the scale is the smallest whole number from 1
+    # to MAX_PICTURE_SCALE that is at least k - never smaller, so the player's
+    # drawing is not shrunk, and never larger.  A length whose k is too close
+    # to a whole number to be told from outside is not judged; every other one
+    # must give exactly that scale.
+    expected = kit.picture_scale_for(long_side, on_raster)
+    assume(expected is not None)
+    assert scale == expected, (
+        f"G12: a drawing {long_side} pixels long takes {on_raster} working pixels (reduced about "
+        f"{long_side / on_raster:.2f} times), yet the picture has {scale} pixels per working pixel"
+    )
+    # and the cases the contract spells out
     if long_side <= on_raster - 2:
-        assert scale == 1
+        assert scale == 1  # not reduced
     if long_side >= MAX_PICTURE_SCALE * work_size:
-        assert scale == MAX_PICTURE_SCALE
+        assert scale == MAX_PICTURE_SCALE  # reduced four times or more
 
 
 # ==========================================================================
@@ -1112,6 +1128,69 @@ def test_layers_an_item_on_top_lands_where_the_layer_says(kit, x, y, scale, rota
     )
     per_pixel = kit.stack_scale(result, kit.BODY_BOX)
     assert items[0].area_px == pytest.approx(1200 * scale**2 * per_pixel**2, rel=0.25)
+
+
+_BODY_ALONE: dict = {}
+
+
+def warnings_of_the_body_alone(kit, options) -> tuple:
+    """The warnings of the standard body read without items (worked out once)."""
+    if options.work_size not in _BODY_ALONE:
+        _BODY_ALONE[options.work_size] = analyze(kit.body_picture(), options).warnings
+    return _BODY_ALONE[options.work_size]
+
+
+@FEW
+@given(
+    side=st.sampled_from(["left", "right", "above", "below"]),
+    away=st.floats(0.0, 1.0),
+    along=st.floats(0.2, 0.8),
+    scale=st.floats(0.8, 1.5),
+    rotate_deg=st.sampled_from([0.0, 90.0, 180.0, 270.0, -90.0]) | st.floats(-360.0, 360.0),
+    flip=st.booleans(),
+    under=st.booleans(),
+)
+def test_layers_an_item_placed_outside_the_canvas_is_kept_and_shown(kit, side, away, along, scale, rotate_deg, flip, under):
+    # Revision 3.1: an extra is kept WHEREVER its placement puts it.  The item
+    # is a 40 x 30 block in the middle of its 200 x 200 page, so it ends up
+    # around (x * 200, y * 200) and never reaches further than 38 pixels from
+    # there: from x = 1.2 on (or -0.2 back) all of it lies beside the canvas.
+    far = 1.2 + 0.8 * away  # 1.2 .. 2.0, the limit of x and y
+    x, y = {"right": (far, along), "left": (1 - far, along), "below": (along, far), "above": (along, 1 - far)}[side]
+    box = (80, 85, 120, 115)
+    layer = SketchLayer(source=kit.item_picture(box), x=x, y=y, scale=scale, rotate_deg=rotate_deg, flip=flip, under=under)
+    there = kit.placed_box(box, (200, 200), (200, 200), layer)
+    assert kit.outside_canvas(there, (200, 200))
+    whole = kit.whole_box(kit.BODY_BOX, there)  # everything drawn, in canvas pixels
+    options = SketchOptions(work_size=128)
+    result = analyze_layers(kit.body_picture(), [layer], options)
+    kit.check_guarantees(result, options, extras=[layer])
+
+    # the item is in the result, as its own drawing, where the placement puts it
+    items = [r for r in result.regions if r.layer == 1]
+    assert items, "the item placed outside the canvas is not in the result"
+    assert kit.nearest(max(items, key=lambda r: r.area_px).color) == "red"
+    wanted = kit.spread_box(result, whole, there)
+    found = kit.mask_centre(kit.layer_mask(result, 1))
+    assert abs(found[0] + 0.5 - (wanted[0] + wanted[2]) / 2) <= 2.5 and abs(found[1] + 0.5 - (wanted[1] + wanted[3]) / 2) <= 2.5, (
+        f"the item is at {found}, expected in the middle of {tuple(round(v, 1) for v in wanted)}"
+    )
+    entry = result.layer_boxes[1]
+    assert entry is not None, "A3: the item is shown but has no layer box"
+    off = max(abs(entry[0] - wanted[0]), abs(entry[1] - wanted[1]), abs(entry[2] + 1 - wanted[2]), abs(entry[3] + 1 - wanted[3]))
+    assert off <= 3.5, f"layer_boxes[1] is {entry}, expected about {tuple(round(v, 1) for v in wanted)}"
+
+    # the base keeps its region (A4), beside the item
+    assert len(result.base_ids) == 1 and result.base_ids[0] is not None
+    body = result.region(result.base_ids[0])
+    assert body.layer == 0 and kit.nearest(body.color) == "green"
+    body_box = kit.spread_box(result, whole, kit.BODY_BOX)
+    assert abs(body.centroid[0] + 0.5 - (body_box[0] + body_box[2]) / 2) <= 2.5
+    assert abs(body.centroid[1] + 0.5 - (body_box[1] + body_box[3]) / 2) <= 2.5
+
+    # and nothing is said about extra 1 having nothing to show (A6 does not apply)
+    told = [text for text in result.warnings if text not in warnings_of_the_body_alone(kit, options)]
+    assert not any(re.search(r"(?<!\d)1(?!\d)", text) or "first" in text.lower() for text in told), told
 
 
 @SOME

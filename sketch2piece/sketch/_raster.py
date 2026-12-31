@@ -82,6 +82,14 @@ class Raster:
         return max(self.inner[2] * self.sx, self.inner[3] * self.sy)
 
     @property
+    def span(self) -> int:
+        """How many working pixels that longer side was scaled onto.  So
+        ``shown / span`` is the number of source pixels one working pixel
+        covers - the factor by which the drawing was reduced."""
+        _, _, cols, rows = self.inner
+        return cols if cols * self.sx >= rows * self.sy else rows
+
+    @property
     def shown_box(self) -> tuple[float, float, float, float]:
         """That part of the source, as (left, top, right, bottom)."""
         left, top, cols, rows = self.inner
@@ -196,12 +204,21 @@ def to_raster(
     )
 
 
-def picture_scale(shown: float, work_size: int) -> int:
+_NEARLY = 0.025
+"""A reduction this little above a whole number counts as that whole number.
+(The contract allows up to 0.05; the other half is left as room for the
+pixel or so by which the size of a drawing can be uncertain.)"""
+
+
+def picture_scale(reduced: float) -> int:
     """How many picture pixels to keep per working pixel (rule G12).
 
-    The smallest whole number that does not shrink the original: 1 when the
-    drawing is no more than ``work_size`` source pixels across (``shown``),
-    2 up to twice that, and so on up to MAX_PICTURE_SCALE.
+    ``reduced`` is k: how many pixels of the original one working pixel
+    covers (1 or less when the drawing was not made smaller).  The answer is
+    the smallest whole number that is at least k - so the player's drawing
+    is never made smaller than it was drawn - and never more than
+    MAX_PICTURE_SCALE or less than 1.  A k a hair above a whole number
+    (see ``_NEARLY``) counts as that whole number.
     """
-    wanted = int(math.ceil(shown / float(work_size) - 1e-6))
+    wanted = int(math.ceil(float(reduced) - _NEARLY))
     return max(1, min(MAX_PICTURE_SCALE, wanted))

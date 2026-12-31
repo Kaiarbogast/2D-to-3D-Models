@@ -15,6 +15,9 @@ The helpers fall into three groups:
   picture alone), ``edge_share`` (the one-third rule of G7), drawings with an
   opening in their outline (G13) and the pictures and arithmetic for stacks of
   drawings (``analyze_layers``)
+* revision 3.1: ``picture_scale_for`` (the sum of rule G12 for the picture
+  scale) and the arithmetic for items placed outside the canvas
+  (``placed_box``, ``whole_box``, ``spread_box``)
 """
 
 from __future__ import annotations
@@ -662,6 +665,30 @@ def raster_spot(result, box, x: float, y: float, raster_box=None) -> tuple[float
     )
 
 
+def picture_scale_for(original_long: float, raster_long: int, slack: int = 2) -> int | None:
+    """The picture scale rule G12 asks for - or None when that cannot be told
+    from outside.
+
+    The rule: with k = how many pixels of the original one working pixel
+    covers, the scale is the smallest whole number from 1 to MAX_PICTURE_SCALE
+    that is at least k (MAX_PICTURE_SCALE when k is larger); a k up to 0.05
+    above a whole number may be treated as that whole number.
+
+    From outside k is known only roughly: a drawing ``original_long`` pixels
+    long shows on the region map as ``raster_long`` working pixels, but where
+    exactly its two ends fall inside their pixels cannot be seen, so its true
+    length there is ``raster_long`` give or take ``slack``.  The scale is
+    returned only when every k in that range gives the same answer, with or
+    without the 0.05 allowance - a case that sits clearly inside one band."""
+
+    def needed(k: float) -> int:
+        return int(min(MAX_PICTURE_SCALE, max(1, math.ceil(k - 1e-9))))
+
+    least = needed(original_long / (raster_long + slack) - 0.05)
+    most = needed(original_long / max(1, raster_long - slack))
+    return least if least == most else None
+
+
 def _one_colour_around(arr: np.ndarray, margin: int) -> np.ndarray:
     """True where every pixel within ``margin`` (a square window) has exactly
     the same value in every channel; never True closer than that to the border."""
@@ -806,6 +833,41 @@ def placed(point, frame, canvas_size, layer) -> tuple[float, float]:
     )
 
 
+def placed_box(box, frame, canvas_size, layer) -> tuple[float, float, float, float]:
+    """(left, top, right, bottom), on the base's canvas, of the rectangle
+    ``box`` of an extra's page once the layer has placed it: the box around its
+    four corners (see ``placed``)."""
+    left, top, right, bottom = box
+    spots = [placed(corner, frame, canvas_size, layer) for corner in ((left, top), (right, top), (right, bottom), (left, bottom))]
+    xs, ys = [x for x, _ in spots], [y for _, y in spots]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def whole_box(*boxes) -> tuple[float, float, float, float]:
+    """The box around several boxes, each (left, top, right, bottom)."""
+    return min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)
+
+
+def outside_canvas(box, canvas_size) -> bool:
+    """Does the box (left, top, right, bottom, in canvas pixels) lie wholly
+    beside, above or below the canvas?"""
+    width, height = canvas_size
+    return box[2] <= 0 or box[0] >= width or box[3] <= 0 or box[1] >= height
+
+
+def spread_box(result, whole, box) -> tuple[float, float, float, float]:
+    """Where the box ``box`` of the base's canvas must lie on the region map
+    of a stack whose drawings TOGETHER fill the box ``whole`` of that canvas
+    (both left, top, right, bottom in canvas pixels; ``whole`` may reach far
+    outside the canvas).  Everything drawn is matched with ``silhouette_bbox``,
+    so the answer is good to a pixel however far apart the drawings lie.
+    Returns (col_min, row_min, col_max, row_max) as fractions, right and bottom
+    exclusive."""
+    c0, r0 = raster_spot(result, whole, box[0], box[1])
+    c1, r1 = raster_spot(result, whole, box[2], box[3])
+    return c0, r0, c1, r1
+
+
 def stack_spot(result, base_box, x: float, y: float) -> tuple[float, float]:
     """(col, row) on the region map of a stack for the spot (x, y) of the base's
     canvas.  Uses ``layer_boxes[0]`` - the box of everything the base drew."""
@@ -938,4 +1000,9 @@ def kit() -> SimpleNamespace:
         region_at=region_at,
         picture_at=picture_at,
         same_colour=same_colour,
+        picture_scale_for=picture_scale_for,
+        placed_box=placed_box,
+        whole_box=whole_box,
+        outside_canvas=outside_canvas,
+        spread_box=spread_box,
     )

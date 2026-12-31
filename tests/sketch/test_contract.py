@@ -18,6 +18,13 @@ Revision 3 of the contract added three more parts at the end of the file:
 5. ``analyze_layers`` - a base drawing with items stacked on it (A1-A7) and
    every documented error.
 
+Revision 3.1 settled three wordings, and the tests follow: the picture scale
+is given by a sum (G12 - the smallest whole number that is at least the factor
+by which the drawing was reduced); an item is kept wherever it is placed, also
+wholly outside the canvas, so only a blank item or one completely covered or
+rubbed out has "nothing to show" (SketchLayer, A6); and every closed opening is
+reported, hairline breaks included, unless ``gap_ratio`` is 0 (G13).
+
 Test names carry the rule they check (``test_G4_...``, ``test_A3_...``).
 """
 
@@ -2537,6 +2544,42 @@ def test_G7_a_broad_coloured_band_across_a_body_is_no_stroke(kit):
     assert all(r.kind is FILL for r in result.regions)
 
 
+# what lies along the sky-blue line (above it, below it)
+LINES_ALONG = {
+    "a_black_line": ("BLACK", None),
+    "another_coloured_line": ("ORANGE", None),
+    "a_black_line_on_either_side": ("BLACK", "BLACK"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(LINES_ALONG))
+def test_G7_edge_against_other_lines_does_not_make_a_coloured_line_an_outline(kit, case):
+    # revision 3.1: only edge that lies against SOLID SHAPES counts towards the
+    # one-third share - not edge against a dark line or against another stroke.
+    # A sky-blue line with other lines running along it, all of them on bare
+    # paper away from the blob, is drawn around or across nothing: a solid shape.
+    above, below = (None if name is None else getattr(kit, name) for name in LINES_ALONG[case])
+    page = kit.canvas(160, 300)
+    kit.put_rect(page, 20, 30, 70, 80, kit.GREEN)  # a blob, apart from the lines
+    kit.put_rect(page, 100, 100, 106, 220, above)
+    kit.put_rect(page, 106, 100, 112, 220, kit.SKY)  # 120 long, 6 thick
+    if below is not None:
+        kit.put_rect(page, 112, 100, 118, 220, below)
+    result = analyze(page, BIG)
+    kit.check_guarantees(result, BIG)
+    lines = [r for r in result.regions if kit.nearest(r.color) == "sky"]
+    assert len(lines) == 1 and len(result.regions) == (4 if below is not None else 3)
+    line = lines[0]
+    # counted on the returned map: well over a third of its edge lies against other regions ...
+    assert kit.edge_share(result.labels, line.id) > 1 / 3 + 0.1
+    # ... but every one of them is a line itself, not a shape
+    others = [result.region(i) for i in line.neighbors]
+    assert others and all(r.bbox[2] - r.bbox[0] + 1 >= 8 * (r.bbox[3] - r.bbox[1] + 1) for r in others)
+    assert line.kind is FILL, f"the sky-blue line lies against lines only, yet it is {line.kind.value}"
+    for r in others:  # a dark line is line art whatever lies beside it; a coloured one stands on its own here too
+        assert r.kind is (OUTLINE if kit.nearest(r.color) == "black" else FILL), f"{r.color} is {r.kind.value}"
+
+
 @pytest.mark.parametrize("line_name", ["SKY", "ORANGE"])
 def test_G7_a_figure_outlined_in_colour_reads_like_one_outlined_in_black(kit, line_name):
     colours = dict(body=kit.GREEN, wing_color=kit.RED, eye_color=kit.WHITE, line=getattr(kit, line_name))
@@ -2556,23 +2599,45 @@ def two_tone(kit, height: int, width: int) -> np.ndarray:
     return page
 
 
+# Revision 3.1 gives the sum.  With k = how many pixels of the original one
+# working pixel covers, the scale is the smallest whole number from 1 to
+# MAX_PICTURE_SCALE that is at least k.  The drawing fills the raster but for a
+# margin (G2: its longer side takes work_size - 6 to work_size - 2 working
+# pixels), so k is known in advance to lie between side / work_size and
+# side / (work_size - 8).  Every case below sits clearly inside one band: both
+# ends of that range give the same scale, also with the allowance that a k up
+# to 0.05 above a whole number may count as that whole number.
 PICTURE_SCALES = [
     # longer side of the drawing in the original, work size, picture pixels per working pixel
     (40, 64, 1),
     (56, 64, 1),
+    (70, 64, 2),  # reduced a little: already two picture pixels per working pixel
     (90, 64, 2),
     (112, 64, 2),
+    (134, 64, 3),  # a little more than twice
     (150, 64, 3),
+    (200, 64, 4),  # the contract's example: reduced about 3.3 times gets 4
     (230, 64, 4),
-    (300, 64, 4),
+    (300, 64, 4),  # reduced more than 4 times: the cap
     (640, 64, 4),
     (100, 128, 1),
+    (140, 128, 2),
     (200, 128, 2),
+    (270, 128, 3),
     (330, 128, 3),
+    (400, 128, 4),
     (520, 128, 4),
     (200, 256, 1),
     (400, 256, 2),
 ]
+
+
+def test_the_picture_scale_cases_sit_clearly_inside_their_bands():
+    # a check of the table itself: see the comment above it
+    for side, work_size, expected in PICTURE_SCALES:
+        k_low, k_high = side / work_size, side / (work_size - 8)
+        assert min(MAX_PICTURE_SCALE, max(1, math.ceil(k_low - 0.05))) == expected, (side, work_size)
+        assert min(MAX_PICTURE_SCALE, max(1, math.ceil(k_high))) == expected, (side, work_size)
 
 
 @pytest.mark.parametrize("side,work_size,expected", PICTURE_SCALES)
@@ -2583,6 +2648,39 @@ def test_G12_picture_scale_is_the_smallest_that_does_not_shrink_the_original(kit
         kit.check_guarantees(result, options)
         assert result.picture_scale == expected, f"a drawing {width} x {height} read at {work_size}"
         assert result.picture.shape == (result.height * expected, result.width * expected, 3)
+
+
+@pytest.mark.parametrize("work_size,step", [(24, 1), (40, 2), (64, 3)])
+def test_G12_picture_scale_follows_how_much_the_drawing_was_reduced(kit, work_size, step):
+    """Drawings of every length from half the working size to 4.6 times it.
+    How much each was reduced is measured on the result itself: a drawing
+    ``side`` pixels long that takes ``on_raster`` working pixels was reduced
+    side / on_raster times, give or take the rounding at its two ends.  Only
+    the lengths that sit clearly inside one band are judged
+    (``kit.picture_scale_for``); for those the scale must be exactly the one
+    the sum gives - never smaller (the player's drawing would be shrunk) and
+    never larger (it is the SMALLEST such number)."""
+    options = SketchOptions(work_size=work_size)
+    sides = list(range(work_size // 2, int(4.6 * work_size) + 1, step))
+    judged = {scale: 0 for scale in range(1, MAX_PICTURE_SCALE + 1)}
+    for side in sides:
+        page = kit.canvas(side // 2 + 16, side + 16)
+        kit.put_rect(page, 8, 8, 8 + side // 2, 8 + side, kit.SKY)  # ``side`` long, half as high
+        result = analyze(page, options)
+        kit.check_guarantees(result, options)
+        c0, _r0, c1, _r1 = result.silhouette_bbox
+        on_raster = c1 - c0 + 1
+        expected = kit.picture_scale_for(side, on_raster)
+        if expected is None:
+            continue  # too close to a whole number to be told from outside
+        assert result.picture_scale == expected, (
+            f"G12: a drawing {side} pixels long takes {on_raster} working pixels at work size {work_size} - it was "
+            f"reduced about {side / on_raster:.2f} times - but the picture has {result.picture_scale} pixels per working pixel"
+        )
+        judged[expected] += 1
+    # whatever margin the reader leaves (G2), most lengths can be judged, and every scale often enough
+    assert sum(judged.values()) >= 0.6 * len(sides), judged
+    assert min(judged.values()) >= 5, judged
 
 
 # crisp standard drawings (flat colours, nothing dropped), and their paper where
@@ -2872,6 +2970,25 @@ def test_G13_warning_says_an_opening_was_treated_as_closed(kit):
         assert len(other.warnings) < len(enclosed.warnings)
 
 
+def test_G13_a_hairline_break_that_was_bridged_is_reported_too(kit):
+    # revision 3.1: EVERY closed opening is reported, also one that is only a
+    # hairline break bridged by ``close_gaps_px``; with ``gap_ratio`` 0 the
+    # hairline break is bridged exactly as before, without a warning
+    broken, whole = kit.square_ring(2), kit.square_ring(0)  # a break of two pixels, about two working pixels
+    quiet = SketchOptions(work_size=128, gap_ratio=0)
+    bridged = analyze(broken, BIG)
+    kit.check_guarantees(bridged, BIG)
+    assert kit.fill_ratio(bridged) > 0.9  # read as a closed, solid shape
+    told = set(bridged.warnings) - set(analyze(whole, BIG).warnings)
+    assert told, f"G13: the bridged hairline break was not reported (warnings: {bridged.warnings})"
+
+    silent = analyze(broken, quiet)
+    kit.check_guarantees(silent, quiet)
+    assert kit.fill_ratio(silent) > 0.9  # still bridged ...
+    assert silent.warnings == analyze(whole, quiet).warnings, "G13: gap_ratio 0 must bridge a hairline break without a warning"
+    assert not told & set(silent.warnings)
+
+
 @pytest.mark.parametrize("turns", [0, 1, 2, 3])
 def test_G13_the_opening_may_face_any_way(kit, turns):
     upright, facts = kit.ring_with_gap(0.12)
@@ -2921,6 +3038,10 @@ def test_G13_same_input_same_result(kit):
 # 200 x 200 page - the canvas - columns 60..140, rows 40..160.  Spots are given
 # in canvas pixels and looked up on the result through ``layer_boxes[0]``, the
 # box of everything the base drew (``kit.stack_spot``).
+# Revision 3.1: an item is kept wherever its placement puts it, wholly outside
+# the canvas too; only a blank item, or one completely covered or rubbed out,
+# has "nothing to show" (A6).  Where items lie far from the base, spots are
+# looked up through the box of EVERYTHING drawn instead (``kit.spread_box``).
 CANVAS = (200, 200)  # width, height
 ITEM_BOX = (130, 50, 170, 80)  # left, top, right, bottom of the standard item on its own page
 ITEM_CENTRE = (150, 65)
@@ -3111,6 +3232,170 @@ def test_what_ends_up_outside_the_canvas_is_kept_not_cut_off(kit, placement):
     width, height = items[0].bbox[2] - items[0].bbox[0] + 1, items[0].bbox[3] - items[0].bbox[1] + 1
     assert width == pytest.approx(40 * per_pixel, abs=3.5)  # all of it, not only the part on the canvas
     assert height == pytest.approx(30 * per_pixel, abs=3.5)
+
+
+# ---- revision 3.1: an item is kept WHEREVER it is placed --------------------------------
+# The standard item is drawn at columns 130..170, rows 50..80 of its 200 x 200
+# page.  Each placement below puts ALL of it outside the 200 x 200 canvas, on
+# every side, up to the limits of x, y and scale.
+OUTSIDE = {
+    "to_the_right": {"x": 1.6},
+    "to_the_left": {"x": -0.6},
+    "above": {"y": -0.6},
+    "below": {"y": 1.6},
+    "just_past_the_right_edge": {"x": 0.86},  # its page still overlaps the canvas, its drawing does not
+    "just_above_the_top_edge": {"y": 0.08},
+    "as_far_right_as_allowed": {"x": 2.0},
+    "as_far_left_as_allowed": {"x": -1.0},
+    "as_high_as_allowed": {"y": -1.0},
+    "as_low_as_allowed": {"y": 2.0},
+    "far_corner": {"x": 2.0, "y": 2.0},
+    "other_far_corner": {"x": -1.0, "y": -1.0},
+    "turned_and_mirrored": {"x": 1.5, "y": 0.3, "rotate_deg": 90, "flip": True, "scale": 0.8},
+    "twice_the_size": {"x": 1.9, "scale": 2.0},
+    "behind_the_base": {"x": -0.6, "y": 0.7, "under": True},  # "under", but nothing covers it out there
+}
+
+
+@pytest.fixture(scope="module")
+def a6_texts(kit):
+    """What the module says about an extra with nothing to show at position 1
+    (a blank page), and the warnings of the same stack with an ordinary item:
+    (the A6 texts, the ordinary warnings)."""
+    base = kit.body_picture()
+    usual = analyze_layers(base, [SketchLayer(source=kit.item_picture(ITEM_BOX))], BIG)
+    blank = analyze_layers(base, [SketchLayer(source=kit.canvas(64, 64))], BIG)
+    texts = [text for text in blank.warnings if text not in usual.warnings]
+    assert texts and any(position_named(text, 1) for text in texts), f"A6: a blank extra is not reported: {blank.warnings}"
+    return texts, usual.warnings
+
+
+def picture_in(result, box) -> tuple[int, int, int]:
+    """The colour the kept picture shows in the middle of a box of the region
+    map (col_min, row_min, col_max, row_max as fractions)."""
+    scale = result.picture_scale
+    col, row = int((box[0] + box[2]) / 2), int((box[1] + box[3]) / 2)
+    pixel = result.picture[row * scale + scale // 2, col * scale + scale // 2]
+    return int(pixel[0]), int(pixel[1]), int(pixel[2])
+
+
+@pytest.mark.parametrize("case", sorted(OUTSIDE))
+def test_an_item_placed_wholly_outside_the_canvas_is_kept_and_shown_there(kit, case, a6_texts):
+    layer = SketchLayer(source=kit.item_picture(ITEM_BOX), **OUTSIDE[case])
+    there = kit.placed_box(ITEM_BOX, CANVAS, CANVAS, layer)  # where the item ends up, in canvas pixels
+    assert kit.outside_canvas(there, CANVAS)  # all of it lies beside, above or below the canvas
+    whole = kit.whole_box(kit.BODY_BOX, there)  # everything drawn: the body and the item
+    result = stack(kit, kit.body_picture(), [layer])
+
+    # the item: a region of its own layer, where the placement puts it, all of it
+    items = of_layer(result, 1)
+    assert items, "the item placed outside the canvas is not in the result"
+    assert len(items) == 1, f"{len(items)} regions came from the item"
+    item = items[0]
+    assert kit.color_distance(item.color, kit.RED) < 60
+    wanted = kit.spread_box(result, whole, there)
+    assert_box(item.bbox, wanted, slack=2.5, what="the item's region")
+    assert_box(result.layer_boxes[1], wanted, slack=2.5, what="layer_boxes[1]")
+    c0, r0, c1, r1 = result.silhouette_bbox
+    per_pixel = max(c1 - c0 + 1, r1 - r0 + 1) / max(whole[2] - whole[0], whole[3] - whole[1])
+    drawn = (there[2] - there[0]) * (there[3] - there[1])
+    assert item.area_px == pytest.approx(drawn * per_pixel**2, rel=0.3), "the item was cut or resized"
+
+    # the base: one green region, where it belongs beside the item (read coarser: G1 holds for the whole stack)
+    rest = of_layer(result, 0)
+    assert len(rest) == 1 and len(result.regions) == 2
+    assert kit.nearest(rest[0].color) == "green"
+    wanted_body = kit.spread_box(result, whole, kit.BODY_BOX)
+    assert_box(rest[0].bbox, wanted_body, slack=2.5, what="the base's region")
+    assert_box(result.layer_boxes[0], wanted_body, slack=2.5, what="layer_boxes[0]")
+    assert result.base_box == result.layer_boxes[0]
+    assert result.base_ids == (rest[0].id,)  # A4: the base's region keeps its successor
+
+    # A5: the picture shows both
+    assert kit.same_colour(picture_in(result, wanted), kit.RED)
+    assert kit.same_colour(picture_in(result, wanted_body), kit.GREEN)
+
+    # A6 does not apply: no warning that this extra has nothing to show
+    texts, usual = a6_texts
+    told = [text for text in result.warnings if text not in usual]
+    assert not any(text in texts for text in told), f"A6: an item outside the canvas is not 'nothing to show': {told}"
+    assert not any(position_named(text, 1) for text in told), f"a warning about extra 1, which is shown: {told}"
+
+
+@pytest.mark.parametrize("case", ["half_size_page", "double_size_page", "narrow_page", "wide_page"])
+def test_an_item_on_a_page_of_another_size_is_kept_outside_the_canvas_too(kit, case):
+    frame, box = FRAMES[case]
+    for placement in ({"x": 1.7, "y": 0.4}, {"x": 0.3, "y": -0.7}):
+        layer = SketchLayer(source=kit.item_picture(box, size=(frame[1], frame[0])), **placement)
+        there = kit.placed_box(box, frame, CANVAS, layer)
+        assert kit.outside_canvas(there, CANVAS)
+        whole = kit.whole_box(kit.BODY_BOX, there)
+        result = stack(kit, kit.body_picture(), [layer])
+        items = of_layer(result, 1)
+        assert len(items) == 1, f"{len(items)} regions came from the item"
+        wanted = kit.spread_box(result, whole, there)
+        assert_box(items[0].bbox, wanted, slack=2.5, what="the item's region")
+        assert_box(result.layer_boxes[1], wanted, slack=2.5, what="layer_boxes[1]")
+        assert result.base_ids == (of_layer(result, 0)[0].id,)
+
+
+def test_items_on_all_four_sides_of_the_canvas_are_all_kept(kit):
+    colours = (kit.RED, kit.PURPLE, kit.SKY, kit.YELLOW)
+    colour_names = ("red", "purple", "sky", "yellow")
+    places = ({"x": 1.6}, {"x": -0.6}, {"y": -0.6}, {"y": 1.6})
+    extras = [SketchLayer(source=kit.item_picture(ITEM_BOX, colour), **place) for colour, place in zip(colours, places)]
+    boxes = [kit.placed_box(ITEM_BOX, CANVAS, CANVAS, layer) for layer in extras]
+    assert all(kit.outside_canvas(box, CANVAS) for box in boxes)
+    whole = kit.whole_box(kit.BODY_BOX, *boxes)
+    options = SketchOptions(work_size=256)
+    result = stack(kit, kit.body_picture(), extras, options)
+    assert len(result.layer_boxes) == 5 and None not in result.layer_boxes
+    for position, (there, name) in enumerate(zip(boxes, colour_names), start=1):
+        found = of_layer(result, position)
+        assert len(found) == 1 and kit.nearest(found[0].color) == name, f"extra {position}"
+        wanted = kit.spread_box(result, whole, there)
+        assert_box(found[0].bbox, wanted, slack=2.5, what=f"the region of extra {position}")
+        assert_box(result.layer_boxes[position], wanted, slack=2.5, what=f"layer_boxes[{position}]")
+    body = of_layer(result, 0)
+    assert len(body) == 1 and kit.nearest(body[0].color) == "green" and result.base_ids == (body[0].id,)
+    assert_box(body[0].bbox, kit.spread_box(result, whole, kit.BODY_BOX), slack=2.5, what="the base's region")
+    assert len(result.regions) == 5
+    alone = analyze(kit.body_picture(), options)
+    told = [text for text in result.warnings if text not in alone.warnings]
+    assert not any(position_named(text, position) for text in told for position in (1, 2, 3, 4)), told
+
+
+@pytest.mark.parametrize("case", ["to_the_right", "below", "other_far_corner", "turned_and_mirrored"])
+def test_an_item_outside_the_canvas_reads_like_the_same_stack_on_a_bigger_page(kit, case):
+    # The same body on a page with 300 more pixels of paper on every side: on
+    # THAT canvas the item's spot is inside.  It is the same stack of drawings,
+    # so it must read the same - being outside the canvas makes no difference.
+    pad, big = 300, 800
+    outside_layer = SketchLayer(source=kit.item_picture(ITEM_BOX), **OUTSIDE[case])
+    on_the_big_page = {
+        "x": (outside_layer.x * 200 + pad) / big,
+        "y": (outside_layer.y * 200 + pad) / big,
+        "scale": outside_layer.scale * 200 / big,
+    }
+    inside_layer = SketchLayer(source=kit.item_picture(ITEM_BOX), **{**OUTSIDE[case], **on_the_big_page})
+    assert 0 < inside_layer.x < 1 and 0 < inside_layer.y < 1
+    big_page = kit.canvas(big, big)
+    big_page[pad : pad + 200, pad : pad + 200] = kit.body_picture()
+
+    outside = stack(kit, kit.body_picture(), [outside_layer])
+    inside = stack(kit, big_page, [inside_layer])
+    assert abs(outside.width - inside.width) <= 1 and abs(outside.height - inside.height) <= 1
+    assert len(outside.regions) == len(inside.regions) == 2
+    for a, b in zip(outside.regions, inside.regions):
+        assert (a.layer, a.kind) == (b.layer, b.kind)
+        assert kit.color_distance(a.color, b.color) < 10
+        assert a.area_px == pytest.approx(b.area_px, rel=0.05)
+        assert max(abs(x - y) for x, y in zip(a.bbox, b.bbox)) <= 1
+    for a, b in zip(outside.layer_boxes, inside.layer_boxes):
+        assert a is not None and b is not None and max(abs(x - y) for x, y in zip(a, b)) <= 1
+    assert outside.base_ids == inside.base_ids
+    assert outside.warnings == inside.warnings
+    assert outside.picture_scale == inside.picture_scale
 
 
 # ---- stacking: under, on top, order --------------------------------------------------
@@ -3442,6 +3727,29 @@ def test_A4_base_ids_are_untouched_by_an_item_behind_the_base(kit):
         assert successor(kit, alone, result, name).id == part(kit, result, name).id
 
 
+@pytest.mark.parametrize("place", [{"x": 1.6}, {"x": -0.6}, {"y": -0.6}, {"y": 1.7}], ids=["right", "left", "above", "below"])
+def test_A4_base_ids_keep_every_region_when_an_item_is_placed_outside_the_canvas(kit, place):
+    # revision 3.1: the item beside the canvas is kept, the piece is read at a
+    # coarser resolution - and every region of the base still has its successor
+    base = piece(kit)
+    options = SketchOptions(work_size=256)
+    alone = analyze(base, options)
+    assert len(alone.regions) == 3
+    layer = SketchLayer(source=kit.item_picture(ITEM_BOX, kit.PURPLE), **place)
+    assert kit.outside_canvas(kit.placed_box(ITEM_BOX, CANVAS, CANVAS, layer), CANVAS)
+    result = stack(kit, base, [layer], options)
+    assert len(of_layer(result, 1)) == 1
+    assert len(result.base_ids) == 3 and None not in result.base_ids and len(set(result.base_ids)) == 3
+    base_area = sum(r.area_px for r in of_layer(result, 0))
+    for name in ("green", "yellow", "sky"):
+        old, new = part(kit, alone, name), successor(kit, alone, result, name)
+        assert new.layer == 0 and kit.color_distance(new.color, old.color) < 20
+        assert new.id == part(kit, result, name).id
+        # the same share of the base drawing (looser than the contract's "few
+        # per cent": the piece is read at a coarser resolution here)
+        assert new.area_px / base_area == pytest.approx(old.area_px / alone.silhouette_area_px, rel=0.1)
+
+
 def test_A4_base_ids_name_the_part_that_holds_most_of_what_is_left(kit):
     base = kit.body_picture()
     band = SketchLayer(source=kit.item_picture((40, 60, 160, 80)))  # cuts the body into a small and a large part
@@ -3459,9 +3767,11 @@ NOTHING_TO_SHOW = {
     "see_through_page": lambda kit: SketchLayer(source=np.zeros((120, 120, 4), dtype=np.uint8)),
     "coloured_page": lambda kit: SketchLayer(source=kit.canvas(80, 100, PALE_BLUE), x=0.3, rotate_deg=40),
     "grey_page": lambda kit: SketchLayer(source=np.full((90, 90), 128, dtype=np.uint8), under=True),
-    "far_off_the_corner": lambda kit: SketchLayer(source=kit.item_picture((80, 80, 120, 120)), x=2.0, y=2.0, scale=0.2),
-    "far_off_the_other_corner": lambda kit: SketchLayer(source=kit.item_picture((80, 80, 120, 120)), x=-1.0, y=-1.0, scale=0.2),
-    "far_off_to_the_right": lambda kit: SketchLayer(source=kit.item_picture((80, 80, 120, 120)), x=2.0, scale=0.3),
+    # (revision 3.1: an item placed outside the canvas is NOT such a case any
+    # more - see OUTSIDE above.  A blank page stays blank wherever it is put,
+    # and it must not make the raster any larger.)
+    "white_page_far_outside": lambda kit: SketchLayer(source=kit.canvas(120, 120), x=2.0, y=-1.0),
+    "coloured_page_beside_the_canvas": lambda kit: SketchLayer(source=kit.canvas(80, 100, PALE_BLUE), x=-0.8, scale=2.0),
 }
 
 
@@ -3549,6 +3859,26 @@ def test_A6_a_completely_covered_extra_gives_a_warning_and_keeps_its_box(kit):
     assert_box(result.layer_boxes[2], wanted_box(kit, result, behind, box=(80, 60, 120, 100)), what="layer_boxes[2]")
     told = [text for text in result.warnings if text not in without.warnings]
     assert any(position_named(text, 2) for text in told), f"A6: no warning names extra 2: {told}"
+
+
+def test_A6_a_completely_rubbed_out_extra_gives_a_warning_and_keeps_its_box(kit):
+    base = kit.body_picture()
+    badge = SketchLayer(source=kit.item_picture((65, 125, 85, 150), kit.PURPLE))  # extra 1: stays
+    patch_box = (115, 90, 140, 110)  # on the body, at its right edge
+    patch = SketchLayer(source=kit.item_picture(patch_box))  # extra 2
+    # extra 3: a rubber over all of the patch, reaching past the body's edge (a notch, not a hole)
+    rubber = SketchLayer(source=kit.item_picture((105, 80, 160, 120), kit.BLACK), erase=True)
+    without = stack(kit, base, [badge, patch])
+    assert len(of_layer(without, 2)) == 1
+    result = stack(kit, base, [badge, patch, rubber])
+    assert of_layer(result, 2) == [] and of_layer(result, 3) == []  # rubbed out; and a rubber has no regions
+    assert len(of_layer(result, 1)) == 1
+    assert kit.layer_at(result, kit.BODY_BOX, 128, 100) is None  # paper where the patch was
+    assert kit.layer_at(result, kit.BODY_BOX, 90, 100) == 0
+    # A3: its box is that of everything it drew - before rubbing out
+    assert_box(result.layer_boxes[2], wanted_box(kit, result, patch, box=patch_box), what="layer_boxes[2]")
+    told = [text for text in result.warnings if text not in without.warnings]
+    assert any(position_named(text, 2) for text in told), f"A6: no warning names the rubbed-out extra 2: {told}"
 
 
 # ---- the limits and the forms of the inputs ------------------------------------------------------

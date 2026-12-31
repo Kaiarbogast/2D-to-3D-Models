@@ -633,6 +633,14 @@ def normal_z(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
     it, each weighted by the triangle's area, scaled to length 1 (exactly the
     definition in contracts/shape.py).  A vertex whose normals cancel out
     gets 0."""
+    return normals(vertices, faces)[:, 2]
+
+
+def normals(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """The normal of every vertex, (n, 3) float64, as defined in
+    contracts/shape.py: the sum of the normals of the triangles around it,
+    each weighted by the triangle's area, scaled to length 1.  A vertex whose
+    normals cancel out gets (0, 0, 0)."""
     v = vertices.astype(np.float64)
     f = faces.astype(np.int64)
     a = v[f[:, 0]]
@@ -643,7 +651,7 @@ def normal_z(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
         for corner in range(3):
             total[:, axis] += np.bincount(f[:, corner], weights=cross[:, axis], minlength=n)
     length = np.sqrt((total * total).sum(axis=1))
-    return np.where(length > 0.0, total[:, 2] / np.where(length > 0.0, length, 1.0), 0.0)
+    return np.where((length > 0.0)[:, None], total / np.where(length > 0.0, length, 1.0)[:, None], 0.0)
 
 
 def signed_volume(vertices: np.ndarray, faces: np.ndarray) -> float:

@@ -1,10 +1,18 @@
 """Contract tests for the ``shape`` module (black box).
 
-Source of truth: contracts/shape.py (rules G1-G15, "forgiving the recipe",
+Source of truth: contracts/shape.py (rules G1-G17, "forgiving the recipe",
 errors), contracts/recipe.py (meaning of the recipe words), contracts/sketch.py
-(how a drawing is described) and contracts/mesh.py (the model, with its
-optional texture).  Every numbered rule has at least one test whose name
-carries the rule number.
+(how a drawing is described, with the player's own picture and the boxes of
+stacked items) and contracts/mesh.py (the model, with its optional texture).
+Every numbered rule has at least one test whose name carries the rule number.
+
+Revision 3 of the contract is covered in the second half of the file (from
+"Revision 3: a reference piece made by hand" on): the picture on the front
+(G14 b), strokes on their own (G13 / G9), a flat front part (G16), stacked
+items (``layer_boxes`` / ``base_box``), nothing drawn is lost (G17) and the
+grid by the drawing's longer side (G15).  Where a rule is checked against the
+drawing, "THE SPOT IN FRONT OF A POINT" is used exactly as written: spots are
+measured DOWN from the top.
 
 TEST DEFAULTS.  In this file ``Recipe(...)`` and ``Tuning(...)`` are small
 wrappers round the contract's classes that ask for the finest grid
@@ -512,11 +520,21 @@ def test_G8_stand_half_width_is_at_least_018_of_the_height(built, kit, base, hei
 @pytest.mark.parametrize("base_scale", [None, 0.5, 1.0, 2.0, 3.0], ids=lambda v: f"scale-{v}")
 def test_G8_stand_width_follows_the_drawing_and_base_scale(built, kit, base, base_scale):
     """A wide drawing (31 x 13 pixels): R = 0.5 * base_scale * W with
-    W = 31 pixels * stats.pixel_mm.  ``None`` = the default base_scale, 0.85."""
+    W = 31 pixels * stats.pixel_mm.  ``None`` = the default base_scale, 0.85.
+
+    The stand is 12 mm high.  G15 (revision 3) sizes the grid by the LONGER
+    side, so this drawing is built on a grid of about one working pixel
+    (2 mm): the "not wider than R" half of G8 speaks only of vertices more
+    than two grid spacings below the stand's top, and a stand of the default
+    3.2 mm would have none."""
     an = kit.analysis("wide_ellipse")
     c0, _, c1, _ = an.silhouette_bbox
-    height = 40.0
-    tuning = Tuning(height_mm=height) if base_scale is None else Tuning(height_mm=height, base_scale=base_scale)
+    height, stand = 40.0, 12.0
+    tuning = (
+        Tuning(height_mm=height, base_height_mm=stand)
+        if base_scale is None
+        else Tuning(height_mm=height, base_height_mm=stand, base_scale=base_scale)
+    )
     scale = 0.85 if base_scale is None else base_scale
     assert tuning.base_scale == scale
     recipe = Recipe(base=base, tuning=tuning)
@@ -529,23 +547,32 @@ def test_G8_stand_width_follows_the_drawing_and_base_scale(built, kit, base, bas
     assert depth >= 1.9 * r * 0.9999, f"G8: Z size {depth:.3f} mm, need at least 1.9 R = {1.9 * r:.3f}"
     grid = result.stats.voxel_mm
     m = result.mesh
-    low = m.vertices[:, 1] < 0.08 * height - 2.0 * grid
-    assert low.any(), "the stand is 3.2 mm high: some of its vertices lie more than two grid spacings below its top"
+    low = m.vertices[:, 1] < stand - 2.0 * grid
+    assert low.any(), "the stand is 12 mm high: its underside lies more than two grid spacings below its top"
     assert float(np.abs(m.vertices[low, 0]).max()) <= (r + grid) * 1.0001, "G8: the stand is wider than R (X)"
     assert float(np.abs(m.vertices[low, 2]).max()) <= (r + grid) * 1.0001, "G8: the stand is wider than R (Z)"
 
 
 def test_G8_the_default_base_scale_is_085(build, kit):
     """recipe.py: ``base_scale`` defaults to 0.85; with ``recipe=None`` the
-    stand of a wide drawing is 0.85 of the drawing's width."""
-    assert ContractTuning().base_scale == 0.85
-    an = kit.analysis("wide_ellipse")
+    stand of a wide drawing is 0.85 of the drawing's width.
+
+    The drawing is 128 x 56 pixels: with the default recipe (mesh_step 2,
+    height 40 mm) the grid is 2 working pixels = 1.3 mm, so the underside of
+    the default 3.2 mm stand lies more than two grid spacings below its top
+    and the "not wider than R" half of G8 has something to speak about."""
+    assert ContractTuning().base_scale == 0.85 and ContractTuning().mesh_step == 2 and ContractTuning().height_mm == 40.0
+    lab = np.zeros((60, 132), dtype=np.uint8)
+    lab[kit.ellipse_mask(60, 132, 65.5, 29.5, 63.5, 27.5)] = 1
+    an = kit.make(lab, [kit.ORANGE])
+    c0, r0, c1, r1 = an.silhouette_bbox
+    assert (c1 - c0 + 1, r1 - r0 + 1) == (128, 56)
     result = build(an)
-    r = 0.5 * 0.85 * 31 * result.stats.pixel_mm
+    r = 0.5 * 0.85 * 128 * result.stats.pixel_mm
     assert r > 0.18 * 40.0
     m = result.mesh
     low = m.vertices[:, 1] < 0.08 * 40.0 - 2.0 * result.stats.voxel_mm
-    assert low.any()
+    assert low.any(), "the underside of the stand lies more than two grid spacings below its top"
     reach = float(np.abs(m.vertices[low, 2]).max())
     assert reach <= (r + result.stats.voxel_mm) * 1.0001, f"G8: the stand reaches |Z| = {reach:.3f}, R = {r:.3f}"
     assert m.size[0] >= 1.9 * r * 0.9999 and m.size[2] >= 1.9 * r * 0.9999, "G8: X and Z size are at least 1.9 R"
@@ -1247,8 +1274,11 @@ def test_nothing_is_written_to_disk(build, kit, tmp_path, monkeypatch):
 # "Nothing else may escape, whatever the label map looks like"
 # ==========================================================================
 def _awkward_maps():
-    """name -> (labels, must_build).  ``must_build`` is True when the map
-    contains a filled circle of radius >= 3, so G12 forbids ShapeEmptyError."""
+    """name -> (labels, has_circle).  ``has_circle`` is True when the map
+    contains a filled circle of radius >= 3 (G12).  Since revision 3 every one
+    of these maps must build: G17 says a feature too thin for the grid is
+    built at the thinnest size the grid can hold, and ShapeEmptyError is left
+    for "every region is skipped" alone."""
     rng = np.random.default_rng(20261231)
     z = lambda h=16, w=16: np.zeros((h, w), dtype=np.uint8)  # noqa: E731
     maps: dict = {}
@@ -1297,15 +1327,17 @@ def _colours_for(n: int):
 
 @pytest.mark.parametrize("recipe_name", list(_AWKWARD_RECIPES))
 @pytest.mark.parametrize("map_name", list(_AWKWARD))
-def test_awkward_label_maps_give_a_result_or_shape_empty_error(build, kit, map_name, recipe_name):
-    labels, must_build = _AWKWARD[map_name]
+def test_awkward_label_maps_always_give_a_model_G17(build, kit, map_name, recipe_name):
+    """Lines, dust, single pixels, rings, noise: nothing is skipped, so there
+    is always something to build - "too thin" is no longer a reason for
+    ShapeEmptyError - and the model keeps every guarantee, G17 included."""
+    labels, _ = _AWKWARD[map_name]
     an = kit.make(labels, _colours_for(int(labels.max())))
     recipe = _AWKWARD_RECIPES[recipe_name]
     try:
         result = build(an, recipe)
-    except ShapeEmptyError:
-        assert not must_build, "G12: this map contains a filled circle of radius >= 3, it must build"
-        return
+    except ShapeEmptyError as error:
+        pytest.fail(f"ShapeEmptyError although no region is skipped (G17: too thin is no longer a reason): {error}")
     kit.check_all(result, an, recipe)
 
 
@@ -1327,10 +1359,7 @@ def test_awkward_label_maps_with_mixed_kinds_and_parts(build, kit, map_name):
         ),
         tuning=Tuning(paint_outlines=False),
     )
-    try:
-        result = build(an, recipe)
-    except ShapeEmptyError:
-        return
+    result = build(an, recipe)  # only region 5 is skipped: there is always something left to build
     kit.check_all(result, an, recipe)
 
 
@@ -1737,7 +1766,8 @@ def test_G3_height_is_kept_when_a_part_is_dropped_or_skipped(built, kit):
             recipe = Recipe(base=base, parts=(part,))
             result = built(an, recipe)
             kit.check_all(result, an, recipe)
-            assert result.mesh.size[1] == pytest.approx(40.0, rel=0.01)
+            kit.check_G3(result, recipe, an)  # H within 1 % (a thin hair at the very top may add a fraction of a grid spacing)
+            assert result.mesh.size[1] >= 0.99 * 40.0
 
 
 # ==========================================================================
@@ -2045,22 +2075,28 @@ def test_G15_voxel_mm_is_never_above_one_step(built, kit, drawing, step):
     kit.check_all(result, an, recipe)  # colours stay exact (G4) at any step
 
 
-@pytest.mark.parametrize("step", [2, 4, 8])
+@pytest.mark.parametrize("step", [1, 2, 4, 8])
 def test_G15_small_drawings_are_built_finer_than_asked(built, kit, step):
-    """"smaller drawings are built finer, on a grid that makes the piece
-    roughly 32 or more grid spacings tall" - tested with a wide margin (16)."""
-    an = kit.a_disc(4 * step)  # 8 steps and a pixel tall: far below 32 steps, yet big enough for G12
+    """"smaller drawings (L below 32 * mesh_step) are built finer, on a grid
+    that makes the piece roughly 32 or more grid spacings along its LONGER
+    side: voxel_mm is at most pixel_mm * L / 32 (within 5 %) and at least half
+    of that"."""
+    an = kit.a_disc(4 * step)  # 8 steps and a pixel across: far below 32 steps
     recipe = Recipe(base=NONE, tuning=Tuning(mesh_step=step))
-    assert kit.contains_filled_circle(an, recipe, 3 * step) and kit.live_bbox_px(an, recipe)[1] < 32 * step
+    longer = max(kit.live_bbox_px(an, recipe))
+    assert longer == 8 * step + 1 < 32 * step
     result = built(an, recipe)
     kit.check_all(result, an, recipe)
-    assert 40.0 / result.stats.voxel_mm >= 16.0, f"G15: the piece is only {40.0 / result.stats.voxel_mm:.1f} grid spacings tall"
-    assert result.stats.voxel_mm < 0.75 * kit.step_mm(result, recipe), "G15: built finer than the step that was asked for"
+    asked = result.stats.pixel_mm * longer / 32.0
+    assert result.stats.voxel_mm <= 1.05 * asked, f"G15: voxel_mm {result.stats.voxel_mm:.4f} is above pixel_mm * L / 32 = {asked:.4f}"
+    assert result.stats.voxel_mm >= 0.5 * 0.95 * asked, f"G15: voxel_mm {result.stats.voxel_mm:.4f} is below half of pixel_mm * L / 32 = {asked:.4f}"
+    spacings = result.mesh.size[1] / result.stats.voxel_mm
+    assert 30.0 <= spacings <= 68.0, f"G15: the piece is {spacings:.1f} grid spacings tall, expected roughly 32 to 64"
 
 
 def test_G15_a_tall_enough_drawing_gets_exactly_the_grid_asked_for_and_fewer_triangles(built, kit):
-    """A circle 97 pixels tall: at mesh_step 1, 2 and 3 it is at least
-    32 * mesh_step tall, so voxel_mm is exactly one step and a larger step
+    """A circle 97 pixels across: at mesh_step 1, 2 and 3 its longer side is
+    at least 32 * mesh_step, so voxel_mm is exactly one step and a larger step
     gives fewer triangles."""
     an = kit.a_disc(48)
     faces = []
@@ -2174,3 +2210,1578 @@ def test_realistic_size_256_pixels_a_coarser_step_gives_a_lighter_model(realisti
     kit.check_all(coarse, an, coarse_recipe)
     assert coarse.stats.voxel_mm == pytest.approx(4.0 * coarse.stats.pixel_mm, rel=0.01)
     assert coarse.mesh.face_count < result.mesh.face_count
+
+
+# ==========================================================================
+# Revision 3: a reference piece made by hand, to check the new checks
+# ==========================================================================
+TEXEL = 4  # texture pixels per working pixel in the reference piece
+
+
+def _box(x: float, y0: float, y1: float, z: float):
+    """A closed box from -x..x, y0..y1, -z..z with a ring of points half-way
+    back (so some of its points are side-on): 12 points, 20 triangles."""
+    ring = [(-x, y0), (x, y0), (x, y1), (-x, y1)]
+    v = [(px, py, pz) for pz in (z, 0.0, -z) for px, py in ring]
+    f = [(0, 1, 2), (0, 2, 3), (8, 10, 9), (8, 11, 10)]
+    for layer in (0, 4):
+        for i in range(4):
+            a, b = layer + i, layer + (i + 1) % 4
+            f += [(a, a + 4, b + 4), (a, b + 4, b)]
+    return np.array(v, dtype=np.float64), np.array(f, dtype=np.int64)
+
+
+def _nearest_fill_colours(kit, an, recipe) -> np.ndarray:
+    """(h, w, 3): for every pixel, the colour of the nearest non-skipped FILL pixel."""
+    lab = np.asarray(an.labels)
+    h, w = lab.shape
+    rows, cols = np.nonzero(kit.fill_mask(an, recipe))
+    yy, xx = np.mgrid[0:h, 0:w]
+    pick = ((yy.reshape(-1, 1) - rows[None, :]) ** 2 + (xx.reshape(-1, 1) - cols[None, :]) ** 2).argmin(axis=1)
+    colours = np.array([r.color for r in an.regions], dtype=np.uint8)
+    return colours[lab[rows[pick], cols[pick]] - 1].reshape(h, w, 3)
+
+
+def _reference_piece(kit, an, recipe, *, depth_px=3.0, defect=None, model_mask=None, voxel_px=None):
+    """A piece made by hand from the contract's own words - no builder
+    involved - so that every check can be tried on a model known to be right,
+    and on the same model with one thing done wrong (``defect``).
+
+    The non-skipped pixels of the drawing (or ``model_mask``) become a slab
+    ``2 * depth_px`` pixels deep, built pixel by pixel: a front face, a back
+    face and walls with three rings of points in between (the rings are
+    side-on).  It is placed as the contract says: X = 0 at the middle of the
+    box of the drawing (of ``base_box`` when items are stacked), the top edge
+    of the box at Y = H, one working pixel = (H - stand) / D millimetres.  A
+    square stand goes underneath when the recipe has one.  Colours follow G4,
+    G9 and G13; the texture follows G14 (a) or (b)."""
+    t = recipe.tuning
+    height = float(t.height_mm)
+    stand_top = kit.stand_height(recipe)
+    lab = np.asarray(an.labels)
+    h, w = lab.shape
+    live = kit.live_mask(an, recipe)
+    c0, r0, c1, r1 = kit.live_box(an, recipe)
+    pixel = (height - stand_top) / (r1 - r0 + 1)
+    bx0, _, bx1, _ = kit.x0_box(an, recipe)
+    if defect == "centred on the whole drawing":
+        bx0, bx1 = c0, c1
+    cx = (bx0 + bx1 + 1) / 2.0
+    mask = live if model_mask is None else np.asarray(model_mask, dtype=bool)
+
+    # ---- the colours of the drawing, pixel by pixel ----
+    region_colour = np.zeros((len(an.regions) + 1, 3), dtype=np.uint8)
+    for region in an.regions:
+        region_colour[region.id] = region.color
+    drawn = region_colour[lab]
+    has_fill = bool(kit.fill_mask(an, recipe).any())
+    nearest_fill = _nearest_fill_colours(kit, an, recipe) if has_fill else drawn
+
+    def is_one_of(colours) -> np.ndarray:
+        out = np.zeros((h, w), dtype=bool)
+        for colour in colours:
+            out |= (drawn == np.asarray(colour, dtype=np.uint8)).all(axis=2)
+        return out
+
+    front = drawn.copy()
+    if not t.paint_outlines and has_fill:
+        swap = is_one_of(kit.colours_only_of(an, recipe, {RegionKind.OUTLINE}))
+        front[swap] = nearest_fill[swap]
+    rim_right = front.copy()  # rim and PLAIN back: a stroke gives way to the nearest FILL colour where a FILL is near
+    rim = front.copy()
+    if has_fill:
+        strokes = is_one_of(kit.colours_only_of(an, recipe, {RegionKind.DETAIL, RegionKind.OUTLINE}))
+        near = kit.distance_to(kit.fill_mask(an, recipe)) <= 1.5 * kit.near_radius(an, recipe)  # between N and 2 N
+        rim_right[strokes & near] = nearest_fill[strokes & near]
+        if defect == "stroke on its own recoloured":
+            near = np.ones_like(near)
+        if defect == "dark rim":
+            near = np.zeros_like(near)
+        rim[strokes & near] = nearest_fill[strokes & near]
+    if recipe.back is BackMode.MIRROR or defect == "detail on the plain back":
+        back = front
+    else:
+        back = rim if defect == "stroke on its own recoloured" else rim_right
+
+    # ---- the slab: points ----
+    levels = [depth_px, depth_px - 0.5, 0.0, -(depth_px - 0.5), -depth_px]
+    padded = np.zeros((h + 2, w + 2), dtype=bool)
+    padded[1:-1, 1:-1] = mask
+    touches = [padded[:-1, :-1], padded[:-1, 1:], padded[1:, :-1], padded[1:, 1:]]  # node (j, i) is the top-left corner of pixel (j, i)
+    used = touches[0] | touches[1] | touches[2] | touches[3]
+    edge = used & ~(touches[0] & touches[1] & touches[2] & touches[3])
+    n_used, n_edge = int(used.sum()), int(edge.sum())
+    number = np.full(used.shape, -1, dtype=np.int64)
+    number[used] = np.arange(n_used)
+    ring = np.full(used.shape, -1, dtype=np.int64)
+    ring[edge] = np.arange(n_edge)
+
+    def vid(level: int, node) -> int:
+        j, i = node
+        if level == 0:
+            return int(number[j, i])
+        if level == 4:
+            return n_used + 3 * n_edge + int(number[j, i])
+        return n_used + (level - 1) * n_edge + int(ring[j, i])
+
+    jj, ii = np.nonzero(used)
+    ej, ei = np.nonzero(edge)
+
+    def xyz(j, i, z):
+        return np.stack([(i - cx) * pixel, height - (j - r0) * pixel, np.full(len(j), z * pixel)], axis=1)
+
+    vertices = np.concatenate(
+        [xyz(jj, ii, levels[0]), xyz(ej, ei, levels[1]), xyz(ej, ei, levels[2]), xyz(ej, ei, levels[3]), xyz(jj, ii, levels[4])]
+    )
+
+    def own_pixel(nj, ni):
+        """For each node, a pixel of the model next to it."""
+        pj, pi = np.zeros_like(nj), np.zeros_like(ni)
+        found = np.zeros(len(nj), dtype=bool)
+        for dj, di in ((0, 0), (0, -1), (-1, 0), (-1, -1)):
+            cj, ci = nj + dj, ni + di
+            ok = ~found & (cj >= 0) & (cj < h) & (ci >= 0) & (ci < w)
+            ok[ok] = mask[cj[ok], ci[ok]]
+            pj[ok], pi[ok] = cj[ok], ci[ok]
+            found |= ok
+        return pj, pi
+
+    fj, fi = own_pixel(jj, ii)
+    gj, gi = own_pixel(ej, ei)
+    front_points = front[fj, fi]
+    if defect == "picture colours on the vertices":
+        front_points = np.asarray(an.picture)[fj * an.picture_scale, fi * an.picture_scale]
+    colors = np.concatenate([front_points, rim[gj, gi], rim[gj, gi], rim[gj, gi], back[fj, fi]])
+
+    # ---- the texture ----
+    side = int(t.texture_size)
+    f_at = (8, 8)
+    b_at = (8 + w * TEXEL + 16, 8)
+    if b_at[0] + w * TEXEL + 8 > side:
+        b_at = (8, 8 + h * TEXEL + 16)
+    assert max(b_at[0] + w * TEXEL, b_at[1] + h * TEXEL) + 8 <= side - 48, "the reference piece needs a bigger texture"
+    texture = np.zeros((side, side, 3), dtype=np.uint8)
+
+    def blow_up(per_pixel):
+        return np.repeat(np.repeat(per_pixel, TEXEL, axis=0), TEXEL, axis=1)
+
+    if kit.texture_case(an, recipe) == "picture":
+        s = int(an.picture_scale)
+        ty, tx = np.mgrid[0 : h * TEXEL, 0 : w * TEXEL]
+
+        def picture_texels(flip_rows=False, flip_cols=False, shift_cols=0):
+            y = (r0 + r1 + 1) * TEXEL - 1 - ty if flip_rows else ty
+            x = (c0 + c1 + 1) * TEXEL - 1 - tx if flip_cols else tx
+            x = np.clip(x - shift_cols * TEXEL, 0, w * TEXEL - 1)
+            y = np.clip(y, 0, h * TEXEL - 1)
+            return np.asarray(an.picture)[y * s // TEXEL, x * s // TEXEL]
+
+        front_tex = picture_texels(
+            flip_rows=defect == "picture upside down",
+            flip_cols=defect == "picture mirrored left to right",
+            shift_cols=10 if defect == "picture shifted by 10 pixels" else 0,
+        )
+        if defect == "front shows flat colours":
+            front_tex = blow_up(front)
+        if recipe.back is BackMode.MIRROR:
+            back_tex = picture_texels(flip_cols=defect == "back of the picture mirrored")
+        else:
+            back_tex = picture_texels() if defect == "picture on a plain back" else blow_up(back)
+    else:
+        front_tex, back_tex = blow_up(front), blow_up(back)
+    texture[f_at[1] : f_at[1] + h * TEXEL, f_at[0] : f_at[0] + w * TEXEL] = front_tex
+    texture[b_at[1] : b_at[1] + h * TEXEL, b_at[0] : b_at[0] + w * TEXEL] = back_tex
+    swatches: dict = {}
+
+    def swatch(colour) -> tuple[float, float]:
+        colour = tuple(int(c) for c in colour)
+        if colour not in swatches:
+            n, per_row = len(swatches), (side - 16) // 20
+            x, y = 8 + 20 * (n % per_row), side - 24 - 20 * (n // per_row)
+            assert y >= side - 44, "the reference piece has room for two rows of colour swatches only"
+            texture[y : y + 16, x : x + 16] = colour
+            swatches[colour] = (x + 8.0, y + 8.0)
+        return swatches[colour]
+
+    # ---- the slab: triangles and where each corner looks in the texture ----
+    faces: list = []
+    texels: list = []
+
+    def in_block(at, j, i, node):
+        nj, ni = node
+        return (at[0] + i * TEXEL + (0.25 if ni == i else TEXEL - 0.25), at[1] + j * TEXEL + (0.25 if nj == j else TEXEL - 0.25))
+
+    for j, i in zip(*(axis.tolist() for axis in np.nonzero(mask))):
+        tl, tr, br, bl = (j, i), (j, i + 1), (j + 1, i + 1), (j + 1, i)
+        for tri in ((tl, bl, br), (tl, br, tr)):  # front, counter-clockwise seen from +Z
+            faces.append([vid(0, node) for node in tri])
+            texels.append([in_block(f_at, j, i, node) for node in tri])
+        for tri in ((tl, br, bl), (tl, tr, br)):  # back
+            faces.append([vid(4, node) for node in tri])
+            texels.append([in_block(b_at, j, i, node) for node in tri])
+        for (a, b), (dj, di) in (((tl, bl), (0, -1)), ((bl, br), (1, 0)), ((br, tr), (0, 1)), ((tr, tl), (-1, 0))):
+            nj, ni = j + dj, i + di
+            if 0 <= nj < h and 0 <= ni < w and mask[nj, ni]:
+                continue
+            for k in range(4):  # the wall on this side, front to back
+                quad = (vid(k, a), vid(k + 1, a), vid(k + 1, b), vid(k, b))
+                for tri in ((quad[0], quad[1], quad[2]), (quad[0], quad[2], quad[3])):
+                    faces.append(list(tri))
+                    if defect == "picture on the rim":
+                        texels.append([(f_at[0] + i * TEXEL + 2.0, f_at[1] + j * TEXEL + 2.0)] * 3)
+                    else:
+                        texels.append([swatch(colors[v]) for v in tri])
+    faces_all = np.array(faces, dtype=np.int64)
+
+    # ---- the stand ----
+    if recipe.base is not BaseShape.NONE:
+        if an.layer_boxes and defect != "stand as wide as everything":
+            width_px = an.base_box[2] - an.base_box[0] + 1
+        else:
+            width_px = c1 - c0 + 1
+        r = max(0.5 * t.base_scale * width_px * pixel, 0.18 * height)
+        stand_colour = kit.stand_colour(recipe)
+        on_stand = swatch(kit.TEAL if defect == "picture on the stand" else stand_colour)
+        for lower, upper in ((0.0, 0.6 * stand_top), (0.6 * stand_top, stand_top)):  # two boxes, one on the other
+            sv, sf = _box(r, lower, upper, r)
+            faces_all = np.concatenate([faces_all, sf + len(vertices)])
+            vertices = np.concatenate([vertices, sv])
+            colors = np.concatenate([colors, np.tile(np.array(stand_colour, dtype=np.uint8), (len(sv), 1))])
+            for k in range(len(sf)):
+                shows_picture = defect == "picture on the front of the stand" and lower == 0.0 and k < 2
+                texels.append([swatch(kit.TEAL) if shows_picture else on_stand] * 3)
+
+    mesh = Mesh(
+        vertices=vertices,
+        faces=faces_all,
+        colors=colors,
+        corner_uvs=np.array(texels, dtype=np.float64) / side,
+        texture=texture,
+    )
+    longer = max(c1 - c0 + 1, r1 - r0 + 1)
+    if voxel_px is None:
+        voxel_px = float(t.mesh_step) if longer >= 32 * t.mesh_step else longer / 32.0
+    stats = ShapeStats(
+        vertex_count=mesh.vertex_count,
+        face_count=mesh.face_count,
+        size_mm=mesh.size,
+        volume_mm3=kit.signed_volume(mesh.vertices, mesh.faces),
+        components=kit.components_by_point(mesh.faces),
+        watertight=bool((kit.edge_use_counts(mesh.faces) == 2).all()),
+        pixel_mm=pixel,
+        voxel_mm=voxel_px * pixel,
+        parts_built=(),
+    )
+    return ShapeResult(mesh=mesh, stats=stats)
+
+
+def _ref_tuning(**changes) -> ContractTuning:
+    return ContractTuning(**{"mesh_step": 1, "texture_size": 512, **changes})
+
+
+def _ref_block(kit):
+    """A blue block, 30 pixels wide and 40 tall (one FILL region), not in the
+    middle of its 46 x 38 raster."""
+    lab = np.zeros((46, 38), dtype=np.uint8)
+    lab[3:43, 4:34] = 1
+    return kit.make(lab, [kit.BLUE])
+
+
+def _ref_stick(kit):
+    """A blue block (1, FILL) with a black stroke round it and a long black
+    arm reaching far out to the right (2, OUTLINE - one region), and a yellow
+    dot on the block (3, DETAIL).  N of G13 is 8 pixels here; the arm runs to
+    46 pixels from the block."""
+    lab = np.zeros((44, 76), dtype=np.uint8)
+    lab[8:32, 4:28] = 2
+    lab[18:21, 28:72] = 2
+    lab[10:30, 6:26] = 1
+    lab[14:17, 10:13] = 3
+    return kit.make(lab, [kit.BLUE, kit.BLACK, kit.YELLOW], [RegionKind.FILL, RegionKind.OUTLINE, RegionKind.DETAIL])
+
+
+def _ref_hairy(kit):
+    """A red block (1) with a one-pixel hair on top (2) and two specks of
+    dust beside it (3, 4)."""
+    lab = np.zeros((40, 44), dtype=np.uint8)
+    lab[14:36, 6:26] = 1
+    lab[2:14, 15] = 2
+    lab[22, 36] = 3
+    lab[30, 40] = 4
+    return kit.make(lab, [kit.RED, kit.BLACK, kit.GREEN, kit.GREEN])
+
+
+def _ref_with_item(kit):
+    """The blue block (the piece itself, drawing 0) holding a long grey bar
+    (an item, drawing 1) out to the right."""
+    lab = np.zeros((46, 80), dtype=np.uint8)
+    lab[3:43, 4:34] = 1
+    lab[20:24, 34:76] = 2
+    return kit.make(lab, [kit.BLUE, kit.GREY], layers=[0, 1], layer_boxes=[(4, 3, 33, 42), (30, 20, 75, 23)])
+
+
+def test_selfcheck_distance_and_dilation_agree_with_brute_force(kit):
+    rng = np.random.default_rng(3)
+    for shape, density in (((9, 13), 0.15), ((16, 16), 0.03), ((7, 20), 0.5)):
+        mask = rng.random(shape) < density
+        mask[shape[0] // 2, shape[1] // 2] = True
+        rows, cols = np.nonzero(mask)
+        yy, xx = np.mgrid[0 : shape[0], 0 : shape[1]]
+        exact = np.sqrt(((yy[..., None] - rows) ** 2 + (xx[..., None] - cols) ** 2).min(axis=2))
+        assert np.allclose(kit.distance_to(mask), exact)
+        for radius in (0.0, 1.0, 1.45, 3.45, 9.45):
+            assert np.array_equal(kit.dilate_disc(mask, radius), exact <= radius + 1e-9), radius
+        points_col, points_row = xx.ravel() + 0.5, yy.ravel() + 0.5
+        centres = np.stack([cols + 0.5, rows + 0.5], axis=1)
+        assert np.allclose(kit.distance_to_points(points_col, points_row, centres), exact.ravel())
+    assert not kit.dilate_disc(np.zeros((5, 5), dtype=bool), 3.0).any()
+    assert np.isinf(kit.distance_to_points([1.0], [1.0], np.zeros((0, 2)))).all()
+
+
+def test_selfcheck_spots_are_measured_down_from_the_top(kit):
+    """The top edge of the box of the drawing lies at Y = H; the column of
+    X = 0 is (c0 + c1 + 1) / 2."""
+    an = _ref_block(kit)  # box: columns 4..33, rows 3..42
+    for base in (BaseShape.SQUARE, NONE):
+        recipe = ContractRecipe(base=base, tuning=_ref_tuning())
+        result = _reference_piece(kit, an, recipe)
+        cx, r_top, pixel, top = kit.spot_frame(result, an, recipe)
+        assert (cx, r_top, top) == (19.0, 3.0, 40.0)
+        assert pixel == pytest.approx((40.0 - kit.stand_height(recipe)) / 40.0)
+        col, row = kit.spots_of(result, an, recipe, [(0.0, 40.0, 0.0), (-15 * pixel, 40.0 - pixel, 1.0), (15 * pixel, kit.stand_height(recipe), -1.0)])
+        assert np.allclose(col, [19.0, 4.0, 34.0]) and np.allclose(row, [3.0, 4.0, 43.0])
+        # the slab's own corner points land on the corners of the drawing's box
+        slab = result.mesh.vertices[result.mesh.vertices[:, 1] > kit.stand_height(recipe) + 1e-6] if base is not NONE else result.mesh.vertices
+        col, row = kit.spots_of(result, an, recipe, slab)
+        assert col.min() == pytest.approx(4.0) and col.max() == pytest.approx(34.0)
+        assert row.min() == pytest.approx(3.0)
+
+
+def test_selfcheck_flat_areas_of_a_picture(kit):
+    picture = kit.paint_picture(20, 30, "left-right", scale=2, at=(14.5, 0))  # the border runs through working column 14
+    assert picture.shape == (40, 60, 3) and picture.dtype == np.uint8
+    an = kit.make(np.ones((20, 30), dtype=np.uint8), [kit.RED], picture=picture)
+    assert an.picture_scale == 2
+    keys = kit.picture_keys(an)
+    assert (keys[:, :14] == keys[0, 0]).all() and (keys[:, 15:] == keys[0, 29]).all() and keys[0, 0] != keys[0, 29]
+    assert (keys[:, 14] == -1).all(), "a working pixel showing two colours belongs to no flat area"
+    sure = kit.flat_depth(keys, 41, False)
+    generous = kit.flat_depth(keys, 18, True)
+    # "sure": everything within 6.4 pixels (centre to centre) is the same colour and on the raster
+    assert sure[10, 7] and not sure[10, 8], "column 8 is 6 pixels from the two-coloured column 14"
+    assert sure[10, 6] and not sure[10, 5], "column 5 is less than 6.4 pixels from the raster's left edge"
+    assert sure[6, 7] and not sure[5, 7]
+    assert sure[10, 21] and not sure[10, 20]
+    assert generous[0, 0] and generous[10, 9] and not generous[10, 10] and generous[10, 19] and not generous[10, 18]
+    assert (sure <= generous).all()
+    blocks = kit.paint_picture(32, 32, "blocks", scale=1)
+    assert len({tuple(c) for c in blocks.reshape(-1, 3).tolist()}) == 4 and (blocks[0:16, 0:16] == blocks[0, 0]).all()
+    quarters = kit.paint_picture(10, 10, "quarters", scale=4)
+    assert quarters.shape == (40, 40, 3) and len({tuple(c) for c in quarters.reshape(-1, 3).tolist()}) == 4
+
+
+@pytest.mark.parametrize("base", [BaseShape.SQUARE, NONE], ids=lambda b: b.value)
+@pytest.mark.parametrize("back", list(BackMode), ids=lambda b: b.value)
+@pytest.mark.parametrize("scale", [1, 2, 4])
+@pytest.mark.parametrize("pattern", ["quarters", "blocks"])
+def test_selfcheck_a_reference_piece_showing_the_picture_passes_every_check(kit, pattern, scale, back, base):
+    an = kit.with_picture(_ref_block(kit), pattern, scale)
+    recipe = ContractRecipe(base=base, back=back, tuning=_ref_tuning())
+    assert kit.texture_case(an, recipe) == "picture"
+    result = _reference_piece(kit, an, recipe)
+    kit.check_all(result, an, recipe)
+    for facing in (1, -1) if back is BackMode.MIRROR else (1,):
+        sure, at_most, wrong = kit.picture_score(result, an, recipe, facing)
+        assert sure >= 150 and at_most >= sure and wrong <= 0.05 * at_most, (sure, at_most, wrong)
+    normals, defined = kit.vertex_normals(result.mesh.vertices, result.mesh.faces)
+    slab = result.mesh.vertices[:, 1] > kit.stand_height(recipe) + 1e-3  # the stand's own points are left out
+    turn = np.abs(normals[slab, 2])
+    assert defined.all() and (turn < 0.01).sum() >= 100, "the rings of the slab are side-on"
+    assert not ((turn > 0.01) & (turn < 0.5)).any(), "every other point of the slab faces front or back"
+
+
+@pytest.mark.parametrize(
+    "defect, pattern, back, rule",
+    [
+        ("front shows flat colours", "quarters", BackMode.PLAIN, "G14 (b)"),
+        ("front shows flat colours", "one", BackMode.MIRROR, "G14 (b)"),
+        ("picture upside down", "quarters", BackMode.PLAIN, "G14 (b)"),
+        ("picture upside down", "top-bottom", BackMode.PLAIN, "G14 (b)"),
+        ("picture mirrored left to right", "quarters", BackMode.PLAIN, "G14 (b)"),
+        ("picture mirrored left to right", "left-right", BackMode.MIRROR, "G14 (b)"),
+        ("picture shifted by 10 pixels", "blocks", BackMode.PLAIN, "G14 (b)"),
+        ("back of the picture mirrored", "quarters", BackMode.MIRROR, "MIRROR back"),
+        ("back of the picture mirrored", "left-right", BackMode.MIRROR, "MIRROR back"),
+        ("picture on a plain back", "quarters", BackMode.PLAIN, "back is PLAIN"),
+        ("picture on the rim", "quarters", BackMode.PLAIN, "side-on"),
+        ("picture on the stand", "quarters", BackMode.MIRROR, "G14 (b)"),
+        ("picture on the front of the stand", "quarters", BackMode.PLAIN, "the stand shows"),
+        ("picture colours on the vertices", "quarters", BackMode.PLAIN, "G4"),
+    ],
+)
+def test_selfcheck_each_picture_defect_of_the_reference_piece_is_caught(kit, defect, pattern, back, rule):
+    for scale in (1, 2, 4):
+        an = kit.with_picture(_ref_block(kit), pattern, scale)
+        # a tall stand, so that the front of the stand faces the viewer squarely
+        recipe = ContractRecipe(base=BaseShape.SQUARE, back=back, tuning=_ref_tuning(base_height_mm=20.0))
+        kit.check_all(_reference_piece(kit, an, recipe), an, recipe)  # right without the defect
+        with pytest.raises(AssertionError) as caught:
+            kit.check_all(_reference_piece(kit, an, recipe, defect=defect), an, recipe)
+        assert rule in str(caught.value), f"the {defect!r} defect must be reported under {rule!r}: {caught.value}"
+
+
+def test_selfcheck_a_picture_three_pixels_out_of_place_is_tolerated(kit):
+    """The spot mapping is "accurate to about three working pixels": the
+    check must not be stricter than that."""
+    an = kit.with_picture(_ref_block(kit), "blocks", 2)
+    recipe = ContractRecipe(tuning=_ref_tuning())
+    assert kit.texture_case(an, recipe) == "picture"
+    result = _reference_piece(kit, an, recipe)
+    moved = result.mesh.vertices.copy()
+    moved[:, 0] += 3.0 * result.stats.pixel_mm
+    shifted = ShapeResult(mesh=result.mesh.model_copy(update={"vertices": moved}), stats=result.stats)
+    kit.check_G14(shifted, an, recipe)
+    kit.check_G17(shifted, an, recipe)
+
+
+@pytest.mark.parametrize("flat_colors, paint_outlines", [(True, True), (False, False), (True, False)])
+def test_selfcheck_the_flat_texture_case_ignores_the_picture(kit, flat_colors, paint_outlines):
+    """G14 (a) applies with ``flat_colors`` True or ``paint_outlines`` False,
+    picture or not; a texture showing the picture is then caught."""
+    an = kit.with_picture(_ref_stick(kit), "quarters", 2)
+    recipe = ContractRecipe(tuning=_ref_tuning(flat_colors=flat_colors, paint_outlines=paint_outlines))
+    assert kit.texture_case(an, recipe) == "flat"
+    kit.check_all(_reference_piece(kit, an, recipe), an, recipe)
+    showing = ContractRecipe(tuning=_ref_tuning())
+    assert kit.texture_case(an, showing) == "picture"
+    picture_piece = _reference_piece(kit, an, showing)
+    with pytest.raises(AssertionError) as caught:
+        kit.check_G14(picture_piece, an, recipe)
+    assert "G14" in str(caught.value)
+    assert kit.texture_case(kit.remake(an, picture=None), showing) == "flat"
+
+
+@pytest.mark.parametrize("base", [BaseShape.SQUARE, NONE], ids=lambda b: b.value)
+@pytest.mark.parametrize("back", list(BackMode), ids=lambda b: b.value)
+def test_selfcheck_G13_a_reference_piece_with_strokes_passes_every_check(kit, back, base):
+    an = _ref_stick(kit)
+    recipe = ContractRecipe(base=base, back=back, tuning=_ref_tuning())
+    result = _reference_piece(kit, an, recipe)
+    kit.check_all(result, an, recipe)
+    alone = kit.on_its_own(result, an, recipe)
+    col, _ = kit.spots_of(result, an, recipe, result.mesh.vertices[alone])
+    assert alone.sum() >= 300 and col.min() >= 25 + 2 * 8, "the far end of the arm stands on its own"
+    assert (result.mesh.colors[alone] == np.array(kit.BLACK, dtype=np.uint8)).all()
+    normals, _ = kit.vertex_normals(result.mesh.vertices, result.mesh.faces)
+    assert (alone & (np.abs(normals[:, 2]) < 0.25)).sum() >= 100 and (alone & (normals[:, 2] < -0.5)).sum() >= 50
+
+
+@pytest.mark.parametrize(
+    "defect, back, rule",
+    [
+        ("dark rim", BackMode.PLAIN, "G9"),  # the rings of the slab lie more than two steps behind Z = 0 as well
+        ("dark rim", BackMode.MIRROR, "G13"),
+        ("detail on the plain back", BackMode.PLAIN, "G9"),
+        ("stroke on its own recoloured", BackMode.PLAIN, "stroke on its own"),
+        ("stroke on its own recoloured", BackMode.MIRROR, "stroke on its own"),
+    ],
+)
+def test_selfcheck_G13_each_stroke_defect_of_the_reference_piece_is_caught(kit, defect, back, rule):
+    an = _ref_stick(kit)
+    recipe = ContractRecipe(back=back, tuning=_ref_tuning())
+    with pytest.raises(AssertionError) as caught:
+        kit.check_all(_reference_piece(kit, an, recipe, defect=defect), an, recipe)
+    assert rule in str(caught.value), f"the {defect!r} defect must be reported under {rule!r}: {caught.value}"
+
+
+def test_selfcheck_G13_nothing_is_asserted_between_n_and_2n(kit):
+    """The reference piece recolours a stroke up to 1.5 N from the FILL; a
+    piece that stops at 1.05 N or goes on to 1.9 N is just as acceptable."""
+    an = _ref_stick(kit)
+    recipe = ContractRecipe(tuning=_ref_tuning())
+    result = _reference_piece(kit, an, recipe)
+    m = result.mesh
+    col, row = kit.spots_of(result, an, recipe, m.vertices)
+    gap = kit.distance_to_points(col, row, np.stack(np.nonzero(kit.fill_mask(an, recipe))[::-1], axis=1) + 0.5)
+    normals, _ = kit.vertex_normals(m.vertices, m.faces)
+    rim_or_back = (normals[:, 2] < 0.25) & (m.vertices[:, 1] > kit.stand_height(recipe) + 1e-6)
+    for limit in (1.05 * 8 + 3.0, 1.9 * 8 - 3.0):
+        colors = m.colors.copy()
+        stroke = rim_or_back & (row > 18) & (row < 21) & (col > 28)
+        colors[stroke & (gap <= limit)] = kit.BLUE
+        colors[stroke & (gap > limit)] = kit.BLACK
+        variant = ShapeResult(mesh=m.model_copy(update={"colors": colors}), stats=result.stats)
+        kit.check_G9_plain(variant, an, recipe)
+        kit.check_G13(variant, an, recipe)
+
+
+def test_selfcheck_G17_a_reference_piece_with_a_hair_and_dust_passes(kit):
+    an = _ref_hairy(kit)
+    for style in Style:
+        for base in (BaseShape.SQUARE, NONE):
+            recipe = ContractRecipe(style=style, base=base, tuning=_ref_tuning())
+            kit.check_all(_reference_piece(kit, an, recipe), an, recipe)
+
+
+@pytest.mark.parametrize("left_out, region", [("hair", 2), ("near dust", 3), ("far dust", 4)])
+def test_selfcheck_G17_a_feature_left_out_of_the_model_is_caught(kit, left_out, region):
+    an = _ref_hairy(kit)
+    recipe = ContractRecipe(base=NONE, tuning=_ref_tuning())
+    keep = np.asarray(an.labels) != region
+    keep &= np.asarray(an.labels) > 0
+    with pytest.raises(AssertionError) as caught:
+        kit.check_G17(_reference_piece(kit, an, recipe, model_mask=keep), an, recipe)
+    assert "G17" in str(caught.value) and f"[{region}]" in str(caught.value), caught.value
+
+
+def test_selfcheck_G17_the_last_pixels_of_a_hair_may_be_missing_but_not_more(kit):
+    """Within 2 steps: the top 2 pixels of the hair may be missing at
+    mesh_step 1 (the check allows 3, see check_G17); 5 may not."""
+    an = _ref_hairy(kit)
+    recipe = ContractRecipe(base=NONE, tuning=_ref_tuning())
+    lab = np.asarray(an.labels)
+    for missing, fine in ((2, True), (3, True), (5, False)):
+        keep = lab > 0
+        keep[2 : 2 + missing, 15] = False
+        piece = _reference_piece(kit, an, recipe, model_mask=keep)
+        if fine:
+            kit.check_G17(piece, an, recipe)
+        else:
+            with pytest.raises(AssertionError):
+                kit.check_G17(piece, an, recipe)
+    coarse = ContractRecipe(base=NONE, tuning=_ref_tuning(mesh_step=4))
+    keep = lab > 0
+    keep[2:11, 15] = False  # 9 pixels = 2 steps and one pixel
+    kit.check_G17(_reference_piece(kit, an, coarse, model_mask=keep), an, coarse)
+    keep[2:14, 15] = False  # the whole hair, 12 pixels
+    with pytest.raises(AssertionError):
+        kit.check_G17(_reference_piece(kit, an, coarse, model_mask=keep), an, coarse)
+
+
+def test_selfcheck_G17_a_spun_body_is_judged_row_by_row(kit):
+    """The hair is built 8 pixels to the side of where it was drawn: wrong
+    for a puffed-up or slab body (every pixel), fine for a spun one (every
+    row) - and a spun body with the rows of the hair missing is caught."""
+    an = _ref_hairy(kit)
+    lab = np.asarray(an.labels)
+    moved = lab > 0
+    moved[2:14, 15] = False
+    moved[2:14, 7] = True
+    for style, fine in ((Style.FIGURE, False), (Style.TOKEN, False), (Style.PAWN, True)):
+        recipe = ContractRecipe(style=style, base=NONE, tuning=_ref_tuning())
+        piece = _reference_piece(kit, an, recipe, model_mask=moved)
+        by_pixel, by_row = kit.promise_masks(piece, an, recipe)
+        assert (by_row.any(), by_pixel.any()) == ((True, False) if style is Style.PAWN else (False, True))
+        if fine:
+            kit.check_G17(piece, an, recipe)
+        else:
+            with pytest.raises(AssertionError):
+                kit.check_G17(piece, an, recipe)
+    pawn = ContractRecipe(style=Style.PAWN, base=NONE, tuning=_ref_tuning())
+    with pytest.raises(AssertionError) as caught:
+        kit.check_G17(_reference_piece(kit, an, pawn, model_mask=(lab > 0) & (lab != 2)), an, pawn)
+    assert "rows" in str(caught.value)
+
+
+def test_selfcheck_G17_which_promise_a_region_gets(kit):
+    """Per pixel for INFLATE / SLAB, per row for LATHE; a part that was
+    dropped is judged like the body it is painted on."""
+    an = _ref_hairy(kit)
+    lab = np.asarray(an.labels)
+    figure = ContractRecipe(base=NONE, parts=(Part(name="hair", regions=(2,), build=Build.LATHE),), tuning=_ref_tuning())
+    piece = _reference_piece(kit, an, figure)
+    built_it = ShapeResult(mesh=piece.mesh, stats=piece.stats.model_copy(update={"parts_built": ("hair",)}))
+    by_pixel, by_row = kit.promise_masks(built_it, an, figure)
+    assert np.array_equal(by_row, lab == 2) and np.array_equal(by_pixel, (lab > 0) & (lab != 2))
+    by_pixel, by_row = kit.promise_masks(piece, an, figure)  # parts_built is empty: the hair was dropped
+    assert not by_row.any() and np.array_equal(by_pixel, lab > 0)
+    pawn = ContractRecipe(style=Style.PAWN, base=NONE, parts=(Part(name="hair", regions=(2,), build=Build.SLAB),), tuning=_ref_tuning())
+    by_pixel, by_row = kit.promise_masks(piece, an, pawn)  # dropped on a spun body
+    assert not by_pixel.any() and np.array_equal(by_row, lab > 0)
+    skip = ContractRecipe(base=NONE, parts=(Part(name="dust", regions=(3, 4), build=Build.SKIP),), tuning=_ref_tuning())
+    by_pixel, by_row = kit.promise_masks(piece, an, skip)
+    assert np.array_equal(by_pixel, (lab == 1) | (lab == 2)) and not by_row.any()
+
+
+@pytest.mark.parametrize("base", [BaseShape.SQUARE, NONE], ids=lambda b: b.value)
+def test_selfcheck_a_reference_piece_holding_an_item_passes_every_check(kit, base):
+    an = _ref_with_item(kit)
+    assert an.base_box == (4, 3, 33, 42) and an.silhouette_bbox == (4, 3, 75, 42)
+    recipe = ContractRecipe(base=base, tuning=_ref_tuning())
+    result = _reference_piece(kit, an, recipe)
+    kit.check_all(result, an, recipe)
+    assert kit.spot_frame(result, an, recipe)[0] == 19.0, "X = 0 is the middle of the piece's own drawing"
+    blue = kit.has_colour(result.mesh, kit.BLUE)
+    assert result.mesh.vertices[blue, 0].min() == pytest.approx(-result.mesh.vertices[blue, 0].max())
+    if base is not NONE:
+        assert kit.stand_half_width(result, an, recipe) == pytest.approx(0.5 * 0.85 * 30 * result.stats.pixel_mm)
+
+
+@pytest.mark.parametrize(
+    "defect, base, rule",
+    [
+        ("centred on the whole drawing", NONE, "G17"),
+        ("centred on the whole drawing", BaseShape.SQUARE, "G17"),
+        ("stand as wide as everything", BaseShape.SQUARE, "G8"),
+    ],
+)
+def test_selfcheck_each_item_defect_of_the_reference_piece_is_caught(kit, defect, base, rule):
+    an = _ref_with_item(kit)
+    recipe = ContractRecipe(base=base, tuning=_ref_tuning())
+    with pytest.raises(AssertionError) as caught:
+        kit.check_all(_reference_piece(kit, an, recipe, defect=defect), an, recipe)
+    assert rule in str(caught.value), f"the {defect!r} defect must be reported as {rule}: {caught.value}"
+
+
+def test_selfcheck_G3_the_x_span_of_a_piece_with_items(kit):
+    an = _ref_with_item(kit)
+    recipe = ContractRecipe(base=NONE, tuning=_ref_tuning())
+    assert kit.base_drawing_straddles_x0(an, recipe)
+    gone = ContractRecipe(base=NONE, parts=(Part(name="piece", regions=(1,), build=Build.SKIP),), tuning=_ref_tuning())
+    assert not kit.base_drawing_straddles_x0(an, gone), "nothing of the base drawing is left"
+    elsewhere = kit.remake(an, layer_boxes=[(60, 3, 75, 42), (30, 20, 75, 23)])
+    assert not kit.base_drawing_straddles_x0(elsewhere, recipe)
+    kit.check_G3(_reference_piece(kit, an, gone), gone, an)  # only the bar is left, all of it right of X = 0: allowed
+
+
+@pytest.mark.parametrize(
+    "size, step, voxel_px, fine",
+    [
+        ((40, 30), 1, 1.0, True),      # longer side 40 >= 32: exactly one step
+        ((40, 30), 1, 0.6, False),
+        ((10, 64), 1, 1.0, True),      # low and wide: the longer side counts
+        ((10, 64), 1, 10 / 32, False),  # ... not the height
+        ((10, 64), 2, 2.0, True),
+        ((10, 60), 2, 60 / 32, True),  # 60 < 64: finer, pixel_mm * L / 32
+        ((10, 60), 2, 2.0, False),
+        ((10, 60), 2, 0.55 * 60 / 32, True),
+        ((10, 60), 2, 0.40 * 60 / 32, False),
+        ((12, 10), 1, 12 / 32, True),
+        ((12, 10), 1, 1.0, False),     # a small drawing left as coarse as asked
+        ((12, 10), 1, 0.1, False),
+    ],
+)
+def test_selfcheck_G15_the_grid_goes_by_the_longer_side(kit, size, step, voxel_px, fine):
+    rows, cols = size
+    lab = np.zeros((rows + 4, cols + 4), dtype=np.uint8)
+    lab[2 : 2 + rows, 2 : 2 + cols] = 1
+    an = kit.make(lab, [kit.GREEN])
+    recipe = ContractRecipe(base=NONE, tuning=_ref_tuning(mesh_step=step))
+    piece = _reference_piece(kit, an, recipe, depth_px=2.0, voxel_px=voxel_px)
+    if fine:
+        kit.check_all(piece, an, recipe)
+    else:
+        with pytest.raises(AssertionError) as caught:
+            kit.check_all(piece, an, recipe)
+        assert "G15" in str(caught.value), caught.value
+
+
+def test_selfcheck_G15_a_coarser_grid_is_accepted_only_for_a_model_near_the_size_limits(kit):
+    lab = np.zeros((16, 14), dtype=np.uint8)
+    lab[2:14, 2:12] = 1
+    an = kit.make(lab, [kit.GREEN])
+    recipe = ContractRecipe(base=NONE, tuning=_ref_tuning())
+    piece = _reference_piece(kit, an, recipe, depth_px=2.0, voxel_px=1.0)
+    warned = ShapeResult(mesh=piece.mesh, stats=piece.stats, warnings=("the grid was made coarser to fit the size limits",))
+    with pytest.raises(AssertionError) as caught:
+        kit.check_G15_grid(warned, an, recipe)
+    assert "nowhere near the size limits" in str(caught.value)
+
+
+def test_selfcheck_G3_a_thin_top_may_reach_a_fraction_of_a_grid_spacing_above_h(kit):
+    """contracts/shape.py: "A thin feature at the very top is thickened by G17
+    and may reach a fraction of a grid spacing above H."  A hair on top may
+    make the piece up to one grid spacing taller; a thick top may not."""
+    recipe = ContractRecipe(base=NONE, tuning=_ref_tuning())
+    hairy, block = _ref_hairy(kit), _ref_block(kit)
+    assert kit.top_is_thin(hairy, recipe, 1.0) and not kit.top_is_thin(block, recipe, 1.0)
+    assert not kit.top_is_thin(kit.a_disc(8), recipe, 1.0) and not kit.top_is_thin(kit.a_disc(20), recipe, 2.0)
+    assert kit.top_is_thin(kit.a_disc(3), recipe, 4.0), "a ball 7 pixels across is thin for a grid of 4 pixels"
+    line = np.zeros((12, 30), dtype=np.uint8)
+    line[4:7, 2:28] = 1
+    assert not kit.top_is_thin(kit.make(line, [kit.RED]), recipe, 1.0) and kit.top_is_thin(kit.make(line, [kit.RED]), recipe, 2.0)
+
+    def raised(an, by_grid_spacings):
+        result = _reference_piece(kit, an, recipe)
+        vertices = np.array(result.mesh.vertices, dtype=np.float64)
+        top = vertices[:, 1] >= vertices[:, 1].max() - 1e-6
+        vertices[top, 1] += by_grid_spacings * result.stats.voxel_mm
+        m = result.mesh
+        mesh = Mesh(vertices=vertices, faces=m.faces, colors=m.colors, corner_uvs=m.corner_uvs, texture=m.texture)
+        return ShapeResult(mesh=mesh, stats=result.stats)
+
+    kit.check_G3(raised(hairy, 0.0), recipe, hairy)
+    kit.check_G3(raised(hairy, 0.6), recipe, hairy)  # 0.6 of a grid spacing = 0.7 mm = 1.8 % of H
+    kit.check_G3(raised(block, 0.0), recipe, block)
+    for an, by in ((hairy, 1.5), (block, 0.6)):
+        with pytest.raises(AssertionError, match="G3"):
+            kit.check_G3(raised(an, by), recipe, an)
+    with pytest.raises(AssertionError, match="G3"):
+        kit.check_G3(raised(hairy, 0.6), recipe)  # nothing known about the drawing: no allowance
+
+
+def test_selfcheck_depth_over_a_stretch_of_the_drawing(kit):
+    an = _ref_block(kit)
+    recipe = ContractRecipe(base=NONE, tuning=_ref_tuning())
+    result = _reference_piece(kit, an, recipe, depth_px=2.5)
+    pixel = result.stats.pixel_mm
+    count, depth = kit.depth_over(result, an, recipe, cols=(10, 20), rows=(10, 20))
+    assert count >= 2 * 11 * 11 and depth == pytest.approx(5.0 * pixel)
+    assert kit.depth_over(result, an, recipe, cols=(36, 38), rows=(0, 46)) == (0, 0.0)
+    # the same slab made of a handful of big triangles: no point of the model lies in the stretch, its surface does
+    vertices, faces = _box(15.0 * pixel, 0.0, 40.0, 2.5 * pixel)
+    coarse = ShapeResult(
+        mesh=Mesh(vertices=vertices, faces=faces, colors=np.tile(np.array(kit.BLUE, dtype=np.uint8), (len(vertices), 1))),
+        stats=result.stats,
+    )
+    count, depth = kit.depth_over(coarse, an, recipe, cols=(10, 20), rows=(10, 20))
+    assert count >= 100 and depth == pytest.approx(5.0 * pixel)
+    count, depth = kit.depth_over(coarse, an, recipe, cols=(33.5, 34.5), rows=(10, 20))  # across the right-hand wall
+    assert count >= 10 and depth == pytest.approx(5.0 * pixel)
+    assert kit.depth_over(coarse, an, recipe, cols=(36, 38), rows=(0, 46)) == (0, 0.0)
+
+
+# ==========================================================================
+# G14 (b) - the front of the model shows the player's own picture
+# ==========================================================================
+_PICTURE_PATTERNS = ["left-right", "top-bottom", "quarters", "blocks"]
+
+
+def _colours_seen(seen, chosen) -> set:
+    return {tuple(int(c) for c in row) for row in np.unique(seen[chosen], axis=0)} if chosen.any() else set()
+
+
+def test_G14_tuning_flat_colors_is_off_by_default():
+    assert ContractTuning().flat_colors is False
+    assert ContractTuning(flat_colors=True).flat_colors is True
+    with pytest.raises(ValueError):
+        ContractTuning(flat_colors="sometimes")
+
+
+def test_G14_an_analysis_carries_the_picture_at_1_2_or_4_picture_pixels_per_working_pixel(kit):
+    """contracts/sketch.py: ``picture`` is (height * s, width * s, 3) for a
+    whole number s from 1 to 4, ``picture_scale`` reports s."""
+    plain = kit.a_disc(8)
+    assert plain.picture is None and plain.picture_scale is None
+    h, w = plain.labels.shape
+    for scale in (1, 2, 4):
+        an = kit.with_picture(plain, "quarters", scale)
+        assert an.picture.shape == (h * scale, w * scale, 3) and an.picture.dtype == np.uint8
+        assert an.picture_scale == scale and not an.picture.flags.writeable
+    for shape in ((h * 3 + 1, w * 3, 3), (h * 5, w * 5, 3), (h, w * 2, 3), (h * 2, w * 2, 4), (h * 2, w * 2)):
+        with pytest.raises(ValueError):
+            kit.remake(plain, picture=np.zeros(shape, dtype=np.uint8))
+
+
+@pytest.mark.parametrize("scale", [1, 2, 4])
+@pytest.mark.parametrize("pattern", _PICTURE_PATTERNS)
+def test_G14b_front_facing_corners_show_the_picture_colour_of_their_spot(built, kit, pattern, scale):
+    """The "Checked as" sentence of G14 (b).  The ball is one red region; the
+    picture is made of big flat areas in other colours, so a texture made
+    from the flattened region colour cannot pass."""
+    an = kit.with_picture(kit.a_disc(20), pattern, scale)
+    style = list(Style)[(_PICTURE_PATTERNS.index(pattern) + scale) % 3]
+    recipe = Recipe(style=style)
+    assert kit.texture_case(an, recipe) == "picture"
+    result = built(an, recipe)
+    sure, at_most, wrong = kit.picture_score(result, an, recipe)
+    assert sure >= 150, f"only {sure} corners lie well inside a flat area - the front of a ball 41 pixels across faces the viewer"
+    assert wrong <= 0.10 * at_most, (
+        f"G14 (b): {wrong} of about {at_most} front-facing corners well inside a flat area of the picture do not show "
+        f"its colour ({style.value}, {pattern}, {scale} picture pixels per working pixel)"
+    )
+    kit.check_all(result, an, recipe)
+
+
+@pytest.mark.parametrize("style", list(Style), ids=lambda s: s.value)
+@pytest.mark.parametrize("thickness", [Thickness.FLAT, Thickness.ROUND], ids=lambda t: t.value)
+def test_G14b_the_picture_is_shown_for_every_style_and_thickness(built, kit, style, thickness):
+    an = kit.with_picture(kit.a_disc(20), "quarters", 2)
+    recipe = Recipe(style=style, thickness=thickness, base=NONE)
+    result = built(an, recipe)
+    sure, at_most, wrong = kit.picture_score(result, an, recipe)
+    assert sure >= 150 and wrong <= 0.10 * at_most, f"G14 (b): {wrong} of about {at_most} corners ({sure} sure) are wrong"
+    kit.check_all(result, an, recipe)
+
+
+def test_G14b_left_is_left_and_top_is_top(built, kit):
+    """Spots are measured DOWN from the top and X runs with the columns: the
+    top-left quarter of the picture is at the top-left of the front.  Worked
+    out here straight from millimetres, without the helper used elsewhere.
+    The corners looked at lie well inside the ball and more than 8 pixels
+    (5 of the rule + 3 of accuracy) from the two borders between the
+    quarters, so they all belong to the corners the rule speaks of - of which
+    at most 10 % may show another colour."""
+    an = kit.with_picture(kit.a_disc(30), "quarters", 1)  # teal | pink over lime | navy
+    recipe = Recipe(style=Style.TOKEN, base=NONE)
+    result = built(an, recipe)
+    _, at_most, _ = kit.picture_score(result, an, recipe)
+    m = result.mesh
+    vertex_nz, triangle_nz, known = kit.corner_facing(m)
+    corner = m.faces.reshape(-1)
+    seen = kit.texture_at_corners(m).astype(int)
+    pixel = 40.0 / 61.0  # the ball is 61 pixels tall and fills the whole height
+    x, y = m.vertices[corner, 0] / pixel, (m.vertices[corner, 1] - 20.0) / pixel  # in pixels from the middle of the ball
+    looked_at = known & (np.minimum(vertex_nz, triangle_nz) >= 0.5 + 1e-6) & (x * x + y * y <= 26.0**2)
+    off = {}
+    for name, chosen, colour in (
+        ("top left", (x < -8.5) & (y > 8.5), kit.TEAL),
+        ("top right", (x > 8.5) & (y > 8.5), kit.PINK),
+        ("bottom left", (x < -8.5) & (y < -8.5), kit.LIME),
+        ("bottom right", (x > 8.5) & (y < -8.5), kit.NAVY),
+    ):
+        chosen = chosen & looked_at
+        assert chosen.sum() >= 50, f"the {name} of a flat token's front faces the viewer"
+        off[name] = int((np.abs(seen[chosen] - np.array(colour)) > 6).any(axis=1).sum())
+    assert sum(off.values()) <= 0.10 * at_most, (
+        f"G14 (b): front-facing corners well inside a quarter of the picture that do not show that quarter's colour: {off} "
+        f"(at most 10 % of about {at_most} corners may be off) - is the picture upside down or mirrored?"
+    )
+
+
+@pytest.mark.parametrize("style", list(Style), ids=lambda s: s.value)
+@pytest.mark.parametrize("pattern", ["left-right", "quarters"])
+def test_G14b_a_mirror_back_shows_the_picture_straight_through(built, kit, pattern, style):
+    """"what is at a spot on the front is at the same spot on the back" - so
+    the left half of the picture is behind the left half of the front, not
+    swapped over."""
+    an = kit.with_picture(kit.a_disc(20), pattern, 2)
+    recipe = Recipe(style=style, back=BackMode.MIRROR, base=NONE)
+    result = built(an, recipe)
+    sure, at_most, wrong = kit.picture_score(result, an, recipe, facing=-1)
+    assert sure >= 150, f"only {sure} corners of the back lie well inside a flat area"
+    assert wrong <= 0.10 * at_most, f"G14 (b): {wrong} of about {at_most} corners of the MIRROR back do not show the picture colour of their spot"
+    if pattern == "left-right":  # the same again, worked out straight from millimetres
+        m = result.mesh
+        vertex_nz, triangle_nz, known = kit.corner_facing(m)
+        corner = m.faces.reshape(-1)
+        seen = kit.texture_at_corners(m).astype(int)
+        pixel = 40.0 / 41.0
+        x, y = m.vertices[corner, 0] / pixel, (m.vertices[corner, 1] - 20.0) / pixel
+        back = known & (np.maximum(vertex_nz, triangle_nz) <= -0.5 - 1e-6) & (x * x + y * y <= 16.0**2)
+        off = {}
+        for name, chosen, colour in (("left", x < -8.5, kit.TEAL), ("right", x > 8.5, kit.PINK)):
+            off[name] = int((np.abs(seen[chosen & back] - np.array(colour)) > 6).any(axis=1).sum())
+        assert sum(off.values()) <= 0.10 * at_most, (
+            f"G14 (b): corners of the MIRROR back well inside a half of the picture that do not show that half's colour: {off} "
+            f"- the left of the back must show the left of the picture"
+        )
+    kit.check_all(result, an, recipe)
+
+
+@pytest.mark.parametrize("style", list(Style), ids=lambda s: s.value)
+def test_G14b_a_plain_back_the_rim_and_the_stand_keep_the_flat_colours(built, kit, style):
+    """"Everywhere else the flat colours of (a) are used: where the surface is
+    side-on, on the back under PLAIN, on the stand"."""
+    an = kit.with_picture(kit.a_disc(20), "quarters", 2)
+    recipe = Recipe(style=style, back=BackMode.PLAIN)
+    result = built(an, recipe)
+    m = result.mesh
+    seen = kit.texture_at_corners(m)
+    vertex_nz, triangle_nz, known = kit.corner_facing(m)  # a corner counts when its point and its triangle agree
+    corner = m.faces.reshape(-1)
+    flat = {kit.RED, STAND_COLOUR}
+    away = known & (np.maximum(vertex_nz, triangle_nz) <= -0.5 - 1e-6)
+    assert away.sum() >= 100
+    assert _colours_seen(seen, away) <= flat, f"G14 (b): the PLAIN back shows {sorted(_colours_seen(seen, away) - flat)[:4]}"
+    assert kit.RED in _colours_seen(seen, away & (m.vertices[corner, 1] > 8.0)), "the back of the ball is the ball's flat colour"
+    side_on = known & (np.maximum(np.abs(vertex_nz), np.abs(triangle_nz)) < 0.25 - 1e-6)
+    assert side_on.sum() >= 50
+    assert _colours_seen(seen, side_on) <= flat, f"G14 (b): side-on corners show {sorted(_colours_seen(seen, side_on) - flat)[:4]}"
+    low = np.repeat((m.vertices[:, 1] < 3.2 - 2.0 * result.stats.voxel_mm)[m.faces].all(axis=1), 3)
+    assert low.sum() >= 12, "some triangles lie wholly inside the stand"
+    assert _colours_seen(seen, low) <= flat, f"G14 (b): the stand shows {sorted(_colours_seen(seen, low) - flat)[:4]}"
+    assert STAND_COLOUR in _colours_seen(seen, low)
+    kit.check_all(result, an, recipe)
+
+
+_UNCHANGED = {
+    "ball": (lambda kit: kit.a_disc(20), Recipe()),
+    "ball-token-mirror": (lambda kit: kit.a_disc(20), Recipe(style=Style.TOKEN, back=BackMode.MIRROR, base=NONE)),
+    "face": (lambda kit: kit.analysis("face"), Recipe(back=BackMode.MIRROR)),
+    "marker-pawn": (lambda kit: kit.analysis("marker"), Recipe(style=Style.PAWN, base=BaseShape.SQUARE)),
+    "winged-parts": (lambda kit: kit.analysis("winged"), Recipe(parts=(wings_part(Build.SLAB, Layer.BACK),))),
+    "figure-step-2": (lambda kit: kit.a_figure(64), Recipe(tuning=Tuning(mesh_step=2))),
+}
+
+
+@pytest.mark.parametrize("name", list(_UNCHANGED))
+def test_G14_the_picture_never_changes_the_vertex_colours(built, kit, name):
+    """"The picture never changes the vertex colours: they stay the flat
+    region colours of G4" - read as: the model built with the picture has the
+    very same colour per point as the one built without it."""
+    make, recipe = _UNCHANGED[name]
+    plain = make(kit)
+    pictured = kit.with_picture(plain, "blocks", 2)
+    without, with_it = built(plain, recipe), built(pictured, recipe)
+    assert with_it.mesh.colors.shape == without.mesh.colors.shape, "the picture changed the number of points"
+    assert np.array_equal(with_it.mesh.colors, without.mesh.colors), "G14: the picture changed vertex colours"
+    kit.check_G4(with_it, pictured, recipe)
+    assert not (kit.colour_set(with_it.mesh) & set(kit.PICTURE_COLOURS)), "G14: picture colours appear among the vertex colours"
+
+
+@pytest.mark.parametrize("name", list(_UNCHANGED))
+def test_G14a_flat_colors_true_with_a_picture_gives_the_same_arrays_as_without_one(built, kit, name):
+    make, recipe = _UNCHANGED[name]
+    recipe = recipe.model_copy(update={"tuning": recipe.tuning.model_copy(update={"flat_colors": True})})
+    plain = make(kit)
+    for scale in (1, 4):
+        pictured = kit.with_picture(plain, "quarters", scale)
+        assert kit.texture_case(pictured, recipe) == "flat"
+        without, with_it = built(plain, recipe), built(pictured, recipe)
+        assert kit.mesh_bytes(with_it.mesh) == kit.mesh_bytes(without.mesh), "flat_colors True: the picture must make no difference"
+        assert with_it.stats == without.stats
+
+
+@pytest.mark.parametrize(
+    "pictured, flat_colors, paint_outlines",
+    [(False, False, True), (False, True, True), (False, False, False), (True, True, True), (True, False, False), (True, True, False)],
+    ids=["no-picture", "no-picture-flat", "no-picture-no-outlines", "picture-flat", "picture-no-outlines", "picture-flat-no-outlines"],
+)
+@pytest.mark.parametrize("back", list(BackMode), ids=lambda b: b.value)
+def test_G14a_the_flat_colour_texture_is_used_without_a_picture_with_flat_colors_or_without_outlines(built, kit, back, pictured, flat_colors, paint_outlines):
+    """Case (a): the texture follows the vertex-colour rules - every corner
+    shows a colour G4 allows and most corners show their vertex colour."""
+    an = kit.analysis("face")
+    if pictured:
+        an = kit.with_picture(an, "quarters", 2)
+    recipe = Recipe(back=back, tuning=Tuning(flat_colors=flat_colors, paint_outlines=paint_outlines))
+    assert kit.texture_case(an, recipe) == "flat"
+    result = built(an, recipe)
+    kit.check_G14_flat(result, an, recipe)
+    seen = _colours_seen(kit.texture_at_corners(result.mesh), np.ones(result.mesh.face_count * 3, dtype=bool))
+    allowed = {kit.YELLOW, kit.BLUE, STAND_COLOUR} | ({kit.BLACK} if paint_outlines else set())
+    assert seen <= allowed, f"G14 (a): the texture shows {sorted(seen - allowed)[:4]}"
+    assert kit.YELLOW in seen
+    kit.check_all(result, an, recipe)
+
+
+def test_G14b_a_picture_makes_a_difference_only_to_the_texture(built, kit):
+    """Same drawing, same recipe: with the picture the texture differs, the
+    shape and the vertex colours do not."""
+    plain = kit.a_disc(20)
+    pictured = kit.with_picture(plain, "quarters", 2)
+    recipe = Recipe()
+    without, with_it = built(plain, recipe), built(pictured, recipe)
+    assert not np.array_equal(with_it.mesh.texture, without.mesh.texture)
+    for a, b in zip(with_it.mesh.size, without.mesh.size):
+        assert a == pytest.approx(b, rel=1e-6)
+    assert with_it.stats.volume_mm3 == pytest.approx(without.stats.volume_mm3, rel=1e-6)
+    seen = _colours_seen(kit.texture_at_corners(with_it.mesh), np.ones(with_it.mesh.face_count * 3, dtype=bool))
+    assert {kit.TEAL, kit.PINK, kit.LIME, kit.NAVY} <= seen, "all four quarters of the picture are on the model"
+
+
+def test_G14b_a_picture_whose_areas_are_the_regions_in_another_shade(built, kit):
+    """A picture closer to a real one: every region drawn in its own shade,
+    none of them the region's representative colour."""
+    an = kit.a_figure(96)
+    lab = np.asarray(an.labels)
+    shade = np.array([(255, 255, 255)] + [tuple(min(255, c + 30) for c in r.color) for r in an.regions], dtype=np.uint8)
+    pictured = kit.remake(an, picture=np.repeat(np.repeat(shade[lab], 2, axis=0), 2, axis=1))
+    recipe = Recipe(tuning=Tuning(mesh_step=2, texture_size=512), back=BackMode.MIRROR)
+    result = built(pictured, recipe)
+    for facing in (1, -1):
+        sure, at_most, wrong = kit.picture_score(result, pictured, recipe, facing)
+        assert sure >= 150 and wrong <= 0.10 * at_most, f"G14 (b): facing {facing}: {wrong} wrong of about {at_most} ({sure} sure)"
+    kit.check_all(result, pictured, recipe)
+
+
+_PICTURED = [
+    ("disc-default", lambda kit: kit.analysis("disc8"), None, "quarters", 1),
+    ("disc-default-fine-picture", lambda kit: kit.a_disc(20), None, "blocks", 4),
+    ("face-mirror-no-stand", lambda kit: kit.analysis("face"), Recipe(back=BackMode.MIRROR, base=NONE), "left-right", 2),
+    ("face-default", lambda kit: kit.analysis("face"), None, "top-bottom", 2),
+    ("gingerbread-token-thin", lambda kit: kit.analysis("gingerbread"), Recipe(style=Style.TOKEN, thickness=Thickness.THIN), "blocks", 1),
+    ("pawn-lathe-round", lambda kit: kit.analysis("pawn"), Recipe(style=Style.PAWN, thickness=Thickness.ROUND), "top-bottom", 4),
+    ("winged-slab-back", lambda kit: kit.analysis("winged"), Recipe(parts=(wings_part(Build.SLAB, Layer.BACK),)), "blocks", 2),
+    ("winged-inflate-front-mirror", lambda kit: kit.analysis("winged"), Recipe(back=BackMode.MIRROR, base=NONE, parts=(wings_part(Build.INFLATE, Layer.FRONT),)), "quarters", 2),
+    ("winged-lathe-middle-square", lambda kit: kit.analysis("winged"), Recipe(base=BaseShape.SQUARE, parts=(wings_part(Build.LATHE, Layer.MIDDLE),)), "left-right", 1),
+    ("shadow-skipped", lambda kit: kit.analysis("shadowed"), Recipe(parts=(Part(name="shadow", regions=(2,), build=Build.SKIP),)), "quarters", 2),
+    ("two-blobs-no-stand", lambda kit: kit.analysis("two_blobs"), Recipe(base=NONE), "left-right", 4),
+    ("grid-of-32-regions", lambda kit: kit.analysis("grid32"), Recipe(back=BackMode.MIRROR), "blocks", 1),
+    ("full-raster", lambda kit: kit.analysis("full16"), None, "one", 4),
+    ("marker-custom-stand", lambda kit: kit.analysis("marker"), Recipe(base=BaseShape.SQUARE, base_color=(0, 200, 255)), "quarters", 2),
+    ("lshape-token-no-stand", lambda kit: kit.analysis("lshape"), Recipe(style=Style.TOKEN, base=NONE), "blocks", 2),
+    ("figure-step-2", lambda kit: kit.a_figure(64), Recipe(tuning=Tuning(mesh_step=2)), "quarters", 2),
+    ("figure-step-4-mirror", lambda kit: kit.a_figure(128), Recipe(back=BackMode.MIRROR, tuning=Tuning(mesh_step=4)), "blocks", 1),
+    ("hairy-token", lambda kit: _hairy(kit), Recipe(style=Style.TOKEN, base=NONE), "top-bottom", 2),
+]
+
+
+@pytest.mark.parametrize("make, recipe, pattern, scale", [case[1:] for case in _PICTURED], ids=[case[0] for case in _PICTURED])
+def test_G1_to_G17_hold_with_a_picture_present(built, kit, make, recipe, pattern, scale):
+    """Watertight, right way out, placed and sized, colours, stand, stats,
+    texture, grid, nothing lost - all with the player's picture on board."""
+    an = kit.with_picture(make(kit), pattern, scale)
+    result = built(an, recipe)
+    kit.check_all(result, an, recipe)
+    assert result.stats.watertight is True
+    assert not (kit.colour_set(result.mesh) & set(kit.PICTURE_COLOURS)), "vertex colours are region colours, never picture colours"
+
+
+@pytest.mark.parametrize("scale", [1, 2, 4])
+def test_G5_repeatable_with_a_picture_texture_included(build, kit, scale):
+    an = kit.with_picture(kit.analysis("face"), "quarters", scale)
+    recipe = Recipe(back=BackMode.MIRROR, tuning=Tuning(mesh_step=2, texture_size=512))
+    first, second = build(an, recipe), build(an, recipe)
+    assert first.mesh.texture.tobytes() == second.mesh.texture.tobytes(), "G5: the texture made from the picture differs between two runs"
+    assert kit.mesh_bytes(first.mesh) == kit.mesh_bytes(second.mesh)
+    assert first.stats == second.stats and first.warnings == second.warnings
+    twin = SketchAnalysis.from_labels(
+        an.labels.tolist(), [tuple(r.color) for r in an.regions], [r.kind for r in an.regions], picture=an.picture.tolist()
+    )
+    assert kit.mesh_bytes(build(twin, recipe).mesh) == kit.mesh_bytes(first.mesh), "an equal analysis made separately gives the same arrays"
+
+
+def test_G14_the_picture_is_not_modified_and_not_kept_by_reference(build, kit):
+    an = kit.with_picture(kit.a_disc(10), "quarters", 2)
+    before = an.picture.tobytes()
+    result = build(an, Recipe())
+    assert an.picture.tobytes() == before and not an.picture.flags.writeable
+    assert not np.shares_memory(result.mesh.texture, an.picture)
+
+
+# ==========================================================================
+# G13 / G9 - a stroke on its own keeps its colour
+# ==========================================================================
+def _stick(kit, kind=RegionKind.OUTLINE):
+    """A blue blob (1, FILL) with two strokes of another kind (2): an arm 49
+    pixels long to the right and a leg 29 pixels long downward, each 3 pixels
+    thick.  N of G13 is 8 pixels here, so the outer 28 pixels of the arm and
+    the last pixels of the leg stand on their own (more than 2 N from the
+    blob)."""
+    lab = np.zeros((50, 70), dtype=np.uint8)
+    lab[9:12, 10:67] = 2
+    lab[10:47, 9:12] = 2
+    lab[_round(50, 70, 10, 10, 7)] = 1
+    return kit.make(lab, [kit.BLUE, kit.BLACK], [RegionKind.FILL, kind])
+
+
+@pytest.mark.parametrize("back", list(BackMode), ids=lambda b: b.value)
+@pytest.mark.parametrize("style", list(Style), ids=lambda s: s.value)
+@pytest.mark.parametrize("kind", [RegionKind.OUTLINE, RegionKind.DETAIL], ids=lambda k: k.value)
+def test_G13_a_stroke_on_its_own_keeps_its_colour_on_the_rim_and_the_back(built, kit, kind, style, back):
+    """"the arms and legs of a stick figure stay the colour the player drew
+    them" - on the rim and on the back, under PLAIN too."""
+    an = _stick(kit, kind)
+    recipe = Recipe(style=style, back=back, base=NONE)
+    result = built(an, recipe)
+    m = result.mesh
+    alone = kit.on_its_own(result, an, recipe)
+    assert alone.sum() >= 60, "the far ends of the strokes are in the model (G17) and far from the blob"
+    carried = {tuple(int(c) for c in row) for row in np.unique(m.colors[alone], axis=0)}
+    assert carried == {kit.BLACK}, f"G13: a stroke on its own must keep its drawn colour all the way round, found {sorted(carried)}"
+    kit.check_G13(result, an, recipe)
+    kit.check_all(result, an, recipe)
+
+
+@pytest.mark.parametrize("style", [Style.FIGURE, Style.TOKEN], ids=lambda s: s.value)
+def test_G13_near_the_fill_the_same_stroke_still_leaves_no_dark_rim(built, kit, style):
+    """Both halves of G13 on one drawing: where the stroke leaves the blob
+    (a FILL pixel within N) side-on points do not carry its colour; far out
+    they do."""
+    an = _stick(kit)
+    recipe = Recipe(style=style, base=NONE)
+    result = built(an, recipe)
+    m = result.mesh
+    normals, defined = kit.vertex_normals(m.vertices, m.faces)
+    side_on = defined & (np.abs(normals[:, 2]) < 0.25 - 1e-6)
+    count, colours = kit.banned_near_a_fill(result, an, recipe, side_on)
+    assert count == 0, f"G13: {count} side-on points within N of the blob carry {sorted(colours)}"
+    alone = kit.on_its_own(result, an, recipe)
+    assert alone.any(), "the far end of the stroke is in the model (G17)"
+    rim = alone & side_on  # a thin ridge need not have side-on points; those it has keep the stroke's colour
+    assert (m.colors[rim] == np.array(kit.BLACK, dtype=np.uint8)).all(), "G13: the rim of a stroke on its own keeps the stroke's colour"
+
+
+def test_G13_strokes_on_their_own_with_the_default_recipe_and_at_a_coarse_step(built, kit):
+    an = _stick(kit)
+    for recipe in (ContractRecipe(tuning=ContractTuning(texture_size=256)), Recipe(tuning=Tuning(mesh_step=4))):
+        result = built(an, recipe)
+        alone = kit.on_its_own(result, an, recipe)
+        assert alone.any()
+        kit.check_all(result, an, recipe)
+
+
+def test_G13_with_paint_outlines_off_a_lone_outline_stroke_takes_a_fill_colour_instead(built, kit):
+    """G4 comes first: "With paint_outlines False, a colour that belongs only
+    to OUTLINE regions is never used"."""
+    an = _stick(kit, RegionKind.OUTLINE)
+    recipe = Recipe(base=NONE, tuning=Tuning(paint_outlines=False))
+    result = built(an, recipe)
+    assert kit.colour_set(result.mesh) == {kit.BLUE}
+    kit.check_all(result, an, recipe)
+
+
+# ==========================================================================
+# G16 - a front part does not fatten the body
+# ==========================================================================
+def _sword(kit, w: int, radius: int):
+    """A green ball (1) holding a grey bar of even width ``w`` (2) that starts
+    at the ball's middle and sticks out to the right, 3 w + 8 pixels past the
+    ball.  Returns (analysis, (first column past the ball, last column of the
+    bar, top row of the bar, bottom row of the bar))."""
+    h = 2 * radius + 5
+    reach = 3 * w + 8
+    lab = np.zeros((h, 2 * radius + 5 + reach), dtype=np.uint8)
+    lab[_round(*lab.shape, radius + 2, radius + 2, radius)] = 1
+    past = int(np.nonzero(lab.any(axis=0))[0].max()) + 1
+    top = radius + 2 - w // 2
+    lab[top : top + w, radius + 2 : past + reach] = 2
+    return kit.make(lab, [kit.GREEN, kit.GREY]), (past, past + reach - 1, top, top + w - 1)
+
+
+@pytest.mark.parametrize("base", [NONE, BaseShape.DISC], ids=lambda b: b.value)
+@pytest.mark.parametrize("build_word", [Build.SLAB, Build.INFLATE], ids=lambda b: b.value)
+@pytest.mark.parametrize("w, step", [(8, 1), (12, 1), (16, 2)])
+def test_G16_a_flat_front_part_sticking_out_of_a_normal_body_stays_flat(built, kit, w, step, build_word, base):
+    """The "Checked as" sentence: over the stretch of the bar that is more
+    than w away from the body, the model's depth is at most 0.5 * w."""
+    an, (past, last, top, bottom) = _sword(kit, w, radius=14 if step == 1 else 22)
+    recipe = Recipe(
+        thickness=Thickness.NORMAL,
+        base=base,
+        parts=(Part(name="sword", regions=(2,), build=build_word, thickness=Thickness.FLAT, layer=Layer.FRONT),),
+        tuning=Tuning(mesh_step=step),
+    )
+    result = built(an, recipe)
+    stretch = (past + w + kit.SPOT_SLACK, last + 1 - 2.0)  # more than w from the ball, in columns
+    count, depth = kit.depth_over(result, an, recipe, cols=stretch, rows=(top - 3.0, bottom + 1 + 3.0))
+    assert count >= 8, "G17: the bar is in the model where it was drawn"
+    limit = 0.5 * w * result.stats.pixel_mm
+    assert depth <= 1.01 * limit, (
+        f"G16: where the flat front bar ({w} pixels wide) sticks out past the body the model is {depth:.2f} mm deep, "
+        f"at most 0.5 * w = {limit:.2f} mm is allowed - the body must not continue under it there"
+    )
+    kit.check_all(result, an, recipe)
+
+
+def test_G16_the_body_continues_under_a_front_part_that_it_surrounds(built, kit):
+    """"holes that FRONT parts leave in the body's outline are filled in": a
+    patch on the chest is a part of its own, and the ball behind it is whole -
+    over the patch the model is about as deep as the ball alone, not just as
+    deep as the thin patch."""
+    lab = np.zeros((33, 33), dtype=np.uint8)
+    lab[_round(33, 33, 16, 16, 14)] = 1
+    lab[12:21, 12:21] = 2
+    an = kit.make(lab, [kit.GREEN, kit.RED])
+    plain = Recipe(base=NONE)
+    recipe = Recipe(base=NONE, parts=(Part(name="patch", regions=(2,), build=Build.SLAB, thickness=Thickness.FLAT, layer=Layer.FRONT),))
+    whole, result = built(an, plain), built(an, recipe)
+    kit.check_all(result, an, recipe)
+    stretch = dict(cols=(14.0, 19.0), rows=(14.0, 19.0))  # the middle of the patch
+    found_whole, depth_whole = kit.depth_over(whole, an, plain, **stretch)
+    found, depth = kit.depth_over(result, an, recipe, **stretch)
+    assert found_whole and found, "G17: there is surface in the middle of the ball"
+    assert depth_whole >= 4.0 * whole.stats.pixel_mm, "a ball 29 pixels across is more than 4 pixels deep in the middle"
+    assert depth >= 0.6 * depth_whole, (
+        f"G16: over the patch the model is {depth:.2f} mm deep, the ball alone is {depth_whole:.2f} mm deep there - "
+        f"the body must continue under a front part that it surrounds"
+    )
+
+
+# ==========================================================================
+# Items stacked on the piece: layer_boxes and base_box
+# ==========================================================================
+def _holding(kit, boxes=True, item_rows=(14, 19)):
+    """A red ball (the piece itself, drawing 0: columns 2..30) holding a grey
+    bar (an item, drawing 1) that reaches to column 66."""
+    lab = np.zeros((33, 70), dtype=np.uint8)
+    lab[_round(33, 70, 16, 16, 14)] = 1
+    lab[item_rows[0] : item_rows[1], 31:67] = 2
+    more = dict(layers=[0, 1])
+    if boxes:
+        more["layer_boxes"] = [(2, 2, 30, 30), (22, item_rows[0], 66, item_rows[1] - 1)]
+    return kit.make(lab, [kit.RED, kit.GREY], **more)
+
+
+def test_layers_an_analysis_reports_the_piece_s_own_box(kit):
+    an = _holding(kit)
+    assert an.base_box == (2, 2, 30, 30) and an.silhouette_bbox == (2, 2, 66, 30)
+    assert [r.layer for r in an.regions] == [0, 1]
+    assert _holding(kit, boxes=False).base_box == (2, 2, 66, 30), "a single drawing: base_box is the silhouette's box"
+    assert kit.remake(an, layer_boxes=[None, (22, 14, 66, 18)]).base_box == (2, 2, 66, 30)
+    with pytest.raises(ValueError):
+        kit.remake(an, layer_boxes=[(2, 2, 30, 30)])  # region 2 says drawing 1, there is no box for it
+    with pytest.raises(ValueError):
+        kit.remake(an, layer_boxes=[(2, 2, 30, 30), (22, 14, 70, 18)])  # outside the raster
+
+
+@pytest.mark.parametrize("style", [Style.FIGURE, Style.TOKEN], ids=lambda s: s.value)
+def test_layers_x0_is_the_middle_of_the_piece_s_own_drawing(built, kit, style):
+    """"X = 0 is ... when items were stacked on the piece, the middle of the
+    piece's own drawing, analysis.base_box"."""
+    an = _holding(kit)
+    recipe = Recipe(style=style, base=NONE)
+    result = built(an, recipe)
+    kit.check_all(result, an, recipe)
+    pixel = 40.0 / 29.0  # no stand: the 29 rows of the drawing fill the whole height
+    slack = 2.0 * result.stats.voxel_mm + 2.0 * pixel
+    (x0, _, _), (x1, _, _) = result.mesh.bounds
+    assert abs(x0 + 14.5 * pixel) <= slack and abs(x1 - 50.5 * pixel) <= slack, (
+        f"the model spans X {x0:.2f}..{x1:.2f} mm; with X = 0 at the middle of the ball (column 16.5) it should span "
+        f"{-14.5 * pixel:.2f}..{50.5 * pixel:.2f} - the ball's left edge 14.5 pixels to the left, the bar's end 50.5 to the right"
+    )
+    # the same drawing read as ONE drawing is centred on the whole of it
+    single = built(_holding(kit, boxes=False), recipe)
+    (s0, _, _), (s1, _, _) = single.mesh.bounds
+    assert abs(s0 + s1) <= slack
+
+
+@pytest.mark.parametrize("style", [Style.FIGURE, Style.TOKEN], ids=lambda s: s.value)
+def test_layers_a_piece_does_not_jump_sideways_when_it_picks_up_an_item(built, kit, style):
+    an = _holding(kit)
+    alone_lab = np.where(np.asarray(an.labels) == 1, 1, 0).astype(np.uint8)
+    alone = kit.make(alone_lab, [kit.RED])
+    recipe = Recipe(style=style, base=NONE)
+    before, after = built(alone, recipe), built(an, recipe)  # the item lies within the ball's height: same scale
+    was, now = float(before.mesh.bounds[0][0]), float(after.mesh.bounds[0][0])  # the left edge is the ball's, with or without the bar
+    slack = 2.0 * max(before.stats.voxel_mm, after.stats.voxel_mm) + 2.0 * 40.0 / 29.0
+    assert abs(now - was) <= slack, f"the piece moved sideways: its left edge went from X = {was:.2f} to {now:.2f} mm"
+
+
+@pytest.mark.parametrize("base", [BaseShape.DISC, BaseShape.SQUARE], ids=lambda b: b.value)
+def test_G8_layers_the_stand_stays_the_size_of_the_piece_itself(built, kit, base):
+    """"When items were stacked on the piece W is the width of
+    analysis.base_box instead, so the stand stays the size of the piece"."""
+    an = _holding(kit)
+    recipe = Recipe(base=base)
+    result = built(an, recipe)
+    pixel, grid = result.stats.pixel_mm, result.stats.voxel_mm
+    r = 0.5 * 0.85 * 29 * pixel
+    assert r > 0.18 * 40.0 and kit.stand_half_width(result, an, recipe) == pytest.approx(r)
+    m = result.mesh
+    low = m.vertices[:, 1] < 3.2 - 2.0 * grid
+    assert low.any()
+    reach_x, reach_z = float(np.abs(m.vertices[low, 0]).max()), float(np.abs(m.vertices[low, 2]).max())
+    assert reach_x <= (r + grid) * 1.0001 and reach_z <= (r + grid) * 1.0001, (
+        f"G8: the stand reaches |X| = {reach_x:.2f}, |Z| = {reach_z:.2f} mm; with W = the piece's own 29 pixels R is {r:.2f} mm "
+        f"(sized from the whole drawing with its item it would be {0.5 * 0.85 * 65 * pixel:.2f})"
+    )
+    assert m.size[2] >= 1.9 * r * 0.9999, "G8: the Z size is at least 1.9 R"
+    xs = m.vertices[low, 0]
+    assert abs(xs.min() + xs.max()) <= grid + 0.02 * float(np.ptp(xs)), "G8: the stand is centred on X = 0, under the piece itself"
+    kit.check_all(result, an, recipe)
+
+
+def test_G8_layers_the_stand_goes_by_base_box_even_when_part_of_the_piece_is_rubbed_out(built, kit):
+    """``layer_boxes`` holds what each drawing put on the raster BEFORE
+    covering and rubbing out: the left of the ball is gone, its box is not."""
+    lab = np.zeros((33, 33), dtype=np.uint8)
+    lab[_round(33, 33, 16, 16, 14)] = 1
+    lab[:, :12] = 0
+    an = kit.make(lab, [kit.RED], layers=[0], layer_boxes=[(2, 2, 30, 30)])
+    assert an.silhouette_bbox[0] == 12 and an.base_box == (2, 2, 30, 30)
+    recipe = Recipe()
+    result = built(an, recipe)
+    r = 0.5 * 0.85 * 29 * result.stats.pixel_mm
+    assert r > 0.18 * 40.0
+    assert result.mesh.size[2] >= 1.9 * r * 0.9999, (
+        f"G8: Z size {result.mesh.size[2]:.2f} mm, need at least 1.9 R = {1.9 * r:.2f} with W = base_box's 29 pixels"
+    )
+    kit.check_all(result, an, recipe)
+    slab = built(an, Recipe(style=Style.TOKEN, base=NONE, tuning=Tuning(smooth=0)))
+    (x0, _, _), (x1, _, _) = slab.mesh.bounds
+    slack = slab.stats.voxel_mm + 2.5 * slab.stats.pixel_mm
+    assert abs(x0 + 4.5 * slab.stats.pixel_mm) <= slack and abs(x1 - 14.5 * slab.stats.pixel_mm) <= slack, (
+        f"X = 0 is the middle of base_box (column 16.5): what is left spans columns 12..30, X {x0:.2f}..{x1:.2f} mm"
+    )
+
+
+def test_layers_without_layer_boxes_region_layers_change_nothing(build, kit):
+    """The shape contract speaks of stacked items only "when layer_boxes is
+    not empty": numbering the regions by drawing alone changes nothing."""
+    numbered = _holding(kit, boxes=False)
+    plain = kit.make(numbered.labels, [kit.RED, kit.GREY])
+    assert [r.layer for r in numbered.regions] == [0, 1] and numbered.layer_boxes == ()
+    for recipe in (Recipe(), Recipe(style=Style.TOKEN, base=NONE)):
+        a, b = build(numbered, recipe), build(plain, recipe)
+        assert kit.mesh_bytes(a.mesh) == kit.mesh_bytes(b.mesh)
+        assert a.stats == b.stats
+
+
+def test_layers_a_base_box_equal_to_the_drawing_s_box_places_the_piece_as_before(built, kit):
+    plain = kit.analysis("gingerbread")
+    boxed = kit.remake(plain, layer_boxes=[plain.silhouette_bbox])
+    for recipe in (Recipe(), Recipe(style=Style.PAWN, base=NONE)):
+        a, b = built(plain, recipe), built(boxed, recipe)
+        kit.check_all(b, boxed, recipe)
+        for lo_a, lo_b, hi_a, hi_b in zip(a.mesh.bounds[0], b.mesh.bounds[0], a.mesh.bounds[1], b.mesh.bounds[1]):
+            assert lo_a == pytest.approx(lo_b, abs=1e-3) and hi_a == pytest.approx(hi_b, abs=1e-3)
+
+
+def _stacked_cases(kit) -> dict:
+    """name -> (analysis, recipe): pieces with items on every side."""
+    cases: dict = {}
+    held = _holding(kit)
+    sword = Part(name="sword", regions=(2,), build=Build.SLAB, thickness=Thickness.FLAT, layer=Layer.FRONT)
+    cases["bar-painted-on"] = (held, Recipe())
+    cases["bar-as-a-flat-front-part"] = (held, Recipe(parts=(sword,)))
+    cases["bar-as-a-back-part-no-stand"] = (held, Recipe(base=NONE, parts=(sword.model_copy(update={"layer": Layer.BACK, "build": Build.INFLATE}),)))
+    cases["bar-skipped"] = (held, Recipe(parts=(Part(name="sword", regions=(2,), build=Build.SKIP),)))
+    cases["piece-skipped-bar-left-with-a-stand"] = (held, Recipe(parts=(Part(name="piece", regions=(1,), build=Build.SKIP),)))
+    cases["piece-skipped-bar-left-no-stand"] = (held, Recipe(base=NONE, parts=(Part(name="piece", regions=(1,), build=Build.SKIP),)))
+    cases["token-mirror"] = (held, Recipe(style=Style.TOKEN, back=BackMode.MIRROR, base=BaseShape.SQUARE))
+    cases["with-a-picture"] = (kit.with_picture(held, "quarters", 2), Recipe(back=BackMode.MIRROR))
+    lab = np.zeros((44, 40), dtype=np.uint8)
+    lab[_round(44, 40, 19, 26, 14)] = 1
+    lab[2:12, 12:27] = 2  # a hat above the piece
+    lab[8:12, 6:33] = 3  # ... with a brim
+    hat = kit.make(lab, [kit.RED, kit.PURPLE, kit.PURPLE], layers=[0, 1, 1], layer_boxes=[(5, 12, 33, 40), (6, 2, 32, 14)])
+    cases["hat-on-top"] = (hat, Recipe())
+    cases["hat-as-a-part-pawn"] = (hat, Recipe(style=Style.PAWN, parts=(Part(name="hat", regions=(2, 3), build=Build.INFLATE),)))
+    lab = np.zeros((40, 60), dtype=np.uint8)
+    lab[4:36, 2:22] = 3  # a cape behind, to the left (drawing 2, stacked under)
+    lab[_round(40, 60, 30, 20, 14)] = 1
+    lab[30:38, 40:58] = 2  # a bag to the right (drawing 1)
+    both = kit.make(
+        lab, [kit.RED, kit.ORANGE, kit.BLUE], layers=[0, 1, 2], layer_boxes=[(16, 6, 44, 34), (40, 30, 57, 37), (2, 4, 30, 35)]
+    )
+    cases["cape-and-bag"] = (both, Recipe(parts=(Part(name="cape", regions=(3,), build=Build.SLAB, layer=Layer.BACK),)))
+    cases["cape-and-bag-no-stand"] = (both, Recipe(base=NONE, back=BackMode.MIRROR))
+    return cases
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "bar-painted-on", "bar-as-a-flat-front-part", "bar-as-a-back-part-no-stand", "bar-skipped",
+        "piece-skipped-bar-left-with-a-stand", "piece-skipped-bar-left-no-stand", "token-mirror", "with-a-picture",
+        "hat-on-top", "hat-as-a-part-pawn", "cape-and-bag", "cape-and-bag-no-stand",
+    ],
+)
+def test_layers_every_guarantee_holds_for_a_piece_with_items(built, kit, name):
+    an, recipe = _stacked_cases(kit)[name]
+    assert an.layer_boxes
+    result = built(an, recipe)
+    kit.check_all(result, an, recipe)
+    if recipe.base is not NONE:
+        xs = result.mesh.vertices[result.mesh.vertices[:, 1] < 0.5 * 3.2, 0]
+        assert abs(xs.min() + xs.max()) <= result.stats.voxel_mm + 0.02 * float(np.ptp(xs)), "G8: the stand is centred on X = 0"
+
+
+# ==========================================================================
+# G17 - nothing drawn is lost
+# ==========================================================================
+def _thin_drawings() -> dict:
+    """Label maps full of things too thin for the building grid."""
+    maps: dict = {}
+    lab = np.zeros((30, 25), dtype=np.uint8)
+    lab[_round(30, 25, 12, 19, 8)] = 1
+    lab[2:11, 12] = 2
+    maps["a-hair-on-a-ball"] = lab
+    lab = np.zeros((21, 41), dtype=np.uint8)
+    lab[_round(21, 41, 20, 10, 7)] = 1
+    lab[9, 2:13] = 2
+    lab[11, 28:39] = 2
+    lab[7, 28:39] = 2
+    maps["whiskers-left-and-right"] = lab
+    lab = np.zeros((28, 32), dtype=np.uint8)
+    lab[_round(28, 32, 12, 14, 7)] = 1
+    for row, col in ((2, 3), (3, 27), (9, 29), (16, 26), (24, 22), (25, 4), (20, 1)):
+        lab[row, col] = 2
+    maps["dust-round-a-ball"] = lab
+    lab = np.zeros((20, 24), dtype=np.uint8)
+    for k, (row, col) in enumerate(((3, 3), (3, 12), (4, 20), (10, 7), (11, 16), (16, 3), (16, 12), (15, 21))):
+        lab[row : row + 1 + k % 2, col : col + 1 + k % 2] = 1
+    maps["dots-only"] = lab
+    lab = np.zeros((24, 24), dtype=np.uint8)
+    lab[4, 2:22] = 1
+    lab[8:22, 6] = 1
+    for k in range(12):
+        lab[9 + k, 10 + k] = 1
+    maps["one-pixel-lines"] = lab
+    yy, xx = np.mgrid[0:26, 0:26]
+    ring = (xx - 12.5) ** 2 + (yy - 12.5) ** 2
+    maps["a-thin-ring"] = ((ring <= 110) & (ring >= 88)).astype(np.uint8)
+    lab = np.zeros((26, 26), dtype=np.uint8)
+    lab[(ring <= 132) & (ring >= 110)] = 2
+    lab[_round(26, 26, 12.5, 12.5, 4)] = 1
+    maps["a-thin-ring-round-a-dot"] = lab
+    lab = np.zeros((34, 22), dtype=np.uint8)
+    lab[_round(34, 22, 10, 14, 7)] = 1
+    lab[2:8, 10] = 2  # a hair on top ...
+    lab[22:32, 7] = 2  # ... and two one-pixel legs: the top and the bottom of the drawing are thin
+    lab[22:32, 13] = 2
+    maps["thin-at-the-top-and-at-the-bottom"] = lab
+    return maps
+
+
+_THIN = _thin_drawings()
+
+
+@pytest.mark.parametrize("step", [1, 2, 4])
+@pytest.mark.parametrize("style", list(Style), ids=lambda s: s.value)
+@pytest.mark.parametrize("name", list(_THIN))
+def test_G17_nothing_drawn_is_lost(built, kit, name, style, step):
+    """The "Checked as" sentence: every pixel of a puffed-up or slab body has
+    model surface within 2 steps of its spot; every row of a spun body has
+    surface within 2 steps of its height.  The model also keeps every other
+    guarantee - in particular it is exactly H tall (G3) and
+    ``pixel_mm * D`` is right (G15), which is what G17 makes possible."""
+    lab = _THIN[name]
+    an = kit.make(lab, [kit.RED, kit.BLACK][: int(lab.max())])
+    recipe = Recipe(style=style, base=NONE if step == 2 else BaseShape.DISC, tuning=Tuning(mesh_step=step))
+    try:
+        result = built(an, recipe)
+    except ShapeEmptyError as error:
+        pytest.fail(f"G17: ShapeEmptyError although nothing is skipped: {error}")
+    kit.check_G17(result, an, recipe)
+    kit.check_all(result, an, recipe)
+
+
+@pytest.mark.parametrize("style", [Style.FIGURE, Style.TOKEN], ids=lambda s: s.value)
+def test_G17_the_top_and_the_bottom_of_the_drawing_are_in_the_model(built, kit, style):
+    """"So the top and bottom of the drawing are always in the model (which
+    is what lets G3 and G15 hold together)"."""
+    an = kit.make(_THIN["thin-at-the-top-and-at-the-bottom"], [kit.RED, kit.BLACK])
+    for step in (1, 2):
+        recipe = Recipe(style=style, base=NONE, tuning=Tuning(mesh_step=step))
+        result = built(an, recipe)
+        kit.check_G3(result, recipe, an)  # the piece is H tall (the thin hair may add a fraction of a grid spacing)
+        assert result.stats.pixel_mm * 30 == pytest.approx(40.0, rel=0.05), "G15: pixel_mm * D is the height (D = 30 rows)"
+        surface = kit.surface_cells(result, an, recipe, (0, 0, 21, 33))  # the pixels the model's surface lies in front of
+        away = kit.distance_to(surface)
+        reach = 2.0 * step + 1.45  # 2 steps, measured between pixel centres
+        assert away[2, 10] <= reach, f"G17: no surface within 2 steps of the tip of the hair (nearest: {away[2, 10]:.1f} pixels)"
+        for col in (7, 13):
+            assert away[31, col] <= reach, f"G17: no surface within 2 steps of the foot in column {col} (nearest: {away[31, col]:.1f} pixels)"
+
+
+@pytest.mark.parametrize("layer", list(Layer), ids=lambda v: v.value)
+@pytest.mark.parametrize("build_word", [Build.INFLATE, Build.LATHE, Build.SLAB], ids=lambda b: b.value)
+def test_G17_a_thin_feature_listed_as_a_part_is_built_or_painted_on_the_body_never_lost(built, kit, build_word, layer):
+    """"A separately built part that has to be dropped is painted on the
+    body, where the same promise holds": hair and whiskers as parts."""
+    for name in ("a-hair-on-a-ball", "whiskers-left-and-right"):
+        an = kit.make(_THIN[name], [kit.RED, kit.BLACK])
+        recipe = Recipe(base=NONE, parts=(Part(name="thin", regions=(2,), build=build_word, layer=layer),))
+        result = built(an, recipe)
+        if "thin" not in result.stats.parts_built:
+            assert len(result.warnings) >= 1, "a part that is dropped must be mentioned in warnings"
+        kit.check_G17(result, an, recipe)
+        kit.check_all(result, an, recipe)
+
+
+@pytest.mark.parametrize("style", list(Style), ids=lambda s: s.value)
+def test_G17_what_is_left_after_skipping_the_body_is_still_built(built, kit, style):
+    """Only the ball is skipped: the hair and the speck are all that is left,
+    and they are built (ShapeEmptyError is for "every region is skipped")."""
+    an = _hairy(kit)
+    recipe = Recipe(style=style, base=NONE, parts=(Part(name="ball", regions=(1,), build=Build.SKIP),))
+    try:
+        result = built(an, recipe)
+    except ShapeEmptyError as error:
+        pytest.fail(f"ShapeEmptyError although regions 2 and 3 are not skipped: {error}")
+    assert kit.RED not in kit.colour_set(result.mesh)
+    kit.check_all(result, an, recipe)
+
+
+@pytest.mark.parametrize("step", [1, 8])
+@pytest.mark.parametrize("style", list(Style), ids=lambda s: s.value)
+def test_error_too_thin_is_no_longer_a_reason_for_shape_empty_error(build, kit, style, step):
+    """contracts/shape.py, Errors: "ShapeEmptyError - nothing is left to
+    build: every region is skipped (G17 means "too thin" is no longer a
+    reason)"."""
+    recipe = Recipe(style=style, tuning=Tuning(mesh_step=step))
+    for name in ("single-pixel", "corner-pixel-on-smallest-raster", "vertical-line", "diagonal-line", "noise-dust", "one-pixel-ring"):
+        labels, _ = _AWKWARD[name]
+        an = kit.make(labels, _colours_for(int(labels.max())))
+        try:
+            result = build(an, recipe)
+        except ShapeEmptyError as error:
+            pytest.fail(f"{name}: ShapeEmptyError although nothing is skipped: {error}")
+        kit.check_types(result)
+        kit.check_G1(result)
+        kit.check_G3(result, recipe, an)
+        skip_all = Recipe(style=style, parts=(Part(name="all", regions=tuple(range(1, len(an.regions) + 1)), build=Build.SKIP),))
+        with pytest.raises(ShapeEmptyError):
+            build(an, skip_all)
+
+
+# ==========================================================================
+# G15 - the grid goes by the drawing's LONGER side
+# ==========================================================================
+def _low_wide(name: str) -> np.ndarray:
+    if name == "bar-1x30":
+        lab = np.zeros((9, 34), dtype=np.uint8)
+        lab[4, 2:32] = 1
+    elif name == "line-3x200":
+        lab = np.zeros((9, 204), dtype=np.uint8)
+        lab[3:6, 2:202] = 1
+    elif name == "ellipse-70x12":
+        yy, xx = np.mgrid[0:16, 0:74]
+        lab = ((((xx - 36.5) / 35.0) ** 2 + ((yy - 7.5) / 6.0) ** 2) <= 1.0).astype(np.uint8)
+    else:
+        raise ValueError(name)
+    return lab
+
+
+@pytest.mark.parametrize("step", [1, 2, 4])
+@pytest.mark.parametrize("style", list(Style), ids=lambda s: s.value)
+@pytest.mark.parametrize("name", ["bar-1x30", "line-3x200"])
+def test_G15_G17_low_wide_drawings_stay_small_and_complete(built, kit, name, style, step):
+    """A single drawn line: the grid goes by its length, so it "stays a small,
+    quick model instead of one with millions of triangles" - and by G17 every
+    pixel of it is in the model."""
+    lab = _low_wide(name)
+    an = kit.make(lab, [kit.ORANGE])
+    rows = int(lab.any(axis=1).sum())
+    longer = int(lab.any(axis=0).sum())
+    for base in (BaseShape.DISC, NONE) if step == 1 else ((NONE,) if style is Style.FIGURE else (BaseShape.DISC,)):
+        recipe = Recipe(style=style, base=base, tuning=Tuning(mesh_step=step))
+        started = time.perf_counter()
+        result = built(an, recipe)
+        seconds = time.perf_counter() - started
+        s = result.stats
+        stand = 0.0 if base is NONE else 3.2
+        assert s.pixel_mm * rows == pytest.approx(40.0 - stand, rel=0.05), "G15: pixel_mm * D is H minus the stand"
+        if longer >= 32 * step:
+            assert s.voxel_mm == pytest.approx(step * s.pixel_mm, rel=0.01), f"G15: longer side {longer} >= 32 * {step}: exactly one step"
+        else:
+            asked = s.pixel_mm * longer / 32.0
+            assert 0.5 * 0.95 * asked <= s.voxel_mm <= 1.05 * asked, (
+                f"G15: longer side {longer} < 32 * {step}: voxel_mm {s.voxel_mm:.3f} must lie between half of and all of "
+                f"pixel_mm * L / 32 = {asked:.3f}"
+            )
+        assert result.mesh.face_count < 1_000_000 and seconds < 60.0, (
+            f"G15: a single drawn line must stay a small, quick model - {result.mesh.face_count} triangles in {seconds:.1f} s"
+        )
+        kit.check_G17(result, an, recipe)
+        kit.check_all(result, an, recipe)
+
+
+@pytest.mark.parametrize("step", [1, 2])
+def test_G15_a_low_wide_drawing_is_built_exactly_as_asked(built, kit, step):
+    """70 pixels wide, 12 tall: L = 70 is at least 32 * mesh_step for steps 1
+    and 2, so the grid is exactly one step although the HEIGHT is far below
+    32 steps - and the drawing turned on its side is built on the same grid."""
+    lab = _low_wide("ellipse-70x12")
+    lying, standing = kit.make(lab, [kit.ORANGE]), kit.make(np.ascontiguousarray(lab.T), [kit.ORANGE])
+    recipe = Recipe(base=NONE, tuning=Tuning(mesh_step=step))
+    assert kit.live_bbox_px(lying, recipe) == (70, 12) and kit.live_bbox_px(standing, recipe) == (12, 70)
+    for an in (lying, standing):
+        result = built(an, recipe)
+        assert result.stats.voxel_mm == pytest.approx(step * result.stats.pixel_mm, rel=0.01), (
+            f"G15: voxel_mm is {result.stats.voxel_mm / result.stats.pixel_mm:.3f} working pixels, expected exactly {step}"
+        )
+        kit.check_all(result, an, recipe)
+
+
+def test_G15_a_coarser_step_gives_fewer_triangles_on_a_wide_drawing_too(built, kit):
+    an = kit.make(_low_wide("ellipse-70x12"), [kit.ORANGE])
+    faces = [built(an, Recipe(base=NONE, tuning=Tuning(mesh_step=step))).mesh.face_count for step in (1, 2)]
+    assert faces[0] > faces[1], f"G15: triangle counts {faces} for mesh_step 1 and 2"
+
+
+@pytest.mark.parametrize("step", [4, 8])
+def test_G15_a_low_wide_drawing_below_32_steps_is_built_finer_by_its_longer_side(built, kit, step):
+    lab = _low_wide("ellipse-70x12")
+    an = kit.make(lab, [kit.ORANGE])
+    recipe = Recipe(base=NONE, tuning=Tuning(mesh_step=step))
+    result = built(an, recipe)
+    asked = result.stats.pixel_mm * 70 / 32.0
+    assert 0.5 * 0.95 * asked <= result.stats.voxel_mm <= 1.05 * asked, (
+        f"G15: voxel_mm {result.stats.voxel_mm:.3f} mm, expected between half of and all of pixel_mm * L / 32 = {asked:.3f}"
+    )
+    kit.check_all(result, an, recipe)

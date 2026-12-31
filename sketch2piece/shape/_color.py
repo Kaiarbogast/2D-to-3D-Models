@@ -15,6 +15,10 @@ plain  the same, but with small details and outline strokes replaced by the
        nearest large colour area - used round the rim of the piece and on
        the undrawn back in PLAIN mode
 
+That replacement is only made NEAR a large colour area (rule G13): a stroke
+standing on its own, far from every filled area, keeps the colour it was
+drawn in all the way round.  :func:`far_from_fill` says where "far" is.
+
 A drawing without any FILL region has nothing to substitute; both pictures
 then simply show what was drawn.
 """
@@ -25,7 +29,16 @@ import numpy as np
 
 from contracts.sketch import RegionKind
 
-from ._distance import spread_nearest
+from ._distance import nearest_seed, spread_nearest
+
+_NEAR_LEAST = 8.0
+"""G13: a filled area is NEAR a spot when one of its pixels lies within
+N = max(8, 5 % of the drawing's height) working pixels of it ..."""
+_NEAR_SHARE = 0.05
+_ON_ITS_OWN = 1.5
+"""... and a stroke is treated as standing on its own from this many times N
+on.  (The contract leaves the stretch between N and 2 N open; the middle of
+it keeps both promises clear of rounding.)"""
 
 
 class Lookup:
@@ -56,6 +69,30 @@ def _box(mask: np.ndarray, margin: int) -> tuple[int, int, int, int]:
     )
 
 
+def far_from_fill(lab: np.ndarray, kinds: list, height_px: int) -> np.ndarray | None:
+    """Where a stroke counts as standing on its own (rule G13).
+
+    Inputs
+        lab        region number per pixel (0 = nothing drawn)
+        kinds      ``kinds[rid]`` = RegionKind of region ``rid``
+        height_px  height of the drawing in working pixels (D of rule G15)
+
+    Output
+        a bool picture the size of ``lab``: True where no pixel of a FILL
+        region lies within 1.5 * N working pixels, N = max(8, 0.05 * D).
+        None when that is nowhere the case (or there is no FILL region at
+        all - then nothing is substituted anyway).
+    """
+    is_fill = np.array([k is RegionKind.FILL for k in kinds], dtype=bool)
+    fill = is_fill[lab]
+    if not fill.any():
+        return None
+    limit = _ON_ITS_OWN * max(_NEAR_LEAST, _NEAR_SHARE * float(height_px))
+    dist_sq = nearest_seed(fill, cap=limit + 1.0, want_index=False)[0]
+    far = dist_sq > np.float32(limit * limit)
+    return far if far.any() else None
+
+
 def make_lookup(
     lab: np.ndarray,
     mine: np.ndarray,
@@ -65,6 +102,7 @@ def make_lookup(
     has_fill: bool,
     margin: int,
     whole: bool,
+    far: np.ndarray | None = None,
 ) -> Lookup:
     """Prepare the lookup pictures of one owner.
 
@@ -78,6 +116,9 @@ def make_lookup(
                         nothing is substituted anywhere
         margin          how far beyond its own pixels the owner may be asked
         whole           True = cover the whole picture (used for the body)
+        far             bool picture from :func:`far_from_fill` (or None):
+                        where True nothing is substituted - the plain picture
+                        shows what the front picture shows
 
     When an owner has no pixel that is allowed to supply a colour, the
     nearest allowed pixel of the whole drawing is used (FILL regions first).
@@ -116,4 +157,6 @@ def make_lookup(
     plain = filled([mine & ok_plain[lab], drawn & ok_plain[lab]])
     if plain is None:
         plain = front
+    elif far is not None:
+        plain = np.where(far[ja:jb, ia:ib], front, plain)
     return Lookup(ja, ia, front, plain)

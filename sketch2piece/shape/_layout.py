@@ -21,10 +21,13 @@ hair), the cut goes just under that thing's top grid row instead.
 THE SCALE
     The drawing's bounding box, less that thin slice, becomes the height
     above the stand.  That fixes how many millimetres a working pixel is
-    worth, whatever the thickness and however much the smoothing rounded off
-    a pointed top.  Only if a large piece of the drawing could not be built
-    at all would the scale be taken from what was actually built instead, so
-    that the piece is not stretched out of shape.
+    worth, whatever the thickness, however much the smoothing rounded off a
+    pointed top, and however much a thin thing had to be thickened for the
+    grid to hold it.  What was built is then fitted, in height only, between
+    the stand and the full height (see ``_finish`` in _build.py) - for an
+    ordinary drawing that changes nothing; a drawing only a pixel or two
+    tall, which the grid has to build taller than it was drawn, is pressed
+    back to its drawn height.
 """
 
 from __future__ import annotations
@@ -41,13 +44,13 @@ stand, is cut off the foot to make it flat."""
 _MIN_BITE = 0.5
 """Smallest sink / cut, in grid spacings (so the foot gets a real flat patch)."""
 
-_MAX_SHARE = 0.04
+_MAX_SHARE = 0.03
 """...but never more than this share of the drawing's height."""
 
-_STRETCH = 1.08
-"""What was built may differ in height from what the scale expects by up to
-this factor (it is then fitted in height only); beyond it the scale follows
-what was built."""
+_LEAST_SEEN = 0.965
+"""The scale always counts at least this share of the drawing's height as
+visible above the cut, so that a working pixel is worth what G15 says (within
+5 %) even when the grid forces the cut somewhere unusual."""
 
 
 class Layout:
@@ -174,7 +177,6 @@ def plan_layout(
     j_b = j_min + int(rows[0])
     j_t = j_min + int(rows[-1])
     y_b = _edge(fields, j_b, i_min + np.flatnonzero(union[rows[0]]), -1)
-    y_t = _edge(fields, j_t, i_min + np.flatnonzero(union[rows[-1]]), +1)
     # the cut may never remove the top grid row
     limit = j_t - 0.5 if j_t > j_b else 0.5 * (y_b + j_b)
     foot = max(2.0 * float(np.count_nonzero(union)), max(_patches(f) for f in fields))
@@ -205,11 +207,9 @@ def plan_layout(
         if j_new >= j_s:
             break
         j_s = j_new
-    # the height of the drawing that stays visible above the cut
-    target = bottom_edge + height_steps - y_cut
-    natural = y_t - y_cut
-    as_drawn = target > 0.0 and natural * _STRETCH >= target >= natural / _STRETCH
-    visible = target if as_drawn else natural
+    # the height of the drawing that stays visible above the cut: this, and
+    # not what the grid made of it, sets the scale
+    visible = min(max(bottom_edge + height_steps - y_cut, _LEAST_SEEN * height_steps), height_steps)
 
     if base is None:
         scene = Scene(fields, cx, y_cut, None, y_cut)
@@ -223,24 +223,12 @@ def plan_layout(
             # keep the stand's top clear of a grid row, so that the row
             # belongs either to the stand or to the figure
             y_top = float(np.rint(y_top)) + (0.05 if np.rint(y_top) + 0.05 <= limit else -0.05)
-        if not as_drawn:
-            thick = ratio * (y_t - y_top)
     else:
         # a stand thinner than the grid: put a grid row (m) on its mid-plane
         m_lo = float(np.floor(y_b + _MIN_BITE))
         m_hi = float(np.floor(limit - 0.5 * thick))
-        y_top = None
-        if as_drawn:
-            m = min(max(float(np.rint(y_cut - 0.5 * thick)), m_lo), m_hi)
-            y_top = m + 0.5 * thick
-            natural = y_t - y_top
-            left = bottom_edge + height_steps - y_top
-            if not (left > 0.0 and natural * _STRETCH >= left >= natural / _STRETCH):
-                y_top = None
-        if y_top is None:
-            m = min(max(float(np.floor(y_cut)), m_lo), m_hi)
-            y_top = (m + 0.5 * ratio * y_t) / (1.0 + 0.5 * ratio)
-            thick = ratio * (y_t - y_top)
+        m = min(max(float(np.rint(y_cut - 0.5 * thick)), m_lo), m_hi)
+        y_top = m + 0.5 * thick
     y_bot = y_top - thick
     mm_per_step = base_height_mm / thick
     half = max(0.5 * base_scale * width_steps, 0.18 * height_mm / mm_per_step)

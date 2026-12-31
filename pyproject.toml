@@ -1,6 +1,6 @@
 [project]
 name = "sketch2piece"
-version = "0.2.0"
+version = "0.3.0"
 description = "Turn a rough colour sketch and a short description into a 3D board-game piece, on your own computer."
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26", "pillow>=10", "pydantic>=2.6"]

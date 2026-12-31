@@ -19,6 +19,12 @@ Realistic volume, in every form the module accepts:
                    region <id>" exactly when it is so, parts made from colour
                    hints never take a stroke, and the ``think`` switch reaches
                    the Ollama server as configured
+    fidelity       (revision 3) drawings that can and cannot be spun, pieces
+                   with items stacked on them: pawn words and pawn replies
+                   only count for a drawing that can be spun, the main body
+                   and the items are never taken into parts
+    short question (revision 3) the three-answer question in six languages,
+                   and on the wire for both kinds of server
 
 Every Faker is seeded, so the made-up data are the same on every run.  The
 servers run on 127.0.0.1 only; every file lives under pytest's temp folder.
@@ -38,6 +44,7 @@ from PIL import Image
 from contracts.interpret import (
     BACK_SYNONYMS,
     BASE_SYNONYMS,
+    BASIC_PROMPT_CHARS,
     BUILD_SYNONYMS,
     DISC_BASE_PHRASES,
     LAYER_SYNONYMS,
@@ -57,6 +64,7 @@ from contracts.interpret import (
     ModelConfig,
     ModelUnavailableError,
     PromptBundle,
+    Questions,
     RecipeSource,
 )
 from contracts.recipe import BackMode, BaseShape, Build, Layer, Part, Recipe, Style, Thickness, Tuning
@@ -132,7 +140,25 @@ def region_maps(kit):
         kit.random_nested_analysis(21),
         kit.random_nested_analysis(22),
         kit.random_nested_analysis(23),
+        # revision 3: drawings on both sides of the spin limits, a crown, and
+        # pieces with items stacked on them
+        kit.block(7, 3),
+        kit.block(6, 3),
+        kit.block(16, 0, 4),
+        kit.crown(),
+        kit.dressed(),
+        kit.hat_first(),
+        kit.covered_base(),
+        kit.random_analysis(15, 12),
+        kit.random_analysis(19, MAX_REGIONS),
     ]
+
+
+def test_bulk_region_maps_cover_what_revision_3_is_about(kit, region_maps):
+    can_spin = [kit.spinnable(analysis) for analysis in region_maps]
+    assert can_spin.count(True) >= 8 and can_spin.count(False) >= 8
+    assert sum(1 for analysis in region_maps if kit.item_ids(analysis)) >= 5
+    assert sum(1 for analysis in region_maps if kit.main_body(analysis) not in (1, None)) >= 2
 
 
 # --------------------------------------------------------------------------
@@ -213,8 +239,9 @@ def harmless(token: str) -> bool:
     return True
 
 
-def keyword_description(fake: Faker, kit):
-    """A description built around chosen keywords -> (text, what B1-B5 make of it)."""
+def keyword_description(fake: Faker, kit, can_spin: bool = True):
+    """A description built around chosen keywords -> (text, what B1-B5 make of
+    it).  With ``can_spin`` False the pawn words do not count (B9)."""
     rnd = fake.random
     style_choice = rnd.choice(["none", "pawn", "token", "both"])
     thickness_choice = rnd.choice(["none", "none", "round", "thin", "both"])
@@ -256,9 +283,9 @@ def keyword_description(fake: Faker, kit):
         text += " " + chunk + rnd.choice(["", "", ",", ".", "!"]) + " " + padding()
     text = tidy(text)
 
-    if style_choice in ("pawn", "both"):
+    if style_choice in ("pawn", "both") and can_spin:
         style, thickness, base, back = PAWN_CORE
-    elif style_choice == "token":
+    elif style_choice in ("token", "both"):
         style, thickness, base, back = TOKEN_CORE
     else:
         style, thickness, base, back = FIGURE_CORE
@@ -275,18 +302,31 @@ def keyword_description(fake: Faker, kit):
     return text, (style, thickness, base, back)
 
 
+def keyword_description_has_pawn_word(text: str) -> bool:
+    words = re.findall(r"[a-z]+", text.lower())
+    return any(word in PAWN_WORDS or (word.endswith("s") and word[:-1] in PAWN_WORDS) for word in words)
+
+
 def test_bulk_keyword_descriptions_follow_B1_to_B5(kit, region_maps):
     fake = make_fake("keywords")
     seen = set()
+    pawns = refused = 0
     for index in range(600):
-        description, expected = keyword_description(fake, kit)
         analysis = region_maps[index % len(region_maps)]
+        can_spin = kit.spinnable(analysis)
+        description, expected = keyword_description(fake, kit, can_spin)
         recipe = baseline_recipe(description, analysis)
-        assert (recipe.style, recipe.thickness, recipe.base, recipe.back) == expected, f"B1-B5: {description!r}"
+        assert (recipe.style, recipe.thickness, recipe.base, recipe.back) == expected, (
+            f"B1-B5, B9: {description!r} on a drawing that {'can' if can_spin else 'cannot'} be spun"
+        )
         kit.check_baseline(recipe, analysis)
         assert recipe.subject.rstrip() == description[:80].rstrip(), "B6"
         seen.add(expected)
+        has_pawn_word = keyword_description_has_pawn_word(description)
+        pawns += has_pawn_word and can_spin
+        refused += has_pawn_word and not can_spin
     assert len(seen) >= 20, "the made-up descriptions should cover many different outcomes"
+    assert pawns >= 60 and refused >= 60, "both sides of the spin guard should be well covered"
 
 
 # --------------------------------------------------------------------------
@@ -479,13 +519,16 @@ def test_bulk_replies_written_in_every_format_are_read_exactly(kit, region_maps,
     for index in range(40):
         analysis = region_maps[index % len(region_maps)]
         description = reply_description(fake, kit)
-        document, expected = make_reply(fake, [r.id for r in analysis.regions], literal_base=format_name in LITERAL_FORMATS and index % 2 == 0)
+        document, asked = make_reply(fake, [r.id for r in analysis.regions], literal_base=format_name in LITERAL_FORMATS and index % 2 == 0)
         if index % 3 == 0 and format_name not in LITERAL_FORMATS:  # a subject in another language and script
             subject = label(f"{names.first_name()} {names.last_name()} {names.job()}", 80)
             for existing in [k for k in document if k.lower() == "subject"]:
                 del document[existing]
             document["subject"] = subject
-            expected["subject"] = subject
+            asked["subject"] = subject
+        # revision 3: no spinning of a drawing that is not round (R9); the main
+        # body stays and stacked items are not the model's to place (R6)
+        expected = kit.what_survives(asked, analysis)
         text = FORMATS[format_name](document, fake)
 
         result = parse_response(text, description, analysis)
@@ -528,11 +571,14 @@ def test_bulk_the_same_reply_through_every_model_route(kit, region_maps, tmp_pat
             analysis = region_maps[index % len(region_maps)]
             description = reply_description(fake, kit)
             format_name = FILE_FORMATS[index % len(FILE_FORMATS)]
-            document, expected = make_reply(fake, [r.id for r in analysis.regions], literal_base=format_name in LITERAL_FORMATS)
+            document, asked = make_reply(fake, [r.id for r in analysis.regions], literal_base=format_name in LITERAL_FORMATS)
+            expected = kit.what_survives(asked, analysis)  # R6, R9
             text = FORMATS[format_name](document, fake)
             model_name = f"{fake.word()}-{fake.random_int(1, 9)}:{fake.random_int(1, 70)}b"
             temperature = fake.random_int(0, 20) / 10
             send_image = index % 2 == 0
+            questions = Questions.BASIC if index % 3 == 1 else Questions.FULL  # I10
+            wanted_fields = {"style", "thickness", "base"} if questions is Questions.BASIC else set(FIELDS)
 
             # 0. straight into parse_response - the reference
             reference = parse_response(text, description, analysis)
@@ -557,28 +603,35 @@ def test_bulk_the_same_reply_through_every_model_route(kit, region_maps, tmp_pat
             server.reset([kit.ollama_answer(text)])
             config = ModelConfig(
                 kind="ollama", model=model_name, url=server.url, send_image=send_image,
-                temperature=temperature, timeout_s=30, on_failure="raise", think=think,
+                temperature=temperature, timeout_s=30, on_failure="raise", think=think, questions=questions,
             )  # fmt: skip
             assert_same(interpret(description, analysis, config), reference)
             assert [(r.method, r.path) for r in server.requests] == [("POST", "/api/chat")], "I3"
             assert server.requests[0].json["model"] == model_name
             assert server.requests[0].json["think"] is think, "I3: think exactly as configured"
+            asked_bundle = build_prompt(description, analysis, send_image, questions)
+            assert server.requests[0].json["format"] == asked_bundle.json_schema, "I10: the schema of the configured question"
+            assert set(server.requests[0].json["format"]["properties"]) == wanted_fields, "I10"
+            assert server.requests[0].json["messages"][1]["content"] == asked_bundle.user, "I10: the configured question"
 
             # 4. a fake OpenAI-compatible server (the "think" switch means nothing to it)
             server.reset([kit.openai_answer(text)])
             config = ModelConfig(
                 kind="openai", model=model_name, url=server.url + ("/v1" if index % 4 == 0 else ""), send_image=send_image,
-                temperature=temperature, timeout_s=30, on_failure="raise", think=think,
+                temperature=temperature, timeout_s=30, on_failure="raise", think=think, questions=questions,
             )  # fmt: skip
             assert_same(interpret(description, analysis, config), reference)
             assert [(r.method, r.path) for r in server.requests] == [("POST", "/v1/chat/completions")], "I4"
             assert server.requests[0].json["model"] == model_name
+            schema = server.requests[0].json["response_format"]["json_schema"]["schema"]
+            assert schema == asked_bundle.json_schema and set(schema["properties"]) == wanted_fields, "I10"
 
             # 5. a custom backend
             backend = Canned(text)
             assert_same(interpret(description, analysis, backend), reference)
             assert len(backend.prompts) == 1, "I5: the backend is asked exactly once"
-            assert backend.prompts[0] == build_prompt(description, analysis, True), "I5"
+            assert backend.prompts[0] == build_prompt(description, analysis, True), "I5, I10: the full question with the picture"
+            assert set(backend.prompts[0].json_schema["properties"]) == set(FIELDS), "I10"
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(f"reply {i}.txt" for i in range(44))
 
 
@@ -814,6 +867,104 @@ def test_bulk_colour_hints_on_drawings_with_outlines_never_take_a_stroke(kit):
         assert recipe == baseline_recipe(description, analysis), "B8"
         strokes += len(outlines)
     assert strokes > 800  # there was plenty of line art to leave alone
+
+# --------------------------------------------------------------------------
+# Revision 3: the short question, in bulk
+# --------------------------------------------------------------------------
+def test_bulk_short_questions_in_six_languages(kit, region_maps):
+    """240 made-up descriptions in six languages, asked the short way (P6):
+    three required answers, the description word for word, no line per
+    region, and short - whatever the drawing."""
+    count = 0
+    for locale in LOCALES:
+        fake = make_fake("short questions", locale=locale)
+        for index in range(40):
+            description = natural_description(fake, index)
+            analysis = region_maps[count % len(region_maps)]
+            include_image = count % 6 == 0
+            bundle = build_prompt(description, analysis, include_image, "basic" if count % 2 else Questions.BASIC)
+
+            assert isinstance(bundle, PromptBundle)
+            shown = description[:MAX_DESCRIPTION_CHARS].rstrip()
+            assert shown in bundle.user, f"P6: the description is not in the user text word for word ({locale})"
+            if len(shown) >= 25:
+                assert shown not in bundle.system, "the description must not be in the system text"
+            budget = BASIC_PROMPT_CHARS + len(description[:MAX_DESCRIPTION_CHARS])
+            assert len(bundle.system) + len(bundle.user) <= budget, f"P6 ({locale}, {len(analysis.regions)} regions)"
+            for region in analysis.regions:
+                assert not re.findall(rf"^{region.id}:", bundle.user, flags=re.MULTILINE), f"P6: a line for region {region.id}"
+            schema = bundle.json_schema
+            assert schema["type"] == "object" and set(schema["properties"]) == {"style", "thickness", "base"}
+            assert sorted(schema["required"]) == ["base", "style", "thickness"]
+            json.dumps(schema)
+            if include_image:
+                assert isinstance(bundle.image_png, bytes) and bundle.image_png[:8] == PNG_SIGNATURE, "P4"
+                picture = Image.open(io.BytesIO(bundle.image_png))
+                picture.load()
+                assert max(picture.size) <= 512, "P4"
+            else:
+                assert bundle.image_png is None, "P4"
+            if count % 4 == 0:
+                assert build_prompt(description, analysis, include_image, Questions.BASIC) == bundle, "P5"
+            count += 1
+    assert count == 240
+
+
+# --------------------------------------------------------------------------
+# Revision 3: replies that would wreck the drawing
+# --------------------------------------------------------------------------
+def test_bulk_replies_never_spin_a_lopsided_drawing_nor_take_the_body_or_the_items(kit, region_maps):
+    """300 made-up replies that all ask for the two things the module must
+    refuse - a pawn, and parts that swallow the main body and every stacked
+    item - written in every format, for drawings of every kind."""
+    fake = make_fake("fidelity")
+    rnd = fake.random
+    format_names = sorted(FILE_FORMATS)
+    spun = not_spun = body_kept = body_dropped = items_dropped = 0
+    for index in range(300):
+        analysis = region_maps[index % len(region_maps)]
+        description = reply_description(fake, kit)
+        body, items = kit.main_body(analysis), sorted(kit.item_ids(analysis))
+        others = [r.id for r in analysis.regions if r.id != body and r.id not in items]
+        chosen = ([body] if body is not None else []) + items[:4] + rnd.sample(others, min(len(others), rnd.randint(0, 3)))
+        rnd.shuffle(chosen)
+
+        document: dict = {"style": spell(fake, rnd.choice(["pawn", "lathe", "chess", "turned", "peg"]))}
+        asked: dict = {"style": Style.PAWN}
+        entries, parts = [], []
+        while chosen:
+            take = rnd.randint(1, min(3, len(chosen)))
+            group, chosen = sorted(chosen[:take]), chosen[take:]
+            build_text, build = pick_word(fake, "build")
+            name = label(rnd.choice(PART_NAMES), 40)
+            entries.append({"name": name, "regions": [str(rid) if rnd.random() < 0.3 else rid for rid in group], "build": build_text})
+            parts.append(Part(name=name, regions=tuple(group), build=build))
+        document["parts"] = entries
+        asked["parts"] = tuple(parts)
+        if rnd.random() < 0.5:
+            text_word, member = pick_word(fake, "thickness")
+            document["thickness"] = text_word
+            asked["thickness"] = member
+
+        expected = kit.what_survives(asked, analysis)
+        text = FORMATS[format_names[index % len(format_names)]](document, fake)
+        result = parse_response(text, description, analysis)
+        assert_reply_taken_over(kit, result, text, expected, description, analysis)
+
+        can_spin = kit.spinnable(analysis)
+        spun += can_spin
+        not_spun += not can_spin
+        assert (result.recipe.style is Style.PAWN) is (can_spin or baseline_recipe(description, analysis).style is Style.PAWN)
+        kept = {rid for part in result.recipe.parts for rid in part.regions}
+        assert not kept & set(items), "R6: a stacked item ended up in a part"
+        items_dropped += bool(items)
+        if body is not None:
+            painted = any(body in part.regions for part in parts if part.build is Build.PAINT)
+            assert (body in kept) is painted, "R6: the main body may be in a PAINT part and nowhere else"
+            body_kept += painted
+            body_dropped += not painted
+    assert spun >= 80 and not_spun >= 80
+    assert body_kept >= 20 and body_dropped >= 150 and items_dropped >= 60
 
 
 # --------------------------------------------------------------------------

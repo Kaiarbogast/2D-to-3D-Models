@@ -14,6 +14,11 @@ Contents
       result of the module
     * ``check_inside_wording`` - rule P2's "inside region <id>" for every
       region line of a prompt
+    * revision 3: ``spinnable`` (rule B9), ``main_body`` (rule R6),
+      ``what_survives`` (R6 and R9 applied to what a tidy reply asks for), and
+      region maps for them - ``block`` (drawings exactly on, just above and
+      just below the two limits of B9), ``crown``, and drawings with items
+      stacked on them (``dressed``, ``hat_first``, ``covered_base``)
 """
 
 from __future__ import annotations
@@ -35,13 +40,15 @@ from contracts.interpret import (
     NO_BASE_PHRASES,
     PAWN_WORDS,
     ROUND_WORDS,
+    SPIN_MIN_SOLIDITY,
+    SPIN_MIN_SYMMETRY,
     SQUARE_BASE_PHRASES,
     THIN_WORDS,
     TOKEN_WORDS,
     InterpretResult,
     RecipeSource,
 )
-from contracts.recipe import Recipe, Tuning
+from contracts.recipe import Build, Part, Recipe, Style, Tuning
 from contracts.sketch import MAX_REGIONS, RegionKind, SketchAnalysis
 
 FIELDS = ("subject", "style", "thickness", "base", "back", "parts")
@@ -227,7 +234,29 @@ def random_analysis(seed: int, n_regions: int) -> SketchAnalysis:
     colors = [tuple(int(v) for v in rng.integers(0, 256, size=3)) for _ in range(n)]
     kinds = [list(RegionKind)[int(rng.integers(0, 3))] for _ in range(n)]
     kinds[int(rng.integers(0, n))] = RegionKind.FILL
-    return SketchAnalysis.from_labels(lab, colors, kinds)
+    if seed % 4 != 3:
+        return SketchAnalysis.from_labels(lab, colors, kinds)
+    # revision 3: every fourth made-up drawing is a piece with items stacked on
+    # it - some of its regions come from drawing 1 or 2 instead of the base
+    layers = [int(v) for v in rng.integers(0, 3, size=n)]
+    return layered(lab, colors, kinds, layers)
+
+
+def layered(lab, colors, kinds, layers) -> SketchAnalysis:
+    """A region map whose regions come from several drawings, with the
+    bookkeeping ``analyze_layers`` would give: one box per drawing (None for a
+    drawing that shows nothing) and the base's regions listed as themselves."""
+    lab = np.asarray(lab)
+    boxes = []
+    for layer in range(max(layers) + 1):
+        mask = np.isin(lab, [i + 1 for i, own in enumerate(layers) if own == layer])
+        if not mask.any():
+            boxes.append(None)
+            continue
+        rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+        boxes.append((int(cols[0]), int(rows[0]), int(cols[-1]), int(rows[-1])))
+    base_ids = [i + 1 for i, own in enumerate(layers) if own == 0]
+    return SketchAnalysis.from_labels(lab, colors, kinds, layers=layers, layer_boxes=boxes, base_ids=base_ids)
 
 
 def random_nested_analysis(seed: int) -> SketchAnalysis:
@@ -293,6 +322,141 @@ def eyes_grid() -> SketchAnalysis:
     analysis = SketchAnalysis.from_labels(lab, colors, kinds)
     assert [r.inside for r in analysis.regions] == [None] * 6 + [13, 14, 15, 16, 17, 18] + [None] * 6
     assert [r.enclosed_by for r in analysis.regions][6:12] == [1, 2, 3, 4, 5, 6]
+    return analysis
+
+
+# --------------------------------------------------------------------------
+# Revision 3: can it be spun (B9)?  what is the main body (R6)?
+# --------------------------------------------------------------------------
+def spinnable(analysis: SketchAnalysis) -> bool:
+    """Rule B9, written down a second time."""
+    return analysis.symmetry >= SPIN_MIN_SYMMETRY and analysis.row_solidity >= SPIN_MIN_SOLIDITY
+
+
+def main_body(analysis: SketchAnalysis):
+    """Rule R6: the lowest id whose kind is FILL and whose layer is 0 (None
+    when the base drawing has no FILL region left)."""
+    ids = [r.id for r in analysis.regions if r.kind is RegionKind.FILL and r.layer == 0]
+    return min(ids) if ids else None
+
+
+def item_ids(analysis: SketchAnalysis) -> set[int]:
+    """Ids of the regions that come from items stacked on the piece."""
+    return {r.id for r in analysis.regions if r.layer > 0}
+
+
+def what_survives(expected: dict, analysis: SketchAnalysis) -> dict:
+    """R6 and R9 applied to what a well-formed reply asks for.
+
+    ``expected`` maps reply fields to the values a tidy reply states (parts as
+    ``Part`` objects whose region ids exist and are claimed once).  Returned is
+    what the module may take over: no PAWN style for a drawing that cannot be
+    spun; in the parts no ids of stacked items, the main body only in PAINT
+    parts, and no part that is left without regions."""
+    out = dict(expected)
+    if out.get("style") is Style.PAWN and not spinnable(analysis):
+        del out["style"]
+    if "parts" in out:
+        body, items = main_body(analysis), item_ids(analysis)
+        kept = []
+        for part in out["parts"]:
+            regions = tuple(r for r in part.regions if r not in items and not (r == body and part.build is not Build.PAINT))
+            if regions:
+                kept.append(Part(**{**part.model_dump(), "regions": regions}))
+        out["parts"] = tuple(kept)
+    return out
+
+
+def block(full_rows: int, short_rows: int = 0, split_rows: int = 0) -> SketchAnalysis:
+    """One sky-blue shape, 20 pixels wide, made of three kinds of rows:
+
+        full_rows   rows drawn across the whole width
+        short_rows  rows that stop 5 pixels short on the right (lopsided)
+        split_rows  rows with a 4 pixel hole in the middle (two runs)
+
+    so that  symmetry     = (20 full + 10 short + 16 split) / (20 full + 20 short + 16 split)
+             row_solidity = (full + short) / (full + short + split)
+    - both exactly computable, which lets a test sit on either side of the two
+    limits of rule B9:  block(7, 3) has symmetry exactly 0.85,
+    block(17, 0, 3) has row_solidity exactly 0.85."""
+    assert full_rows >= 1
+    lab = np.zeros((max(8, full_rows + short_rows + split_rows + 2), 22), dtype=np.uint8)
+    row = 1
+    for _ in range(split_rows):  # the split rows on top: prongs
+        lab[row, 1:9] = 1
+        lab[row, 13:21] = 1
+        row += 1
+    for _ in range(full_rows):
+        lab[row, 1:21] = 1
+        row += 1
+    for _ in range(short_rows):
+        lab[row, 1:16] = 1
+        row += 1
+    return SketchAnalysis.from_labels(lab, [SKY])
+
+
+def crown() -> SketchAnalysis:
+    """The contract's own example for B9: a crown - a band with three prongs
+    and a red jewel.  Perfectly symmetric, but half of its rows are three
+    separate runs: spun round, it would turn into a drum."""
+    lab = np.zeros((14, 24), dtype=np.uint8)
+    lab[7:13, 2:22] = 1
+    for left in (2, 10, 18):
+        lab[1:7, left : left + 4] = 1
+    lab[9:11, 11:13] = 2
+    analysis = SketchAnalysis.from_labels(lab, [YELLOW, RED], [RegionKind.FILL, RegionKind.DETAIL])
+    assert analysis.symmetry == 1.0 and analysis.row_solidity == 0.5
+    return analysis
+
+
+def dressed() -> SketchAnalysis:
+    """The dragon wearing two items.  Regions 1-5 are the dragon itself (see
+    ``dragon``); 6 is a yellow hat and 8 the red band on it (both from
+    drawing 1); 7 is a sky-blue shield on its belly (drawing 2)."""
+    lab = np.zeros((20, 24), dtype=np.uint8)
+    lab[4:16, 8:16] = 1
+    lab[6:12, 2:8] = 2
+    lab[6:12, 16:22] = 3
+    lab[16:18, 8:16] = 4
+    lab[6:8, 10:12] = 5
+    lab[1:5, 9:15] = 6
+    lab[3:4, 9:15] = 8
+    lab[10:14, 10:14] = 7
+    fill, line, detail = RegionKind.FILL, RegionKind.OUTLINE, RegionKind.DETAIL
+    analysis = layered(
+        lab, [GREEN, RED, RED, BLACK, WHITE, YELLOW, SKY, RED], [fill, fill, fill, line, detail, fill, fill, fill], [0, 0, 0, 0, 0, 1, 2, 1]
+    )
+    assert main_body(analysis) == 1 and item_ids(analysis) == {6, 7, 8} and spinnable(analysis)
+    return analysis
+
+
+def hat_first() -> SketchAnalysis:
+    """A small figure under a huge hat, so that the item has the lowest id:
+    1 = the hat (FILL, drawing 1), 2 = the body (FILL, base), 3 = a red
+    scarf (FILL, base), 4 = a black line under the body (OUTLINE, base).
+    The main body is region 2."""
+    lab = np.zeros((20, 24), dtype=np.uint8)
+    lab[1:8, 2:22] = 1
+    lab[8:17, 8:16] = 2
+    lab[8:10, 8:16] = 3
+    lab[17:18, 6:18] = 4
+    fill, line = RegionKind.FILL, RegionKind.OUTLINE
+    analysis = layered(lab, [YELLOW, GREEN, RED, BLACK], [fill, fill, fill, line], [1, 0, 0, 0])
+    assert main_body(analysis) == 2 and item_ids(analysis) == {1}
+    return analysis
+
+
+def covered_base() -> SketchAnalysis:
+    """A piece whose own FILL regions are all hidden under an item: 1 = a big
+    cloak (FILL, drawing 1), 2 = the black outline still showing round it
+    (OUTLINE, base), 3 = a white eye peeping through (DETAIL, base).
+    The base drawing has no FILL region, so there is no main body."""
+    lab = np.zeros((16, 16), dtype=np.uint8)
+    lab[2:14, 2:14] = 2
+    lab[3:13, 3:13] = 1
+    lab[5:7, 5:7] = 3
+    analysis = layered(lab, [RED, BLACK, WHITE], [RegionKind.FILL, RegionKind.OUTLINE, RegionKind.DETAIL], [1, 0, 0])
+    assert main_body(analysis) is None
     return analysis
 
 
@@ -478,6 +642,13 @@ def check_baseline(recipe, analysis: SketchAnalysis) -> None:
     outlines = {r.id for r in analysis.regions if r.kind is RegionKind.OUTLINE}
     assert not outlines & set(claimed), f"B7: OUTLINE regions {sorted(outlines & set(claimed))} were claimed by a part"
     assert len(recipe.parts) <= MAX_REGIONS
+    body = main_body(analysis)
+    assert body is None or body not in claimed, f"B7: the main body (region {body}) was claimed by a part"
+    if recipe.style is Style.PAWN:
+        assert spinnable(analysis), (
+            f"B1 / B9: style PAWN for a drawing that cannot be spun "
+            f"(symmetry {analysis.symmetry:.3f}, row solidity {analysis.row_solidity:.3f})"
+        )
 
 
 def inside_claims(line: str) -> list[int]:
@@ -537,6 +708,20 @@ def check_result(result, expected_raw, baseline: Recipe, analysis: SketchAnalysi
             assert getattr(recipe, field) == getattr(baseline, field), f"{field} changed but is not in used_fields"
     assert recipe.base_color == baseline.base_color
 
+    # revision 3: the two answers that would wreck a drawing are never taken
+    if recipe.style is Style.PAWN:
+        assert spinnable(analysis), (
+            f"B9 / R9: style PAWN for a drawing that cannot be spun "
+            f"(symmetry {analysis.symmetry:.3f}, row solidity {analysis.row_solidity:.3f})"
+        )
+    body = main_body(analysis)
+    for part in recipe.parts:
+        if part.build is not Build.PAINT:
+            assert body not in part.regions, f"R6: the main body (region {body}) is in a {part.build.value} part"
+    if "parts" in used:
+        stacked = item_ids(analysis) & set(claimed)
+        assert not stacked, f"R6: regions {sorted(stacked)} belong to stacked items, yet the reply's parts kept them"
+
     assert isinstance(result.warnings, tuple)
     assert all(isinstance(w, str) for w in result.warnings)
 
@@ -556,6 +741,17 @@ def kit() -> SimpleNamespace:
         red_lines=red_lines,
         colour_kinds=colour_kinds,
         eyes_grid=eyes_grid,
+        spinnable=spinnable,
+        main_body=main_body,
+        item_ids=item_ids,
+        what_survives=what_survives,
+        layered=layered,
+        block=block,
+        crown=crown,
+        dressed=dressed,
+        hat_first=hat_first,
+        covered_base=covered_base,
+        SKY=SKY,
         random_nested_analysis=random_nested_analysis,
         inside_claims=inside_claims,
         check_inside_wording=check_inside_wording,

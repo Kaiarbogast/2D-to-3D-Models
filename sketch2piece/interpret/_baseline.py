@@ -3,12 +3,14 @@
 Rules B1-B6 of the contract are fixed word lists (they live in the contract).
 B7, the optional extra, is a modest "colour word + part word" rule:
 "red wings" turns the red areas of the sketch into thin wings behind the body.
+B9 keeps the piece what the player drew: a "pawn" word only spins a drawing
+that is symmetric and solid enough to survive being spun.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Iterable, Sequence
+from typing import Iterable
 
 from contracts.interpret import (
     DISC_BASE_PHRASES,
@@ -22,7 +24,7 @@ from contracts.interpret import (
 from contracts.recipe import BackMode, BaseShape, Build, Layer, Part, Recipe, Style, Thickness
 from contracts.sketch import RegionKind
 
-from ._regions import RegionFacts
+from ._regions import Drawing, RegionFacts
 
 __all__ = ["baseline"]
 
@@ -110,36 +112,43 @@ _WORD_OR_MARK = re.compile(r"[^\W\d_]+|\S")
 def _may_be_part(fact: RegionFacts, in_front: bool) -> bool:
     """Whether a region can be (part of) a separately built part.
 
-    Outline strokes never are.  A part in front of the body may be any solid
-    area, small details inside the body included.  A part beside or behind
-    the body has to stick out of it: a FILL region that does not lie inside
-    another region (a mark on the body cannot be behind the body).
+    Outline strokes never are, and neither are the regions of items stacked
+    on the piece (items are placed by the game).  A part in front of the body
+    may be any solid area, small details inside the body included.  A part
+    beside or behind the body has to stick out of it: a FILL region that does
+    not lie inside another region (a mark on the body cannot be behind the
+    body).
     """
-    if fact.kind is RegionKind.OUTLINE:
+    if fact.kind is RegionKind.OUTLINE or fact.layer != 0:
         return False
     if in_front:
         return True
     return fact.kind is RegionKind.FILL and fact.inside is None
 
 
-def _hinted_parts(description: str, facts: Sequence[RegionFacts]) -> tuple[Part, ...]:
+def _hinted_parts(description: str, drawing: Drawing) -> tuple[Part, ...]:
     """Parts from "<colour> <part>" phrases such as "red wings".
 
     Which regions of the named colour a part takes:
 
-    * never the main body (the largest FILL region), so never every FILL
-      region; never an OUTLINE region; never a region an earlier part took
+    * never the main body (the lowest-numbered FILL region of the piece's own
+      drawing - its largest), so never every FILL region; never an OUTLINE
+      region; never a region of an item stacked on the piece; never a region
+      an earlier part took
     * things that stick out of the body (wings, tails, hats, swords): FILL
       regions that do not lie inside another region.  An outlined wing that
       reaches the paper is exactly that.
     * things held in front of the body (shield, book, sign): FILL regions and
       small details, also when they lie inside the body - a shield drawn on
       the chest.
+
+    A drawing without a main body (nothing solid in the piece's own drawing)
+    gets no such parts at all.
     """
-    fills = [fact for fact in facts if fact.kind is RegionKind.FILL]
-    if not fills:
+    body = drawing.main_body
+    if body is None:
         return ()
-    body = min(fills, key=lambda fact: (-fact.area_px, fact.id)).id
+    facts = drawing.regions
 
     tokens = _WORD_OR_MARK.findall(description.lower())
     claimed: set[int] = set()
@@ -190,9 +199,13 @@ def _hinted_parts(description: str, facts: Sequence[RegionFacts]) -> tuple[Part,
 
 
 # --------------------------------------------------------------------------
-def baseline(description: str, facts: Sequence[RegionFacts]) -> Recipe:
-    """Apply rules B1-B8 to an already cleaned description."""
-    if _PAWN.search(description):
+def baseline(description: str, drawing: Drawing) -> Recipe:
+    """Apply rules B1-B9 to an already cleaned description.
+
+    B9: a pawn word only counts when the drawing can be spun; for any other
+    drawing it is as if the word were not there, and B2 / B3 decide.
+    """
+    if drawing.can_spin and _PAWN.search(description):
         style, thickness, base, back = Style.PAWN, Thickness.ROUND, BaseShape.NONE, BackMode.MIRROR
     elif _TOKEN.search(description):
         style, thickness, base, back = Style.TOKEN, Thickness.FLAT, BaseShape.NONE, BackMode.MIRROR
@@ -217,5 +230,5 @@ def baseline(description: str, facts: Sequence[RegionFacts]) -> Recipe:
         thickness=thickness,
         base=base,
         back=back,
-        parts=_hinted_parts(description, facts),
+        parts=_hinted_parts(description, drawing),
     )

@@ -7,6 +7,11 @@ number where a list is expected, missing fields, or plain prose.  The reader
 takes whatever is usable, field by field, on top of the baseline recipe, and
 says in plain words what it dropped or repaired.  It never fails on a reply.
 
+Two answers would wreck the player's drawing and are refused whoever gives
+them: spinning a drawing that is not symmetric and solid (rule R9), and
+taking the main body away or rebuilding it as a part (rule R6).  Regions of
+items stacked on the piece are never the model's to place either.
+
 Three steps:
     1. find the answer   - strip <think> blocks, then look for a JSON object
                            (code fences first, then anywhere in the text)
@@ -32,6 +37,7 @@ from contracts.interpret import (
 from contracts.recipe import BackMode, BaseShape, Build, Layer, Part, Recipe, Style, Thickness
 from contracts.sketch import MAX_REGIONS
 
+from ._regions import Drawing
 from ._text import clean_text, join_some, show_value
 
 __all__ = ["read_reply", "FIELD_ORDER"]
@@ -374,7 +380,10 @@ def _region_number(entry: Any) -> int | None:
     return None
 
 
-def _read_part(item: Any, number: int, n_regions: int, claimed: set[int], warn: _Warnings) -> Part | None:
+def _read_part(item: Any, number: int, drawing: Drawing, claimed: set[int], warn: _Warnings) -> Part | None:
+    """One item of the reply's ``parts`` as a Part, or None when it has to be
+    dropped.  Every drop and every repair is said in ``warn``."""
+    n_regions = len(drawing.regions)
     label = f"Reply field 'parts', item {number}"
     if not isinstance(item, dict):
         warn.add(f"{label} was dropped: it is {show_value(item)}, not an object with regions and build.")
@@ -413,6 +422,8 @@ def _read_part(item: Any, number: int, n_regions: int, claimed: set[int], warn: 
     ids: list[int] = []
     not_numbers = 0
     unknown: list[int] = []
+    of_items: list[int] = []
+    body_refused = False
     taken: list[int] = []
     repeated: list[int] = []
     for entry in entries:
@@ -421,6 +432,13 @@ def _read_part(item: Any, number: int, n_regions: int, claimed: set[int], warn: 
             not_numbers += 1
         elif not 1 <= rid <= n_regions:
             unknown.append(rid)
+        elif drawing.regions[rid - 1].layer != 0:
+            # an item stacked on the piece: placed by the game, never by the model
+            if rid not in of_items:
+                of_items.append(rid)
+        elif rid == drawing.main_body and build is not Build.PAINT:
+            # the main body stays: it can be named as colour, nothing else
+            body_refused = True
         elif rid in claimed:
             taken.append(rid)
         elif rid in ids:
@@ -434,6 +452,16 @@ def _read_part(item: Any, number: int, n_regions: int, claimed: set[int], warn: 
     if unknown:
         shown = join_some("a very large number" if rid >= 10**9 or rid <= -(10**9) else rid for rid in unknown)
         warn.add(f"{label}: region ids that are not in the sketch were dropped ({shown}).")
+    if of_items:
+        warn.add(
+            f"{label}: regions that belong to items the piece is wearing were dropped ({join_some(of_items)}); "
+            "items are placed by the game, not by the model."
+        )
+    if body_refused:
+        warn.add(
+            f"{label}: region {drawing.main_body} is the main body of the drawing and has to stay as it is, "
+            f"so it was taken out of this part (it may only be listed with build \"{Build.PAINT.value}\")."
+        )
     if taken:
         warn.add(f"{label}: regions already used by an earlier part were dropped ({join_some(taken)}).")
     if repeated:
@@ -472,7 +500,7 @@ def _read_part(item: Any, number: int, n_regions: int, claimed: set[int], warn: 
     return Part(name=name, regions=tuple(ids), build=build, thickness=thickness, layer=layer)
 
 
-def _read_parts(value: Any, n_regions: int, warn: _Warnings) -> tuple[Part, ...] | None:
+def _read_parts(value: Any, drawing: Drawing, warn: _Warnings) -> tuple[Part, ...] | None:
     """The reply's parts, or None when ``value`` is not a list at all."""
     if isinstance(value, dict):
         items = [value]  # a lone object counts as a list of one
@@ -489,13 +517,13 @@ def _read_parts(value: Any, n_regions: int, warn: _Warnings) -> tuple[Part, ...]
                 f"{len(items) - number + 1} more were dropped."
             )
             break
-        part = _read_part(item, number, n_regions, claimed, warn)
+        part = _read_part(item, number, drawing, claimed, warn)
         if part is not None:
             parts.append(part)
     return tuple(parts)
 
 
-def _take_over(answer: dict[str, Any], baseline: Recipe, n_regions: int, warn: _Warnings) -> tuple[Recipe, tuple[str, ...]]:
+def _take_over(answer: dict[str, Any], baseline: Recipe, drawing: Drawing, warn: _Warnings) -> tuple[Recipe, tuple[str, ...]]:
     given: dict[str, Any] = {}
     others: list[str] = []
     for key, value in answer.items():
@@ -542,12 +570,19 @@ def _take_over(answer: dict[str, Any], baseline: Recipe, n_regions: int, warn: _
                 f"Reply field '{field}' is {show_value(raw)}, which is not one of {_allowed(enum_cls)}; "
                 f"\"{values[field].value}\" is kept."
             )
+        elif member is Style.PAWN and not drawing.can_spin:
+            # rule R9: spinning would lose the shape the player drew
+            warn.add(
+                f"Reply field 'style' is {show_value(raw)}, but the drawing is not symmetric enough to be spun "
+                "(a spun piece needs a drawing whose left and right sides match and that is solid from side "
+                f"to side, or the shape that was drawn is lost); \"{values[field].value}\" is kept."
+            )
         else:
             values[field] = member
             used.append(field)
 
     if "parts" in given:
-        parts = _read_parts(given["parts"], n_regions, warn)
+        parts = _read_parts(given["parts"], drawing, warn)
         if parts is None:
             warn.add(
                 f"Reply field 'parts' is {show_value(given['parts'])}, not a list of parts; "
@@ -579,13 +614,15 @@ def _take_over(answer: dict[str, Any], baseline: Recipe, n_regions: int, warn: _
     return recipe, tuple(field for field in FIELD_ORDER if field in used)
 
 
-def read_reply(text: str, baseline: Recipe, n_regions: int) -> tuple[Recipe, tuple[str, ...], list[str]]:
+def read_reply(text: str, baseline: Recipe, drawing: Drawing) -> tuple[Recipe, tuple[str, ...], list[str]]:
     """Turn a reply (already cut to the maximum length) into a recipe.
 
     Inputs
-        text       the model's reply; any str at all
-        baseline   the recipe to start from
-        n_regions  how many regions the sketch has (valid ids are 1..n)
+        text      the model's reply; any str at all
+        baseline  the recipe to start from
+        drawing   the sketch in words: which region ids exist (1..n), which
+                  one is the main body, which belong to items, and whether
+                  the drawing can be spun
 
     Output ``(recipe, used_fields, warnings)``.  Never raises: a reply that
     cannot be read at all gives the baseline, no used fields and a warning.
@@ -606,7 +643,7 @@ def read_reply(text: str, baseline: Recipe, n_regions: int) -> tuple[Recipe, tup
             else:
                 warn.add("The model's reply is empty; the built-in rules were used.")
             return baseline, (), warn.result()
-        recipe, used = _take_over(answer, baseline, n_regions, warn)
+        recipe, used = _take_over(answer, baseline, drawing, warn)
         return recipe, used, warn.result()
     except Exception as problem:  # the last line of defence for rule R1
         return (

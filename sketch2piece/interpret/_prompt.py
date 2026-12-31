@@ -4,6 +4,11 @@ Four pieces: the standing instructions (system prompt), this piece's data
 (user message), the JSON schema of the expected reply, and a simple picture
 of the numbered regions for models that can see images.
 
+The question comes in two sizes.  The FULL one asks for everything, region
+by region.  The BASIC one, for very small or slow models, asks for three
+words only - style, thickness and base - and describes the drawing in one
+sentence instead of a table of regions.
+
 Every word list in the instructions and in the schema is generated from the
 recipe's own enums, so the prompt can never drift away from what the recipe
 accepts.
@@ -23,9 +28,17 @@ from PIL import Image, ImageDraw, ImageFont
 from contracts.recipe import BackMode, BaseShape, Build, Layer, Style, Thickness
 from contracts.sketch import SketchAnalysis
 
-from ._regions import RegionFacts
+from ._regions import Drawing, RegionFacts
 
-__all__ = ["SYSTEM_PROMPT", "reply_schema", "user_text", "region_map_png"]
+__all__ = [
+    "SYSTEM_PROMPT",
+    "BASIC_SYSTEM_PROMPT",
+    "reply_schema",
+    "basic_schema",
+    "user_text",
+    "basic_user_text",
+    "region_map_png",
+]
 
 MAX_IMAGE_SIDE = 512
 """Longer side of the region-map picture never exceeds this many pixels."""
@@ -206,6 +219,108 @@ def reply_schema() -> dict[str, Any]:
             "parts": {"type": "array", "items": part},
         },
         "required": ["subject", "style", "thickness", "parts"],
+    }
+
+
+# --------------------------------------------------------------------------
+# The short question (Questions.BASIC)
+# --------------------------------------------------------------------------
+BASIC_FIELDS: tuple[tuple[str, type[Enum]], ...] = (
+    ("style", Style),
+    ("thickness", Thickness),
+    ("base", BaseShape),
+)
+"""The three things the short question asks, each a choice from one enum."""
+
+# The wording of the one sentence about the drawing.  "match" and "one solid
+# shape" together are exactly "this drawing can be spun" (rule B9), which is
+# what the instructions tie the "pawn" answer to.
+_SIDES_MATCH = "left and right sides match"
+_SIDES_DIFFER = "left and right sides differ"
+_ONE_SOLID_SHAPE = "one solid shape"
+_HAS_GAPS = "with gaps between its parts"
+
+_BASIC_STYLE_NOTES = {
+    Style.FIGURE: "puffed up like a balloon. Right for people, animals and most things. Use it when unsure.",
+    Style.PAWN: (
+        "spun round like a chess pawn, a bottle or a tower. "
+        f"Only when the drawing's {_SIDES_MATCH} and it is {_ONE_SOLID_SHAPE}."
+    ),
+    Style.TOKEN: "a flat cut-out, like a coin or a cardboard figure.",
+}
+
+# The one tiny example.  Its answer is the everyday one on purpose: a very
+# small model that simply copies the example then does no harm.
+_BASIC_EXAMPLE_DESCRIPTION = "a brown owl"
+_BASIC_EXAMPLE_REPLY = {
+    "style": Style.FIGURE.value,
+    "thickness": Thickness.NORMAL.value,
+    "base": BaseShape.DISC.value,
+}
+
+
+def _drawing_line(shape_words: str, symmetric: bool, solid: bool, colors: Sequence[str]) -> str:
+    """The drawing as a whole in one sentence: tall or wide, symmetric or
+    not, solid or not, and its main colours."""
+    return (
+        f"Drawing: {shape_words}, {_SIDES_MATCH if symmetric else _SIDES_DIFFER}, "
+        f"{_ONE_SOLID_SHAPE if solid else _HAS_GAPS}. Main colours: {', '.join(colors)}."
+    )
+
+
+def _basic_system_prompt() -> str:
+    lines = [
+        "You help turn a player's drawing into a board game piece.",
+        "You get a short description of the piece and a few words about the drawing. "
+        "If a picture is attached, it shows the drawing; ignore the numbers on it.",
+        "Choose three words. Reply with ONE JSON object and nothing else.",
+        "",
+        '"style" - how the piece is made:',
+        *(
+            f'  "{member.value}": {_BASIC_STYLE_NOTES[member]}' if member in _BASIC_STYLE_NOTES else f'  "{member.value}"'
+            for member in Style
+        ),
+        f'"thickness" - how deep the piece is: {_choices(Thickness)}. '
+        f'Use "{Thickness.NORMAL.value}" when unsure, "{Thickness.ROUND.value}" for fat things, '
+        f'"{Thickness.THIN.value}" for slim things.',
+        f'"base" - the stand under the piece: {_choices(BaseShape)}. '
+        f'Use "{BaseShape.DISC.value}" unless the description asks for something else.',
+        "",
+        "Example",
+        f"Description: {_BASIC_EXAMPLE_DESCRIPTION}",
+        _drawing_line("taller than wide", True, True, ("brown", "yellow")),
+        "Reply:",
+        json.dumps(_BASIC_EXAMPLE_REPLY),
+    ]
+    return "\n".join(lines)
+
+
+BASIC_SYSTEM_PROMPT = _basic_system_prompt()
+"""The standing instructions of the short question.  The same for every
+piece: nothing the user typed ever goes in here."""
+
+
+def basic_user_text(description: str, drawing: Drawing) -> str:
+    """The user message of the short question: the (already cleaned)
+    description and one sentence about the drawing as a whole.  No table of
+    regions - no line starts with a region number."""
+    asked = [f'"{name}"' for name, _ in BASIC_FIELDS]
+    lines = [
+        "Description: " + (description if description else "(none given)"),
+        _drawing_line(drawing.shape_words, drawing.symmetric, drawing.solid, drawing.main_colors),
+        f"Reply with ONE JSON object holding {', '.join(asked[:-1])} and {asked[-1]}, and nothing else.",
+    ]
+    return "\n".join(lines)
+
+
+def basic_schema() -> dict[str, Any]:
+    """JSON Schema of the short reply: exactly style, thickness and base, all
+    three required, their word lists the recipe's own.  A new dict is
+    returned on every call."""
+    return {
+        "type": "object",
+        "properties": {name: _word(enum_cls) for name, enum_cls in BASIC_FIELDS},
+        "required": [name for name, _ in BASIC_FIELDS],
     }
 
 

@@ -15,6 +15,11 @@ Revision 2 adds: "inside region <id>" in the prompt for any drawing (P2), no
 OUTLINE region in any part made from colour hints (B7), the ``think`` switch
 on the wire for any settings (I3), and the new limits of the data types.
 
+Revision 3 adds: the spin guard for any drawing (B9, R9), the main body and
+stacked items for any reply (R6, B7) - every fourth made-up drawing now has
+items stacked on it -, the short question for any description and drawing
+(P6), and the question on the wire for any settings (I10).
+
 All runs are derandomised (same examples every time) and keep no database.
 """
 
@@ -39,6 +44,7 @@ from pydantic import ValidationError
 from contracts.interpret import (
     BACK_SYNONYMS,
     BASE_SYNONYMS,
+    BASIC_PROMPT_CHARS,
     BUILD_SYNONYMS,
     DISC_BASE_PHRASES,
     LAYER_SYNONYMS,
@@ -59,6 +65,7 @@ from contracts.interpret import (
     ModelConfig,
     ModelUnavailableError,
     PromptBundle,
+    Questions,
     RecipeSource,
 )
 from contracts.recipe import BackMode, BaseShape, Build, Layer, Part, Recipe, Style, Thickness, Tuning
@@ -356,6 +363,65 @@ def test_build_prompt_gives_a_bundle_or_an_input_error(kit, description, use_rea
             build_prompt(description, analysis, include_image)
 
 
+# ---- revision 3: the short question (P6) --------------------------------------------
+def check_short_bundle(bundle, description: str, analysis: SketchAnalysis, include_image: bool) -> None:
+    assert isinstance(bundle, PromptBundle)
+    assert bundle.system and bundle.user
+    schema = bundle.json_schema
+    assert isinstance(schema, dict) and schema["type"] == "object"
+    json.dumps(schema)
+    assert set(schema["properties"]) == {"style", "thickness", "base"}, "P6"
+    assert sorted(schema["required"]) == ["base", "style", "thickness"], "P6"
+    # cleaning never makes a description longer, so this bound is at least as
+    # generous as the contract's "plus the length of the cleaned description"
+    assert len(bundle.system) + len(bundle.user) <= BASIC_PROMPT_CHARS + min(len(description), MAX_DESCRIPTION_CHARS), "P6"
+    assert len(bundle.system) + len(bundle.user) <= MAX_PROMPT_CHARS, "P1"
+    if include_image:
+        assert isinstance(bundle.image_png, bytes) and bundle.image_png[:8] == PNG_SIGNATURE, "P4"
+        image = Image.open(io.BytesIO(bundle.image_png))
+        image.load()
+        assert max(image.size) <= 512, "P4"
+    else:
+        assert bundle.image_png is None, "P4"
+
+
+@SOME
+@given(description=descriptions, params=analysis_params, include_image=st.booleans(), as_word=st.booleans())
+def test_P6_the_short_question_is_always_a_valid_short_bundle(kit, description, params, include_image, as_word):
+    analysis = kit.random_analysis(*params)
+    questions = "basic" if as_word else Questions.BASIC
+    bundle = build_prompt(description, analysis, include_image, questions)
+    check_short_bundle(bundle, description, analysis, include_image)
+    assert bundle == build_prompt(description, analysis, include_image, Questions.BASIC), "P5"
+
+
+@SOME
+@given(description=tidy_descriptions, seed=st.integers(0, 100_000), nested=st.booleans(), most=st.integers(1, MAX_REGIONS))
+def test_P6_a_tidy_description_is_in_the_short_question_and_no_region_line_is(kit, description, seed, nested, most):
+    assume(len(description) <= MAX_DESCRIPTION_CHARS)
+    assume(not re.search(r"\d\s*:", description))  # could itself read like the start of a region line
+    analysis = kit.random_nested_analysis(seed) if nested else kit.random_analysis(seed, most)
+    bundle = build_prompt(description, analysis, False, Questions.BASIC)
+    assert description in bundle.user
+    assert len(bundle.system) + len(bundle.user) <= BASIC_PROMPT_CHARS + len(description)
+    for region in analysis.regions:
+        assert not re.findall(rf"^{region.id}:", bundle.user, flags=re.MULTILINE), f"a line for region {region.id}"
+
+
+@SOME
+@given(
+    questions=junk | st.text(max_size=8) | st.sampled_from(["FULLY", "short", "basic ", "full\n", "none", "both"]),
+    description=descriptions,
+    include_image=st.booleans(),
+)
+def test_questions_that_are_neither_full_nor_basic_are_an_input_error(kit, questions, description, include_image):
+    # upper-case spellings and blanks around the word are left out: the contract
+    # names "the enum member or its text value" and does not say how strict that is
+    assume(not (isinstance(questions, str) and questions.strip().lower() in ("full", "basic")))
+    with pytest.raises(InterpretInputError):
+        build_prompt(description, kit.dragon(), include_image, questions)
+
+
 # ==========================================================================
 # baseline_recipe
 # ==========================================================================
@@ -413,9 +479,9 @@ def _phrase_appears(phrases, text: str) -> bool:
     return False
 
 
-def rules_restated(text: str):
-    """B1-B5, written down a second time, independently of the module."""
-    if _appears(PAWN_WORDS, text):
+def rules_restated(text: str, can_spin: bool = True):
+    """B1-B5 and B9, written down a second time, independently of the module."""
+    if can_spin and _appears(PAWN_WORDS, text):
         style, thickness, base, back = Style.PAWN, Thickness.ROUND, BaseShape.NONE, BackMode.MIRROR
     elif _appears(TOKEN_WORDS, text):
         style, thickness, base, back = Style.TOKEN, Thickness.FLAT, BaseShape.NONE, BackMode.MIRROR
@@ -455,8 +521,52 @@ keyword_tokens = st.one_of(
 @given(tokens=st.lists(keyword_tokens, max_size=10))
 def test_B1_to_B5_agree_with_the_rules_restated(kit, tokens):
     description = " ".join(tokens)
-    recipe = baseline_recipe(description, kit.dragon())
+    recipe = baseline_recipe(description, kit.dragon())  # a drawing that can be spun
     assert (recipe.style, recipe.thickness, recipe.base, recipe.back) == rules_restated(description), description
+
+
+shapes = st.tuples(st.integers(1, 24), st.integers(0, 12), st.integers(0, 12))
+"""(full rows, short rows, split rows) for ``kit.block`` - drawings all around
+the two limits of rule B9."""
+
+
+@MANY
+@given(tokens=st.lists(keyword_tokens, max_size=10), shape=shapes)
+def test_B1_to_B5_and_B9_agree_with_the_rules_restated_for_any_drawing(kit, tokens, shape):
+    description = " ".join(tokens)
+    analysis = kit.block(*shape)
+    can_spin = kit.spinnable(analysis)
+    recipe = baseline_recipe(description, analysis)
+    assert (recipe.style, recipe.thickness, recipe.base, recipe.back) == rules_restated(description, can_spin), (
+        f"{description!r} on a drawing with symmetry {analysis.symmetry:.3f} and row solidity {analysis.row_solidity:.3f}"
+    )
+    kit.check_baseline(recipe, analysis)
+
+
+@MANY
+@given(tokens=st.lists(keyword_tokens, max_size=8), params=analysis_params, nested=st.booleans())
+def test_B9_holds_for_any_made_up_drawing(kit, tokens, params, nested):
+    description = " ".join(tokens)
+    analysis = kit.random_nested_analysis(params[0]) if nested else kit.random_analysis(*params)
+    recipe = baseline_recipe(description, analysis)
+    wanted = rules_restated(description, kit.spinnable(analysis))
+    assert (recipe.style, recipe.thickness, recipe.base, recipe.back) == wanted, description
+    kit.check_baseline(recipe, analysis)
+
+
+@MANY
+@given(shape=shapes, word=st.sampled_from(sorted(w for w, m in {**STYLE_SYNONYMS, **{s.value: s for s in Style}}.items() if m is Style.PAWN)).flatmap(dressed), description=st.sampled_from(["a happy dragon", "", "a cardboard tower", "slim rook"]))
+def test_R9_a_reply_spins_a_drawing_exactly_when_it_can_be_spun(kit, shape, word, description):
+    analysis = kit.block(*shape)
+    result = parse_checked(kit, json.dumps({"style": word, "base": "square"}), description, analysis)
+    baseline = baseline_recipe(description, analysis)
+    if kit.spinnable(analysis):
+        assert result.recipe.style is Style.PAWN and result.used_fields == ("style", "base")
+    else:
+        assert result.recipe.style is baseline.style is not Style.PAWN
+        assert result.used_fields == ("base",)
+        assert result.warnings
+    assert result.recipe.base is BaseShape.SQUARE
 
 
 @SOME
@@ -560,6 +670,9 @@ def test_R4_R6_any_reply_shaped_object_gives_a_valid_result(kit, document, descr
         value = document[field]
         words = known_words(field)
         if isinstance(value, str) and value.isascii() and value.strip(" \t").lower() in words:
+            if field == "style" and words[value.strip(" \t").lower()] is Style.PAWN and not kit.spinnable(analysis):
+                assert "style" not in result.used_fields, "R9: this drawing cannot be spun"
+                continue
             assert getattr(result.recipe, field) is words[value.strip(" \t").lower()], f"{field}={value!r}"
             assert field in result.used_fields
         elif field == "base" and (value is None or isinstance(value, bool)):
@@ -577,7 +690,10 @@ def test_R4_R6_any_reply_shaped_object_gives_a_valid_result(kit, document, descr
 def test_R2_to_R7_a_well_formed_reply_is_taken_over_exactly(kit, data, params, python, trailing):
     analysis = kit.random_analysis(*params)
     description = data.draw(st.sampled_from(["a happy dragon", "", "thin pawn on a square base", "red wings"]))
-    document, expected = data.draw(clean_replies([r.id for r in analysis.regions]))
+    document, asked = data.draw(clean_replies([r.id for r in analysis.regions]))
+    # revision 3: no PAWN for a drawing that cannot be spun (R9); the main body
+    # only in PAINT parts and no regions of stacked items (R6)
+    expected = kit.what_survives(asked, analysis)
     text = data.draw(wrapped(dump(document, python=python, trailing=trailing)))
     result = parse_checked(kit, text, description, analysis)
 
@@ -1033,6 +1149,7 @@ recipes = st.builds(
         thickness_scale=st.floats(0.1, 3.0),
         smooth=st.integers(0, 10),
         paint_outlines=st.booleans(),
+        flat_colors=st.booleans(),
         mesh_step=st.integers(1, 8),
         texture_size=st.integers(256, 4096),
     ),
@@ -1174,15 +1291,18 @@ def test_model_config_api_key_env_is_a_variable_name_and_nothing_else(name):
     temperature=st.floats(-1.0, 3.0),
     timeout_s=st.floats(-1.0, 4000.0),
     think=st.booleans(),
+    questions=st.sampled_from(["full", "basic", Questions.FULL, Questions.BASIC, "short", "", "Both", None, 3]),
 )
-def test_model_config_is_refused_or_complete(kind, model, response_file, temperature, timeout_s, think):
+def test_model_config_is_refused_or_complete(kind, model, response_file, temperature, timeout_s, think, questions):
     try:
         config = ModelConfig(
-            kind=kind, model=model, response_file=response_file, temperature=temperature, timeout_s=timeout_s, think=think
-        )
+            kind=kind, model=model, response_file=response_file, temperature=temperature, timeout_s=timeout_s, think=think,
+            questions=questions,
+        )  # fmt: skip
     except ValidationError:
         return
     assert config.think is think
+    assert isinstance(config.questions, Questions) and config.questions == questions
     assert ModelConfig.model_validate_json(config.model_dump_json()) == config
     assert 0.0 <= config.temperature <= 2.0
     assert 0.0 < config.timeout_s <= 3600.0

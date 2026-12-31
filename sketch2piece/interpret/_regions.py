@@ -1,8 +1,9 @@
-"""Plain-word facts about the regions of a sketch (private).
+"""Plain-word facts about a sketch and its regions (private).
 
-Turns the numbers of a SketchAnalysis into words a text-only model (and the
-keyword rules) can use: a colour name, where the region sits, how big it is
-and what kind of area it is.
+Turns the numbers of a SketchAnalysis into what the rest of the package
+works with: for every region a colour name, where it sits, how big it is and
+what kind of area it is; for the drawing as a whole whether it can be spun,
+which region is its main body, and a few words about its shape and colours.
 """
 
 from __future__ import annotations
@@ -11,10 +12,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from contracts.interpret import InterpretInputError
-from contracts.sketch import MAX_REGIONS, Region, RegionKind, SketchAnalysis
+from contracts.interpret import SPIN_MIN_SOLIDITY, SPIN_MIN_SYMMETRY, InterpretInputError
+from contracts.sketch import MAX_LAYERS, MAX_REGIONS, Region, RegionKind, SketchAnalysis
 
-__all__ = ["RegionFacts", "name_color", "region_facts"]
+__all__ = ["Drawing", "RegionFacts", "name_color", "read_drawing"]
 
 
 @dataclass(frozen=True)
@@ -35,11 +36,41 @@ class RegionFacts:
     inside: int | None = None
     """Id of the one solid region this region lies completely within (looking
     through outline strokes), or None.  Taken as is from ``Region.inside``."""
+    layer: int = 0
+    """Which drawing the region came from: 0 = the piece's own drawing, above
+    0 = an item stacked on it.  Taken as is from ``Region.layer``."""
 
     @property
     def line(self) -> str:
         """The region's line in the prompt's table."""
         return f"{self.id}: {self.color_name}, {self.position}, {self.size} of drawing, {self.kind_words}"
+
+
+@dataclass(frozen=True)
+class Drawing:
+    """The sketch as a whole, plus its regions in words."""
+
+    regions: tuple[RegionFacts, ...]
+    """One entry per region, in id order (``regions[i]`` has id ``i + 1``)."""
+    symmetric: bool
+    """The left and right halves match closely enough for spinning."""
+    solid: bool
+    """Solid from side to side closely enough for spinning."""
+    main_body: int | None
+    """Id of the main body: the lowest id whose kind is FILL and whose layer
+    is 0.  None when the piece's own drawing has no FILL region at all (which
+    only a hand-made analysis can do)."""
+    shape_words: str
+    """'taller than wide', 'wider than tall' or 'about as tall as wide'."""
+    main_colors: tuple[str, ...]
+    """The colour names that cover most of the drawing, biggest first (one to
+    three of them)."""
+
+    @property
+    def can_spin(self) -> bool:
+        """Rule B9: spinning the drawing round its centre line keeps its look
+        only when it is close to mirror symmetric AND solid from side to side."""
+        return self.symmetric and self.solid
 
 
 def name_color(rgb: tuple[int, int, int]) -> tuple[str, str]:
@@ -180,8 +211,52 @@ def _kind_words(kind: RegionKind, inside: int | None) -> str:
     return words
 
 
-def region_facts(analysis: object) -> tuple[RegionFacts, ...]:
-    """Check ``analysis`` and describe each of its regions in words.
+def _layer_of(region: Region) -> int:
+    """``region.layer``, checked: a whole number 0..MAX_LAYERS.
+
+    Raises ValueError for anything else (only possible in an analysis that
+    was built while skipping its own checks).
+    """
+    layer = region.layer
+    if isinstance(layer, bool) or not isinstance(layer, int) or not 0 <= layer <= MAX_LAYERS:
+        raise ValueError("inconsistent analysis")
+    return int(layer)
+
+
+TALL_RATIO = 1.25
+"""A drawing at least this many times taller than wide is called 'taller than
+wide' (and the other way round for 'wider than tall')."""
+MAX_MAIN_COLORS = 3
+MIN_COLOR_SHARE = 0.05
+"""A colour is one of the 'main colours' when it covers at least this share
+of the solid areas (the biggest colour always counts)."""
+
+
+def _shape_words(bbox: tuple[int, int, int, int]) -> str:
+    width = max(1, bbox[2] - bbox[0] + 1)
+    height = max(1, bbox[3] - bbox[1] + 1)
+    if height >= TALL_RATIO * width:
+        return "taller than wide"
+    if width >= TALL_RATIO * height:
+        return "wider than tall"
+    return "about as tall as wide"
+
+
+def _main_colors(facts: list[RegionFacts]) -> tuple[str, ...]:
+    """The colour names covering most of the drawing, biggest first.  Outline
+    strokes are left out unless the drawing has nothing else."""
+    solid = [fact for fact in facts if fact.kind is not RegionKind.OUTLINE] or facts
+    area: dict[str, int] = {}
+    for fact in solid:
+        area[fact.color_name] = area.get(fact.color_name, 0) + fact.area_px
+    total = max(1, sum(area.values()))
+    ranked = sorted(area, key=lambda name: (-area[name], name))
+    keep = [name for name in ranked if area[name] >= MIN_COLOR_SHARE * total] or ranked[:1]
+    return tuple(keep[:MAX_MAIN_COLORS])
+
+
+def read_drawing(analysis: object) -> Drawing:
+    """Check ``analysis`` and describe it and each of its regions in words.
 
     Raises InterpretInputError when ``analysis`` is not a SketchAnalysis, or
     is one whose contents are damaged (which can only happen when it was built
@@ -229,9 +304,23 @@ def region_facts(analysis: object) -> tuple[RegionFacts, ...]:
                     size=_size(int(region.area_px), total),
                     kind_words=_kind_words(kind, inside),
                     inside=inside,
+                    layer=_layer_of(region),
                 )
             )
-        return tuple(facts)
+        # the two measures of rule B9 are the analysis's own (one definition)
+        symmetry = float(analysis.symmetry)
+        solidity = float(analysis.row_solidity)
+        main_body = next(
+            (fact.id for fact in facts if fact.kind is RegionKind.FILL and fact.layer == 0), None
+        )
+        return Drawing(
+            regions=tuple(facts),
+            symmetric=symmetry >= SPIN_MIN_SYMMETRY,
+            solid=solidity >= SPIN_MIN_SOLIDITY,
+            main_body=main_body,
+            shape_words=_shape_words(bbox),
+            main_colors=_main_colors(facts),
+        )
     except Exception:
         raise InterpretInputError(
             "analysis is damaged: its regions and its region map do not fit together"

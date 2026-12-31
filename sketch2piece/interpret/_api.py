@@ -17,6 +17,7 @@ from contracts.interpret import (
     ModelSpec,
     ModelUnavailableError,
     PromptBundle,
+    Questions,
     RecipeSource,
 )
 from contracts.recipe import Recipe
@@ -24,10 +25,18 @@ from contracts.sketch import SketchAnalysis
 
 from ._backends import ModelFailure, ask_custom, ask_ollama, ask_openai, read_reply_file
 from ._baseline import baseline
-from ._prompt import SYSTEM_PROMPT, region_map_png, reply_schema, user_text
-from ._regions import region_facts
+from ._prompt import (
+    BASIC_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
+    basic_schema,
+    basic_user_text,
+    region_map_png,
+    reply_schema,
+    user_text,
+)
+from ._regions import read_drawing
 from ._reply import read_reply
-from ._text import clean_text
+from ._text import clean_text, show_value
 
 __all__ = ["build_prompt", "baseline_recipe", "parse_response", "interpret"]
 
@@ -56,8 +65,26 @@ def _clean_description(description: object) -> tuple[str, bool]:
     return clean_text(_plain(description), MAX_DESCRIPTION_CHARS)
 
 
+def _which_questions(value: object) -> Questions | None:
+    """FULL or BASIC from the enum member or its text value ("full" /
+    "basic"); None for anything else.  Never raises."""
+    if isinstance(value, Questions):
+        return value
+    if isinstance(value, str):
+        try:
+            return Questions(str.__getitem__(value, slice(None)))
+        except Exception:
+            return None
+    return None
+
+
 # --------------------------------------------------------------------------
-def build_prompt(description: str, analysis: SketchAnalysis, include_image: bool = True) -> PromptBundle:
+def build_prompt(
+    description: str,
+    analysis: SketchAnalysis,
+    include_image: bool = True,
+    questions: Questions = Questions.FULL,
+) -> PromptBundle:
     """Write the question for the model.
 
     Inputs
@@ -68,8 +95,12 @@ def build_prompt(description: str, analysis: SketchAnalysis, include_image: bool
                        it is cut to MAX_DESCRIPTION_CHARS characters.
         analysis       the region map from the sketch module
         include_image  True to attach the region-map picture, False for none
+        questions      how much is asked: Questions.FULL (the default) or
+                       Questions.BASIC, or their text values "full" / "basic"
 
     Output - a PromptBundle
+
+      With the FULL question
         system       the standing instructions.  The same text for every
                      piece; nothing from ``description`` ever goes into it.
         user         "Description: ..." (the cleaned description, word for
@@ -83,10 +114,31 @@ def build_prompt(description: str, analysis: SketchAnalysis, include_image: bool
                      never used.
                      ``len(system) + len(user)`` never exceeds
                      MAX_PROMPT_CHARS.
-        json_schema  JSON Schema of the reply (a fresh dict on every call),
-                     whose word lists are exactly the recipe's enums
+        json_schema  JSON Schema of the reply (a fresh dict on every call):
+                     subject, style, thickness, base, back and parts, the
+                     word lists exactly the recipe's enums
+
+      With the BASIC question (three multiple-choice answers, for very small
+      or slow models)
+        system       short standing instructions: the three lists of allowed
+                     words for style, thickness and base, and one tiny
+                     example.  The same text for every piece.
+        user         "Description: ..." (the cleaned description, word for
+                     word), ONE sentence about the drawing as a whole (taller
+                     or wider, whether its left and right sides match, whether
+                     it is one solid shape, its main colours) and a one-line
+                     reminder.  There is no line per region.
+                     ``len(system) + len(user)`` never exceeds
+                     BASIC_PROMPT_CHARS plus the length of the cleaned
+                     description.
+        json_schema  JSON Schema with exactly style, thickness and base, all
+                     three required (a fresh dict on every call)
+
+      Either way
         image_png    PNG picture of the numbered regions, longer side at most
-                     512 pixels - or None when ``include_image`` is False
+                     512 pixels - or None when ``include_image`` is False.
+                     It is drawn from the region map only, never from the
+                     player's own picture.
 
         The same inputs always give the identical bundle.  Nothing is sent
         anywhere and nothing is written to disk.
@@ -94,20 +146,31 @@ def build_prompt(description: str, analysis: SketchAnalysis, include_image: bool
     Errors
         InterpretInputError  description is not a str (None included),
                              analysis is not a SketchAnalysis (or is a damaged
-                             one), include_image is not a bool.
+                             one), include_image is not a bool, questions is
+                             not FULL or BASIC (None included).
         Nothing else is raised.
     """
     cleaned, _ = _clean_description(description)
-    facts = region_facts(analysis)
+    drawing = read_drawing(analysis)
     if not isinstance(include_image, bool):
         raise InterpretInputError(
             f"include_image must be True or False, got {type(include_image).__name__}"
         )
+    asked = _which_questions(questions)
+    if asked is None:
+        got = show_value(questions) if isinstance(questions, str) else type(questions).__name__
+        raise InterpretInputError(
+            f'questions must be Questions.FULL or Questions.BASIC ("full" or "basic"), got {got}'
+        )
     try:
+        if asked is Questions.BASIC:
+            system, user, schema = BASIC_SYSTEM_PROMPT, basic_user_text(cleaned, drawing), basic_schema()
+        else:
+            system, user, schema = SYSTEM_PROMPT, user_text(cleaned, drawing.regions), reply_schema()
         return PromptBundle(
-            system=SYSTEM_PROMPT,
-            user=user_text(cleaned, facts),
-            json_schema=reply_schema(),
+            system=system,
+            user=user,
+            json_schema=schema,
             image_png=region_map_png(analysis) if include_image else None,
         )
     except Exception:
@@ -123,10 +186,14 @@ def baseline_recipe(description: str, analysis: SketchAnalysis) -> Recipe:
                      "" is allowed and gives the plain default recipe.
         analysis     the region map from the sketch module
 
-    Output - a Recipe built by rules B1-B8 of the contract
-        * a pawn word ("pawn", "chess", "tower", ...) gives a turned piece,
-          otherwise a token word ("coin", "tile", "flat", ...) a flat one,
-          otherwise a puffed-up figure on a disc
+    Output - a Recipe built by rules B1-B9 of the contract
+        * a pawn word ("pawn", "chess", "tower", ...) gives a turned piece -
+          but only when the drawing can be spun without losing its shape:
+          ``analysis.symmetry`` and ``analysis.row_solidity`` must both reach
+          SPIN_MIN_SYMMETRY / SPIN_MIN_SOLIDITY.  For any other drawing the
+          pawn words count as if they were not there.
+        * otherwise a token word ("coin", "tile", "flat", ...) gives a flat
+          piece, otherwise the piece is a puffed-up figure on a disc
         * "fat" / "thin" style words then set the thickness, and phrases such
           as "no base" or "square base" the stand
         * ``subject`` is the cleaned description cut to 80 characters
@@ -137,8 +204,9 @@ def baseline_recipe(description: str, analysis: SketchAnalysis) -> Recipe:
           inside another region; things held in front (shield, book, sign)
           also take small details and areas inside the body.  Only regions
           that exist are named, no region is used twice, outline strokes are
-          never taken, and neither is the main body (the largest fill
-          region) - so never every fill region.
+          never taken, regions of items stacked on the piece are never
+          taken, and neither is the main body (the lowest-numbered fill
+          region of the piece's own drawing) - so never every fill region.
         * ``tuning`` stays at its defaults
 
         Words count as whole words, ignoring case, with an optional plural
@@ -150,9 +218,9 @@ def baseline_recipe(description: str, analysis: SketchAnalysis) -> Recipe:
                              one).  Nothing else is raised.
     """
     cleaned, _ = _clean_description(description)
-    facts = region_facts(analysis)
+    drawing = read_drawing(analysis)
     try:
-        return baseline(cleaned, facts)
+        return baseline(cleaned, drawing)
     except Exception:
         raise InterpretInputError(_DAMAGED) from None
 
@@ -164,27 +232,36 @@ def parse_response(text: str, description: str, analysis: SketchAnalysis) -> Int
     Inputs
         text         the reply.  ANY str is fine: empty, prose, half a JSON
                      object, megabytes of noise.  Only the first
-                     MAX_RESPONSE_CHARS characters are read.
+                     MAX_RESPONSE_CHARS characters are read.  It is read the
+                     same way whichever question (FULL or BASIC) was asked.
         description  what the user typed (for the baseline recipe)
         analysis     the region map from the sketch module
 
     Output - an InterpretResult
         recipe        ``baseline_recipe(description, analysis)`` with every
-                      usable field of the reply taken over (rules R2-R6 of
-                      the contract): <think> blocks are thrown away, the
-                      answer is the first code fence holding a JSON object or
-                      else the first JSON object anywhere in the text; a
+                      usable field of the reply taken over (rules R2-R6 and
+                      R9 of the contract): <think> blocks are thrown away,
+                      the answer is the first code fence holding a JSON object
+                      or else the first JSON object anywhere in the text; a
                       trailing comma and Python's True / False / None are
                       tolerated; words may be the official ones or the
                       contract's synonyms; unknown region ids, regions used
                       twice and parts without a usable ``build`` are dropped.
+
+                      Two answers are refused because they would wreck the
+                      drawing: style "pawn" (or a synonym) for a drawing that
+                      cannot be spun keeps the baseline's style; and the main
+                      body - the lowest-numbered fill region of the piece's
+                      own drawing - is taken out of every part that is not
+                      "paint".  Regions of items stacked on the piece are
+                      taken out of every part.
         used_fields   the fields accepted from the reply, in the order
                       subject, style, thickness, base, back, parts
         source        MODEL when ``used_fields`` is not empty, else BASELINE
         warnings      one plain-language note for everything that was
-                      dropped, repaired or ignored (after 200 notes the rest
-                      are only counted), and a note when the description or
-                      the reply had to be cut
+                      dropped, repaired, refused or ignored (after 200 notes
+                      the rest are only counted), and a note when the
+                      description or the reply had to be cut
         raw_response  ``text`` cut to MAX_RESPONSE_CHARS
 
         An empty or unreadable reply gives the baseline recipe with a
@@ -199,9 +276,9 @@ def parse_response(text: str, description: str, analysis: SketchAnalysis) -> Int
     if not isinstance(text, str):
         raise InterpretInputError(f"text must be the model's reply as text (a str), got {type(text).__name__}")
     cleaned, description_cut = _clean_description(description)
-    facts = region_facts(analysis)
+    drawing = read_drawing(analysis)
     try:
-        start = baseline(cleaned, facts)
+        start = baseline(cleaned, drawing)
     except Exception:
         raise InterpretInputError(_DAMAGED) from None
 
@@ -213,7 +290,7 @@ def parse_response(text: str, description: str, analysis: SketchAnalysis) -> Int
     if len(text) > MAX_RESPONSE_CHARS:
         warnings.append(_REPLY_CUT)
 
-    recipe, used, notes = read_reply(raw, start, len(facts))
+    recipe, used, notes = read_reply(raw, start, drawing)
     return InterpretResult(
         recipe=recipe,
         source=RecipeSource.MODEL if used else RecipeSource.BASELINE,
@@ -245,6 +322,14 @@ def _kind(config: Any) -> BackendKind | None:
         return None
 
 
+def _asked(config: Any) -> Questions | None:
+    """Which question the settings ask for; None when they hold nonsense."""
+    try:
+        return _which_questions(config.questions)
+    except Exception:
+        return None
+
+
 def interpret(description: str, analysis: SketchAnalysis, model: ModelSpec = None) -> InterpretResult:
     """Produce the recipe, asking a model if one is configured.
 
@@ -259,19 +344,26 @@ def interpret(description: str, analysis: SketchAnalysis, model: ModelSpec = Non
                        sent with one HTTP POST to ``{url}/api/chat`` /
                        ``{url}/v1/chat/completions``; if the server rejects
                        it with an HTTP 4xx status, one simpler request is
-                       tried (no picture, no answer format).  For OLLAMA the
-                       request's "think" switch is exactly ``think`` from the
-                       settings (the simpler request has none); OPENAI and
-                       the other kinds ignore that setting.
+                       tried (no picture, no answer format).  The question
+                       sent is ``build_prompt(description, analysis,
+                       send_image, questions)`` with ``send_image`` and
+                       ``questions`` from the settings - so with
+                       ``questions`` BASIC the short question and its
+                       three-word answer format.  For OLLAMA the request's
+                       "think" switch is exactly ``think`` from the settings
+                       (the simpler request has none); OPENAI and the other
+                       kinds ignore that setting.
                      * any other object with a ``complete(prompt) -> str``
-                       method: called once with the full prompt bundle
+                       method: called once with the FULL question, picture
+                       included
 
     Output - an InterpretResult
         * no model: the baseline recipe, ``source`` BASELINE,
           ``raw_response`` None
         * the model answered: whatever :func:`parse_response` makes of the
-          reply.  A reply that is nonsense is not a failure - it gives the
-          baseline with a warning and ``raw_response`` holding the reply.
+          reply, whichever question was asked.  A reply that is nonsense is
+          not a failure - it gives the baseline with a warning and
+          ``raw_response`` holding the reply.
         * the model could not be used (connection refused, timeout, HTTP
           error, a reply without the expected text, a missing or unreadable
           reply file, a custom backend that raises or returns something that
@@ -279,6 +371,10 @@ def interpret(description: str, analysis: SketchAnalysis, model: ModelSpec = Non
           ``raw_response`` None and a warning starting with
           MODEL_UNAVAILABLE_PREFIX - unless the ModelConfig says
           ``on_failure`` RAISE (custom backends always fall back).
+
+        Whoever answers, the recipe never spins a drawing that cannot be
+        spun and never takes the main body away (see :func:`parse_response`
+        and :func:`baseline_recipe`).
 
         The only network traffic goes to the configured ``url``, directly
         (no proxy, no redirects).  Access tokens never appear in results,
@@ -294,7 +390,7 @@ def interpret(description: str, analysis: SketchAnalysis, model: ModelSpec = Non
         Nothing else is raised.
     """
     cleaned, description_cut = _clean_description(description)
-    facts = region_facts(analysis)
+    drawing = read_drawing(analysis)
     is_config = isinstance(model, ModelConfig)
     if model is not None and not is_config and not _has_complete(model):
         raise InterpretInputError(
@@ -302,7 +398,7 @@ def interpret(description: str, analysis: SketchAnalysis, model: ModelSpec = Non
             f"got {type(model).__name__}"
         )
     try:
-        start = baseline(cleaned, facts)
+        start = baseline(cleaned, drawing)
     except Exception:
         raise InterpretInputError(_DAMAGED) from None
 
@@ -318,13 +414,16 @@ def interpret(description: str, analysis: SketchAnalysis, model: ModelSpec = Non
     failure: str | None = None  # why the model could not be used, if so
     try:
         if not is_config:
-            reply = ask_custom(model, build_prompt(description, analysis, True))
+            reply = ask_custom(model, build_prompt(description, analysis, True, Questions.FULL))
         elif kind is BackendKind.FILE:
             reply = read_reply_file(model.response_file)
-        elif kind is BackendKind.OLLAMA:
-            reply = ask_ollama(model, build_prompt(description, analysis, bool(model.send_image)))
-        elif kind is BackendKind.OPENAI:
-            reply = ask_openai(model, build_prompt(description, analysis, bool(model.send_image)))
+        elif kind in (BackendKind.OLLAMA, BackendKind.OPENAI):
+            asked = _asked(model)
+            if asked is None:
+                failure = "the model settings name a kind of question this tool does not know"
+            else:
+                prompt = build_prompt(description, analysis, bool(model.send_image), asked)
+                reply = ask_ollama(model, prompt) if kind is BackendKind.OLLAMA else ask_openai(model, prompt)
         else:
             failure = "the model settings name a kind of model this tool does not know"
     except ModelFailure as problem:

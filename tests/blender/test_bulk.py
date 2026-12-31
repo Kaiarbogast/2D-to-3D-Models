@@ -1,0 +1,189 @@
+"""Bulk tests for the ``blender`` module: realistic volume, Faker-driven.
+
+Folder names as people really type them (company names, Japanese, Russian,
+accents, spaces), base names, meshes of realistic size - and every input
+format the module accepts: the output folder as ``str``, ``pathlib.Path`` and
+any other path-like object; the program given in the options or found through
+the environment; meshes built from arrays and from plain lists.
+
+Faker and NumPy are seeded, so every run uses the same data.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+
+import numpy as np
+import pytest
+from faker import Faker
+
+from contracts.blender import BLENDER_ENV_VAR, BlenderOptions, BlenderRunError
+from contracts.mesh import Mesh
+from sketch2piece.blender import find_blender, finish
+
+SEED = 20261231
+LOCALES = ["en_US", "de_DE", "fr_FR", "ja_JP", "ru_RU"]
+_FORBIDDEN_IN_FOLDER_NAMES = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+class FsPath:
+    def __init__(self, path):
+        self._path = str(path)
+
+    def __fspath__(self) -> str:
+        return self._path
+
+
+@pytest.fixture
+def fake() -> Faker:
+    faker = Faker(LOCALES)
+    faker.seed_instance(SEED)
+    return faker
+
+
+def folder_name(fake: Faker, index: int) -> str:
+    """A folder name a person might pick, legal on every operating system."""
+    locale = LOCALES[index % len(LOCALES)]
+    kind = index % 3
+    raw = (fake[locale].company(), fake[locale].name(), fake[locale].street_name())[kind]
+    # kept short: two of these nest inside pytest's (already long) temporary path
+    name = _FORBIDDEN_IN_FOLDER_NAMES.sub("_", raw).strip(" .")[:24].strip(" .")
+    return name or f"folder {index}"
+
+
+def base_name(fake: Faker) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_-]", "_", fake["en_US"].slug())[:24]
+    return slug if slug and slug[0].isalnum() else "p" + slug
+
+
+def random_mesh(rng: np.random.Generator, as_lists: bool) -> Mesh:
+    n = int(rng.integers(20, 300))
+    m = int(rng.integers(20, 500))
+    vertices = rng.uniform(-80.0, 80.0, size=(n, 3)).astype(np.float32)
+    first = rng.integers(0, n, size=m)
+    faces = np.stack([first, (first + rng.integers(1, n // 2, size=m)) % n, (first + n // 2 + rng.integers(0, n // 2 - 1, size=m)) % n], axis=1)
+    faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2])]
+    faces = faces.astype(np.int32)
+    colors = rng.integers(0, 256, size=(n, 3)).astype(np.uint8)
+    if as_lists:
+        return Mesh(vertices=vertices.tolist(), faces=faces.tolist(), colors=colors.tolist())
+    return Mesh(vertices=vertices, faces=faces, colors=colors)
+
+
+def as_format(path: Path, index: int):
+    return (str(path), path, FsPath(path))[index % 3]
+
+
+def test_bulk_many_pieces_into_faker_named_folders(standins, kit, tmp_path, fake, monkeypatch):
+    standin = standins("ok")
+    rng = np.random.default_rng(SEED)
+    flag_combinations = [(True, True), (True, False), (False, True)]
+    for index in range(15):
+        standin.clear()
+        out_dir = tmp_path / f"run {index:02d}" / folder_name(fake, index) / folder_name(fake, index + 7)
+        save_blend, render = flag_combinations[index % 3]
+        mesh = random_mesh(rng, as_lists=index % 2 == 1)
+        settings = dict(
+            basename=base_name(fake),
+            save_blend=save_blend,
+            render=render,
+            render_size=int(rng.integers(64, 4097)),
+            timeout_s=60.0,
+        )
+        if index % 4 == 0:
+            # found through the environment instead of being named in the options
+            monkeypatch.setenv(BLENDER_ENV_VAR, str(standin.path))
+            options = BlenderOptions(**settings)
+        else:
+            monkeypatch.delenv(BLENDER_ENV_VAR, raising=False)
+            options = BlenderOptions(blender_path=standin.path, **settings)
+
+        result = finish(mesh, as_format(out_dir, index), options)
+
+        kit.check_result(result, standin.path, out_dir, options)
+        assert result.version == "4.5.3"
+        starts = standin.starts()
+        assert [c["kind"] for c in starts] == ["version", "job"], f"run {index}"
+        assert starts[1]["argv"] == kit.expected_job_arguments(starts[1])
+        kit.check_job(starts[1], out_dir, options)
+        kit.check_mesh_file(starts[1], mesh)
+        kit.check_temp_files_gone(starts[1])
+        assert standin.marker in result.log_tail
+
+
+def test_bulk_many_failing_runs_are_all_run_errors(standins, kit, tmp_path, fake):
+    modes = ["exit3", "no_output", "empty_output", "exit3_with_outputs"]
+    programs = {mode: standins(mode) for mode in modes}
+    rng = np.random.default_rng(SEED + 1)
+    for index in range(8):
+        mode = modes[index % len(modes)]
+        standin = programs[mode]
+        standin.clear()
+        out_dir = tmp_path / f"fail {index:02d}" / folder_name(fake, index)
+        options = BlenderOptions(blender_path=standin.path, basename=base_name(fake), timeout_s=60.0)
+        with pytest.raises(BlenderRunError) as caught:
+            finish(random_mesh(rng, as_lists=False), as_format(out_dir, index), options)
+        assert standin.marker in str(caught.value), f"run {index} ({mode})"
+        assert len(standin.jobs()) == 1
+        kit.check_temp_files_gone(standin.jobs()[0])
+
+
+def test_bulk_large_mesh_travels_intact(standins, kit, tmp_path):
+    """A model of realistic size: a 150 x 150 grid, about 44 000 triangles."""
+    side = 150
+    rng = np.random.default_rng(SEED + 2)
+    xs, ys = np.meshgrid(np.arange(side, dtype=np.float32), np.arange(side, dtype=np.float32))
+    heights = rng.normal(0.0, 3.0, size=(side, side)).astype(np.float32)
+    vertices = np.stack([xs.ravel() * 0.4 - 30.0, ys.ravel() * 0.4, heights.ravel()], axis=1)
+    index = np.arange(side * side).reshape(side, side)
+    a, b, c, d = index[:-1, :-1].ravel(), index[:-1, 1:].ravel(), index[1:, :-1].ravel(), index[1:, 1:].ravel()
+    faces = np.concatenate([np.stack([a, b, c], axis=1), np.stack([b, d, c], axis=1)]).astype(np.int32)
+    colors = rng.integers(0, 256, size=(side * side, 3)).astype(np.uint8)
+    mesh = Mesh(vertices=vertices, faces=faces, colors=colors)
+    assert mesh.face_count == 2 * (side - 1) ** 2
+
+    standin = standins("ok")
+    out_dir = tmp_path / "large piece"
+    options = BlenderOptions(blender_path=standin.path, basename="large", timeout_s=120.0)
+    result = finish(mesh, out_dir, options)
+
+    kit.check_result(result, standin.path, out_dir, options)
+    call = standin.jobs()[0]
+    kit.check_job(call, out_dir, options)
+    kit.check_mesh_file(call, mesh)
+    kit.check_temp_files_gone(call)
+
+
+def test_bulk_find_many_missing_paths_are_none(tmp_path, fake):
+    for index in range(300):
+        locale = LOCALES[index % len(LOCALES)]
+        missing = tmp_path / "nothing here" / fake[locale].file_path(depth=index % 4 + 1).lstrip("/\\")
+        assert find_blender(as_format(missing, index)) is None, missing
+
+
+def test_bulk_find_many_existing_files_are_returned(kit, tmp_path, fake):
+    for index in range(90):
+        folder = tmp_path / f"install {index:02d}" / folder_name(fake, index)
+        program = kit.dummy_program(folder)
+        found = find_blender(as_format(program, index))
+        assert isinstance(found, Path), program
+        assert kit.same_path(found, program)
+
+
+def test_bulk_find_through_the_environment_variable(kit, tmp_path, fake, monkeypatch):
+    for index in range(60):
+        folder = tmp_path / f"env {index:02d}" / folder_name(fake, index)
+        if index % 3 == 2 and os.name == "nt":
+            # a variable naming a missing file is skipped; with nothing else
+            # installed (which only Windows lets a test arrange) that is None
+            monkeypatch.setenv(BLENDER_ENV_VAR, str(folder / "not there" / "blender.exe"))
+            assert find_blender() is None
+            continue
+        program = kit.dummy_program(folder)
+        monkeypatch.setenv(BLENDER_ENV_VAR, str(program))
+        found = find_blender()
+        assert isinstance(found, Path), program
+        assert kit.same_path(found, program)
+        assert os.path.isfile(found)

@@ -7,6 +7,10 @@ errors (``BlenderInputError`` / ``BlenderNotFoundError`` / ``BlenderRunError``)
 
 Tests that start the stand-in program keep the number of examples small:
 starting a process costs a few tenths of a second.
+
+The tests of rule F6 (old leftovers in the temporary directory) give every
+generated example a temporary directory of its own - like every test of this
+folder they never look at, or remove anything from, the user's real one.
 """
 
 from __future__ import annotations
@@ -25,6 +29,8 @@ from pydantic import ValidationError
 
 from contracts.blender import (
     BLENDER_ENV_VAR,
+    STALE_TEMP_HOURS,
+    TEMP_PREFIX,
     BlenderError,
     BlenderInputError,
     BlenderNotFoundError,
@@ -562,3 +568,112 @@ def test_property_options_limits(size, timeout):
     else:
         with pytest.raises(ValidationError):
             BlenderOptions(timeout_s=timeout)
+
+
+# --------------------------------------------------------------------------
+# finish - F6: exactly the old leftovers go, nothing else is touched
+# --------------------------------------------------------------------------
+_STALE = float(STALE_TEMP_HOURS)
+_NAME_CHARS = string.ascii_lowercase + string.digits + "-_"
+_tail = st.text(alphabet=_NAME_CHARS, max_size=10)
+_odd_tail = st.text(alphabet=_NAME_CHARS + " .[]()", max_size=10).map(lambda text: text.rstrip(" ."))
+
+# Names of every family: the module's own (they start with the prefix), the
+# prefix cut short, the prefix somewhere but not at the start, anything else.
+# (Lower case throughout: Windows does not tell upper from lower case in names.)
+temp_names = st.one_of(
+    _tail.map(lambda tail: TEMP_PREFIX + tail),
+    _odd_tail.map(lambda tail: TEMP_PREFIX + tail),
+    st.tuples(st.integers(1, len(TEMP_PREFIX) - 1), _tail).map(lambda cut: TEMP_PREFIX[: cut[0]] + cut[1]),
+    st.tuples(st.sampled_from(["x", "old_", "tmp", "0"]), _tail).map(lambda pair: pair[0] + TEMP_PREFIX + pair[1]),
+    st.text(alphabet=_NAME_CHARS, min_size=1, max_size=12),
+).filter(lambda name: name.split(".")[0].upper() not in RESERVED_NAMES)
+
+# How long ago something was last changed, in hours - never closer than six
+# minutes to the limit, so that the time a test takes cannot change the answer.
+temp_ages = st.one_of(
+    st.none(),  # just now
+    st.floats(0.0, _STALE - 0.1),
+    st.floats(_STALE + 0.1, 24.0 * 365 * 5),
+    st.floats(-72.0, 0.0),  # dated into the future
+    st.sampled_from([_STALE - 0.1, _STALE + 0.1, 0.0]),
+)
+
+plantings = st.lists(
+    st.tuples(
+        temp_names,
+        temp_ages,
+        st.sampled_from(["folder", "folder", "folder", "file"]),
+        st.sampled_from(["direct", "direct", "direct", "one level down"]),
+    ),
+    max_size=10,
+    unique_by=lambda planting: planting[0],
+)
+
+
+def planted(kit, temp: Path, things):
+    """Put the generated things into the temporary directory; the rule's own
+    wording (``by_the_rule``) says which of them the next job run removes."""
+    leftovers = kit.Leftovers(temp)
+    for index, (name, age, kind, where) in enumerate(things):
+        leftovers.by_the_rule(name if where == "direct" else f"holder #{index}/{name}", age, kind)
+    return leftovers
+
+
+@SPAWNING
+@given(things=plantings, fails=st.booleans(), mesh=meshes())
+@example(things=[(TEMP_PREFIX, _STALE + 0.1, "folder", "direct"), (TEMP_PREFIX[:-1], _STALE + 0.1, "folder", "direct"),
+                 (TEMP_PREFIX + "f", 99.0, "file", "direct"), (TEMP_PREFIX + "d", 99.0, "folder", "one level down"),
+                 (TEMP_PREFIX + "y", _STALE - 0.1, "folder", "direct")],
+         fails=False, mesh=None)
+def test_property_F6_a_job_run_removes_exactly_the_old_leftovers(standins, kit, tmp_path, things, fails, mesh):
+    case = fresh(tmp_path)
+    with kit.private_temp(case / "temp") as temp:
+        leftovers = planted(kit, temp, things)
+        standin = kit.write_standin(case / "standin", "exit3" if fails else "ok", watch=temp)
+        options = BlenderOptions(blender_path=standin.path, timeout_s=60.0)
+        try:
+            result = finish(mesh if mesh is not None else kit.tetra_mesh(), case / "out", options)
+        except BlenderRunError:
+            assert fails
+        else:
+            assert not fails
+            kit.check_result(result, standin.path, case / "out", options)
+        leftovers.check_at_job_start(standin.jobs()[0])
+        leftovers.check_after_a_job()
+
+
+@SPAWNING
+@given(things=plantings, mode=st.sampled_from(["ok", "version_fail"]), mesh=meshes())
+def test_property_F6_a_call_that_starts_no_job_removes_nothing(standins, kit, tmp_path, things, mode, mesh):
+    case = fresh(tmp_path)
+    with kit.private_temp(case / "temp") as temp:
+        leftovers = planted(kit, temp, things)
+        standin = kit.write_standin(case / "standin", mode)
+        options = BlenderOptions(blender_path=standin.path, save_blend=False, render=False, timeout_s=60.0)
+        result = finish(mesh, case / "out", options)
+        assert result.files == {} and standin.jobs() == []
+        leftovers.check_nothing_removed()
+
+
+@settings(max_examples=25, deadline=None, database=None, suppress_health_check=_QUIET)
+@given(things=plantings, mesh=st.one_of(not_a_mesh, st.just("valid")), folder=st.one_of(not_a_folder, st.just("valid")),
+       options=st.one_of(not_options, st.just("valid"), st.just("missing program")))
+def test_property_F6_a_refused_call_removes_nothing(standins, kit, tmp_path, things, mesh, folder, options):
+    if mesh == "valid" and folder == "valid" and options == "valid":
+        return  # nothing wrong: a job run, covered above
+    case = fresh(tmp_path)
+    standin = standins("ok")
+    with kit.private_temp(case / "temp") as temp, pytest.MonkeyPatch.context() as patch:
+        patch.setenv(BLENDER_ENV_VAR, str(standin.path))
+        leftovers = planted(kit, temp, things)
+        if options == "valid":
+            given_options = BlenderOptions(blender_path=standin.path, timeout_s=60.0)
+        elif options == "missing program":
+            given_options = BlenderOptions(blender_path=case / "nowhere" / "blender.exe")
+        else:
+            given_options = options
+        with pytest.raises((BlenderInputError, BlenderNotFoundError)):
+            finish(kit.tetra_mesh() if mesh == "valid" else mesh, case / "out" if folder == "valid" else folder, given_options)
+        leftovers.check_nothing_removed()
+    assert standin.jobs() == []

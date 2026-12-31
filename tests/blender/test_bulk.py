@@ -7,6 +7,11 @@ any other path-like object; the program given in the options or found through
 the environment; meshes built from arrays and from plain lists, with a
 texture picture and without one.
 
+Rule F6 at volume too: a temporary directory in which killed jobs have piled
+up over weeks, next to everything else that lives in such a folder.  Like
+every test here these run in a temporary directory of their own
+(``blender_free_env.temp``), never in the user's real one.
+
 Faker and NumPy are seeded, so every run uses the same data.
 """
 
@@ -20,7 +25,7 @@ import numpy as np
 import pytest
 from faker import Faker
 
-from contracts.blender import BLENDER_ENV_VAR, BlenderOptions, BlenderRunError
+from contracts.blender import BLENDER_ENV_VAR, STALE_TEMP_HOURS, TEMP_PREFIX, BlenderOptions, BlenderRunError
 from contracts.common import is_safe_name
 from contracts.mesh import Mesh
 from sketch2piece.blender import find_blender, finish
@@ -210,3 +215,115 @@ def test_bulk_find_through_the_environment_variable(kit, tmp_path, fake, monkeyp
         assert isinstance(found, Path), program
         assert kit.same_path(found, program)
         assert os.path.isfile(found)
+
+
+# --------------------------------------------------------------------------
+# F6 - leftovers at volume
+# --------------------------------------------------------------------------
+_TEMP_LETTERS = np.array(list("abcdefghijklmnopqrstuvwxyz0123456789_"))
+
+
+def random_tail(rng: np.random.Generator) -> str:
+    """Eight characters, like the random part of a temporary folder's name."""
+    return "".join(rng.choice(_TEMP_LETTERS, size=8))
+
+
+def fill_like_a_killed_job(folder: Path, rng: np.random.Generator) -> None:
+    """Put into a planted folder what a job of realistic size leaves behind:
+    a mesh file and a texture picture."""
+    from PIL import Image
+
+    mesh = random_mesh(rng, as_lists=False, textured=True)
+    np.savez(folder / "piece_mesh.npz", vertices=mesh.vertices, faces=mesh.faces, colors=mesh.colors,
+             corner_uvs=mesh.corner_uvs)
+    Image.fromarray(mesh.texture, "RGB").save(folder / "piece_texture.png", format="PNG")
+
+
+def test_bulk_a_pile_of_old_leftovers_is_cleared_by_one_run(standins, kit, tmp_path, fake, blender_free_env):
+    """150 old leftovers of killed jobs, 40 folders of jobs that may still be
+    running, 60 unrelated folders and files with names from five languages,
+    and a dozen things that only look like leftovers (old FILES named like
+    them, old folders named like them one level down): one run removes the
+    150 and nothing else."""
+    temp = blender_free_env.temp
+    rng = np.random.default_rng(SEED + 6)
+    stale = float(STALE_TEMP_HOURS)
+    leftovers = kit.Leftovers(temp)
+    for index in range(150):
+        age = float(rng.uniform(stale + 0.1, 24.0 * 90))
+        folder = leftovers.old(f"{random_tail(rng)}{index:03d}", age)
+        if index % 5 == 0:
+            fill_like_a_killed_job(folder, rng)
+            kit.set_age(folder, age)
+    for index in range(40):
+        age = None if index % 4 == 0 else float(rng.uniform(0.0, stale - 0.1))
+        leftovers.young(f"{random_tail(rng)}{index:03d}y", age)
+    for index in range(60):
+        name = f"{index:02d} {folder_name(fake, index)}"
+        age = float(rng.uniform(0.0, 24.0 * 90))
+        leftovers.add(name + (".txt" if index % 3 == 2 else ""), age, kind="file" if index % 3 == 2 else "folder")
+    for index in range(6):
+        leftovers.add(f"{TEMP_PREFIX}{random_tail(rng)}{index}.log", 100.0 + index, kind="file")
+        leftovers.add(f"backup {index} {folder_name(fake, index + 11)}/{TEMP_PREFIX}{random_tail(rng)}", 100.0 + index)
+    assert len(leftovers.names(goes=True)) == 150 and len(leftovers.names(goes=False)) == 112
+
+    standin = standins("ok", watch=temp)
+    out_dir = tmp_path / "out"
+    options = BlenderOptions(blender_path=standin.path, timeout_s=120.0)
+    result = finish(random_mesh(rng, as_lists=False, textured=True), out_dir, options)
+
+    kit.check_result(result, standin.path, out_dir, options)
+    leftovers.check_at_job_start(standin.jobs()[0])
+    leftovers.check_after_a_job()
+
+
+def test_bulk_many_runs_keep_the_temporary_directory_tidy(standins, kit, tmp_path, fake, blender_free_env):
+    """A dozen runs of every kind, one after the other, while killed jobs keep
+    leaving folders behind: after every run the temporary directory holds
+    exactly what the rule says - no run leaves anything of its own, old
+    leftovers go with the next run that starts Blender, the rest stays."""
+    temp = blender_free_env.temp
+    rng = np.random.default_rng(SEED + 7)
+    stale = float(STALE_TEMP_HOURS)
+    kinds = ["ok", "exit3", "nothing asked", "ok", "no_output", "refused", "empty_output", "ok", "nothing asked", "chatty"]
+    programs = {mode: standins(mode, watch=temp) for mode in set(kinds) - {"nothing asked", "refused"}}
+    leftovers = kit.Leftovers(temp)
+    for index in range(6):
+        leftovers.young(f"{random_tail(rng)}run", float(rng.uniform(0.0, stale - 0.1)))
+    for index in range(10):
+        name = f"{index:02d} {folder_name(fake, index + 3)}"
+        leftovers.add(name + (".log" if index % 4 == 3 else ""), 50.0 + index, kind="file" if index % 4 == 3 else "folder")
+
+    for index in range(12):
+        kind = kinds[index % len(kinds)]
+        # two more jobs were killed some hours ago ...
+        for _ in range(2):
+            leftovers.old(f"{random_tail(rng)}{index:02d}", float(rng.uniform(stale + 0.1, 500.0)))
+        mesh = random_mesh(rng, as_lists=index % 2 == 1, textured=index % 3 != 2)
+        out_dir = tmp_path / f"run {index:02d}" / folder_name(fake, index)
+        if kind in ("nothing asked", "refused"):
+            standin = programs["ok"]
+            standin.clear()
+            if kind == "refused":
+                with pytest.raises(Exception) as caught:
+                    finish(None, out_dir, BlenderOptions(blender_path=standin.path, timeout_s=60.0))
+                assert type(caught.value).__name__ == "BlenderInputError"
+            else:
+                options = BlenderOptions(blender_path=standin.path, save_blend=False, render=False, timeout_s=60.0)
+                assert finish(mesh, as_format(out_dir, index), options).files == {}
+            assert standin.jobs() == [], f"run {index}"
+            # ... and stay until a run starts Blender
+            leftovers.check_nothing_removed()
+            continue
+        standin = programs[kind]
+        standin.clear()
+        options = BlenderOptions(blender_path=standin.path, basename=base_name(fake), timeout_s=60.0)
+        if kind in ("ok", "chatty"):
+            kit.check_result(finish(mesh, as_format(out_dir, index), options), standin.path, out_dir, options)
+        else:
+            with pytest.raises(BlenderRunError):
+                finish(mesh, as_format(out_dir, index), options)
+        assert len(standin.jobs()) == 1, f"run {index}"
+        leftovers.check_at_job_start(standin.jobs()[0])
+        leftovers.check_after_a_job()
+        leftovers.forget_the_removed()

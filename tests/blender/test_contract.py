@@ -2,9 +2,13 @@
 
 Black box: only ``find_blender`` and ``finish`` are used, and Blender itself
 is replaced by the stand-in program from conftest.py.  Test names carry the
-rule they check (F1-F4, the search order of ``find_blender``, the "HOW
+rule they check (F1-F4 and F6, the search order of ``find_blender``, the "HOW
 BLENDER IS RUN" protocol - including how a texture travels - and the three
 error types).
+
+Every test runs with "the system's temporary directory" pointed at an empty
+folder of its own (see conftest.py), so rule F6 - clearing away old leftovers
+- can be tried out without ever touching the user's real temporary folder.
 """
 
 from __future__ import annotations
@@ -26,6 +30,8 @@ from contracts.blender import (
     BLEND_KEY,
     BLENDER_ENV_VAR,
     RENDER_KEY,
+    STALE_TEMP_HOURS,
+    TEMP_PREFIX,
     BlenderError,
     BlenderInputError,
     BlenderNotFoundError,
@@ -881,22 +887,72 @@ class TestFinishNotFound:
         assert isinstance(caught.value, Sketch2PieceError)
 
 
+TIME_LIMITS_S = (2.0, 5.0, 12.0, 30.0)
+"""The time limits tried in turn (see ``timed_out``)."""
+RETURN_ALLOWANCE_S = 7.0
+"""How long after its time limit a call may take to come back."""
+
+
 @pytest.fixture(scope="module")
 def timed_out(kit, tmp_path_factory):
-    """One run against a stand-in that hangs, with a one-second time limit.
-    Shared by the timeout tests so the waiting happens only once."""
+    """A run against a pretend Blender that hangs, with a short time limit.
+    Shared by the time-limit tests so the waiting happens only once.
+
+    What the tests check needs the pretend program to be up and hanging when
+    the limit strikes - and on a busy computer merely starting a program can
+    take seconds.  So the program gives a START SIGNAL (it notes the time at
+    which it has printed everything and begins to hang), and the run is
+    repeated with a longer limit until that signal lies safely before the
+    moment the limit could first have struck.  Every run is kept
+    (``attempts``): each of them must end in the documented error, in time.
+    ``judged`` is the run whose start signal came in time (None if the
+    computer was too busy even for the longest limit)."""
     home = tmp_path_factory.mktemp("timeout_case")
-    standin = kit.write_standin(home / "standin", "sleep", sleep_s=20.0, tag="timeout")
-    options = BlenderOptions(blender_path=standin.path, timeout_s=1.0)
-    error = result = None
-    started = time.perf_counter()
-    try:
-        # (a textured mesh, so that the temporary texture's clean-up is covered too)
-        result = finish(kit.textured_mesh(), home / "out", options)
-    except BaseException as exc:  # noqa: BLE001 - the tests look at whatever came out
-        error = exc
-    elapsed = time.perf_counter() - started
-    return SimpleNamespace(standin=standin, error=error, result=result, elapsed=elapsed)
+    attempts = []
+    with kit.private_temp(home / "temp") as temp:
+        for number, limit in enumerate(TIME_LIMITS_S):
+            # (the program would hang far longer than any limit plus allowance)
+            standin = kit.write_standin(home / f"standin_{number}", "sleep", sleep_s=90.0, tag=f"timeout{number}")
+            options = BlenderOptions(blender_path=standin.path, timeout_s=limit)
+            error = result = None
+            called_at = time.time()
+            started = time.perf_counter()
+            try:
+                # (a textured mesh, so that the temporary texture's clean-up is covered too)
+                result = finish(kit.textured_mesh(), home / f"out_{number}", options)
+            except BaseException as exc:  # noqa: BLE001 - the tests look at whatever came out
+                error = exc
+            elapsed = time.perf_counter() - started
+            signals = standin.sleeping()
+            # The limit cannot strike earlier than ``limit`` seconds after the call began.
+            up_in_time = bool(signals) and signals[0]["at"] < called_at + limit - 0.25
+            attempts.append(SimpleNamespace(
+                standin=standin, limit=limit, error=error, result=result, elapsed=elapsed, up_in_time=up_in_time,
+            ))
+            if up_in_time or not isinstance(error, BlenderRunError):
+                break
+        left_in_temp = kit.temp_listing(temp)
+    judged = attempts[-1] if attempts[-1].up_in_time else None
+    yield SimpleNamespace(attempts=attempts, judged=judged, left_in_temp=left_in_temp)
+    # leave no program running, whatever the module did: a pretend Blender
+    # that is still hanging is asked to leave
+    for attempt in attempts:
+        attempt.standin.stop()
+
+
+def the_judged_run(timed_out) -> SimpleNamespace:
+    """The time-limit run in which the pretend Blender was up and hanging
+    before the limit struck."""
+    if timed_out.judged is None:
+        last = timed_out.attempts[-1]
+        if not isinstance(last.error, BlenderRunError):
+            pytest.fail(f"a run past its time limit must end in BlenderRunError, got result={last.result!r} "
+                        f"error={last.error!r}")
+        pytest.fail(
+            f"the pretend Blender did not get going within {TIME_LIMITS_S[-1]:.0f} seconds, in "
+            f"{len(timed_out.attempts)} tries - this computer is too busy to judge what happens at the time limit"
+        )
+    return timed_out.judged
 
 
 class TestFinishRunErrors:
@@ -942,36 +998,422 @@ class TestFinishRunErrors:
             finish(kit.tetra_mesh(), tmp_path / "out", BlenderOptions(blender_path=plain, timeout_s=30.0))
 
     def test_error_run_timeout_raises_run_error(self, timed_out):
-        assert isinstance(timed_out.error, BlenderRunError), (
-            f"expected BlenderRunError, got result={timed_out.result!r} error={timed_out.error!r}"
-        )
+        for attempt in timed_out.attempts:
+            assert isinstance(attempt.error, BlenderRunError), (
+                f"time limit {attempt.limit} s: expected BlenderRunError, got result={attempt.result!r} "
+                f"error={attempt.error!r}"
+            )
 
     def test_error_run_timeout_returns_soon_after_the_limit(self, timed_out):
-        assert timed_out.elapsed < 8.0, (
-            f"a 1 s time limit took {timed_out.elapsed:.1f} s - the call must not wait for the program to finish"
-        )
-        assert not timed_out.standin.overslept()
+        for attempt in timed_out.attempts:
+            assert attempt.elapsed < attempt.limit + RETURN_ALLOWANCE_S, (
+                f"a {attempt.limit:.0f} s time limit took {attempt.elapsed:.1f} s - the call must not wait for "
+                "the program to finish"
+            )
+            assert not attempt.standin.overslept(), "the program was left to run to its end"
 
     def test_error_run_timeout_stops_the_program(self, timed_out, kit):
-        jobs = timed_out.standin.jobs()
+        judged = the_judged_run(timed_out)
+        jobs = judged.standin.jobs()
         assert len(jobs) == 1
-        pid = jobs[0]["pid"]
-        deadline = time.time() + 5.0
-        while kit.pid_alive(pid) and time.time() < deadline:
-            time.sleep(0.05)
-        assert not kit.pid_alive(pid), "the program was still running after the time limit"
+        assert judged.standin.sleeping(), "(the program was up and hanging when the limit struck)"
+        # ... and in every run: whatever was started is stopped
+        for attempt in timed_out.attempts:
+            for call in attempt.standin.jobs():
+                assert kit.wait_until(lambda: not kit.pid_alive(call["pid"]), seconds=5.0), (
+                    f"time limit {attempt.limit} s: the program was still running after the time limit"
+                )
 
     def test_error_run_timeout_message_includes_the_end_of_the_output(self, timed_out):
-        assert isinstance(timed_out.error, BlenderRunError)
-        assert timed_out.standin.marker in str(timed_out.error)
+        judged = the_judged_run(timed_out)
+        assert isinstance(judged.error, BlenderRunError)
+        assert judged.standin.marker in str(judged.error), (
+            "the last line the program printed before it was stopped is not in the error message"
+        )
 
     def test_F2_temporary_files_are_removed_after_a_timeout(self, timed_out, kit):
-        call = timed_out.standin.jobs()[0]
+        judged = the_judged_run(timed_out)
+        call = judged.standin.jobs()[0]
         kit.check_temp_files_gone(call)
         assert isinstance(call["job"].get("texture"), str), "the textured mesh's job named no texture file"
         assert not os.path.exists(call["job"]["texture"])
+        # ... and in every run, whether or not the program got going in time
+        for attempt in timed_out.attempts:
+            for started in attempt.standin.jobs():
+                named = [started["script_path"], started["job_path"]]
+                if isinstance(started.get("job"), dict):
+                    named += [started["job"].get(key) for key in ("mesh", "texture")]
+                left = [path for path in named if isinstance(path, str) and os.path.exists(path)]
+                assert left == [], f"time limit {attempt.limit} s: temporary files were left behind: {left}"
+
+    def test_F2_no_temporary_folder_is_left_after_a_timeout(self, timed_out):
+        assert all(isinstance(attempt.error, BlenderRunError) for attempt in timed_out.attempts)
+        assert timed_out.left_in_temp == [], (
+            f"after the time-limit runs the temporary directory still holds {timed_out.left_in_temp}"
+        )
 
     def test_error_run_is_a_blender_error_and_a_sketch2piece_error(self, standins, kit, tmp_path):
         with pytest.raises(Sketch2PieceError) as caught:
             finish(kit.tetra_mesh(), tmp_path / "out", opts(standins("exit3")))
         assert isinstance(caught.value, BlenderError)
+
+
+# ==========================================================================
+# finish - F6: no leftovers pile up
+# ==========================================================================
+STALE = float(STALE_TEMP_HOURS)
+FIVE_MINUTES = 5.0 / 60.0
+
+OLD_AGES = {
+    "five minutes over the limit": STALE + FIVE_MINUTES,
+    "an hour over the limit": STALE + 1.0,
+    "a day": 26.0,
+    "over a year": 24.0 * 400,
+}
+YOUNG_AGES = {
+    "made just now": None,
+    "five minutes": FIVE_MINUTES,
+    "an hour": 1.0,
+    "five minutes under the limit": STALE - FIVE_MINUTES,
+    "dated an hour into the future": -1.0,
+    "dated a week into the future": -24.0 * 7,
+}
+
+
+def unstartable(tmp_path: Path) -> Path:
+    """A file that exists (so it is "found") but cannot be started."""
+    plain = tmp_path / "not_a_program"
+    plain.write_text("this is a text file, not a program\n", encoding="utf-8")
+    return plain
+
+
+class TestNoLeftoversPileUp:
+    """Rule F6.  Every test here works in ``blender_free_env.temp`` - the
+    test's own, empty stand-in for the system's temporary directory."""
+
+    def test_F6_the_documented_constants(self):
+        assert TEMP_PREFIX == "sketch2piece_blender_"
+        assert STALE_TEMP_HOURS == 2
+
+    def test_F6_the_test_really_has_a_temporary_directory_of_its_own(self, blender_free_env, tmp_path):
+        # (guards the tests below: nothing they do may reach the user's real temporary folder)
+        import tempfile
+
+        temp = blender_free_env.temp
+        assert Path(tempfile.gettempdir()).resolve() == temp.resolve()
+        for variable in ("TMPDIR", "TEMP", "TMP"):
+            assert Path(os.environ[variable]).resolve() == temp.resolve()
+        assert temp.resolve().is_relative_to(tmp_path.parent.resolve()), "it lies inside pytest's own folder"
+        assert list(temp.iterdir()) == []
+
+    def test_F6_a_jobs_own_folder_is_named_with_the_prefix_and_lies_in_the_temporary_directory(
+        self, standins, kit, tmp_path, blender_free_env
+    ):
+        """What F6 builds on: a job's private folder (F2) is one that a later
+        call can find - directly in the temporary directory, named with
+        TEMP_PREFIX."""
+        temp = blender_free_env.temp
+        standin = standins("ok", watch=temp)
+        finish(kit.textured_mesh(), tmp_path / "out", opts(standin))
+        call = standin.jobs()[0]
+        for what, path in (("script", call["script_path"]), ("job file", call["job_path"]),
+                           ("mesh file", call["job"]["mesh"]), ("texture picture", call["job"]["texture"])):
+            top = kit.top_folder_in_temp(path, temp)
+            assert top is not None, f"the temporary {what} {path!r} does not lie in a folder of the temporary directory"
+            assert top.startswith(TEMP_PREFIX), (
+                f"the temporary {what} lies in {top!r}: the folder's name must start with {TEMP_PREFIX!r}"
+            )
+        for name in call["watched_folders"]:
+            assert name.startswith(TEMP_PREFIX), f"a folder {name!r} was made in the temporary directory"
+        assert kit.temp_listing(temp) == [], "something was left in the temporary directory after the run"
+
+    @pytest.mark.parametrize("mode", ["ok", "chatty", "version_fail", "exit3", "exit3_with_outputs", "no_output",
+                                      "empty_output", "only_blend"])
+    def test_F6_a_run_leaves_nothing_of_its_own_in_the_temporary_directory(
+        self, standins, kit, tmp_path, blender_free_env, mode
+    ):
+        standin = standins(mode)
+        try:
+            finish(kit.textured_mesh(), tmp_path / "out", opts(standin))
+        except BlenderRunError:
+            pass
+        assert len(standin.jobs()) == 1
+        assert kit.temp_listing(blender_free_env.temp) == []
+
+    def test_F6_a_program_that_cannot_be_started_leaves_nothing_in_the_temporary_directory(
+        self, kit, tmp_path, blender_free_env
+    ):
+        with pytest.raises(BlenderRunError):
+            finish(kit.textured_mesh(), tmp_path / "out", BlenderOptions(blender_path=unstartable(tmp_path), timeout_s=30.0))
+        assert kit.temp_listing(blender_free_env.temp) == []
+
+    @pytest.mark.parametrize("age", list(OLD_AGES.values()), ids=list(OLD_AGES))
+    def test_F6_an_old_leftover_is_removed_before_blender_is_started(
+        self, standins, kit, tmp_path, blender_free_env, age
+    ):
+        temp = blender_free_env.temp
+        leftovers = kit.Leftovers(temp)
+        gone = leftovers.old("killed_job_1", age)
+        standin = standins("ok", watch=temp)
+        out_dir, options = tmp_path / "out", opts(standin)
+        result = finish(kit.tetra_mesh(), out_dir, options)
+        kit.check_result(result, standin.path, out_dir, options)
+        assert not gone.exists()
+        leftovers.check_at_job_start(standin.jobs()[0])
+        leftovers.check_after_a_job()
+
+    @pytest.mark.parametrize("age", list(YOUNG_AGES.values()), ids=list(YOUNG_AGES))
+    def test_F6_a_younger_folder_is_not_touched(self, standins, kit, tmp_path, blender_free_env, age):
+        temp = blender_free_env.temp
+        leftovers = kit.Leftovers(temp)
+        kept = leftovers.young("maybe_still_running", age)
+        standin = standins("ok", watch=temp)
+        finish(kit.tetra_mesh(), tmp_path / "out", opts(standin))
+        assert kit.intact(kept), "a folder younger than the limit may belong to a job that is still running"
+        leftovers.check_at_job_start(standin.jobs()[0])
+        leftovers.check_after_a_job()
+
+    def test_F6_only_old_folders_named_with_the_prefix_directly_in_the_temporary_directory_are_removed(
+        self, standins, kit, tmp_path, blender_free_env
+    ):
+        temp = blender_free_env.temp
+        leftovers = kit.Leftovers(temp)
+        # old leftovers of the module, under every kind of name that starts with the prefix
+        for tag in ("a1b2c3d4", "", "x", "with space [x] (1)", "dots.in.the.name", "übrig_剣", "UPPER", "z" * 60):
+            leftovers.old(tag, 30.0)
+        # young folders of the module
+        leftovers.young("still_running")
+        leftovers.young("an_hour_old", 1.0)
+        # old folders with other names - the prefix cut short, changed, or not at the START
+        for name in (TEMP_PREFIX[:-1], TEMP_PREFIX[:-1] + "-tail", "sketch2piece", "sketch2piece_other_tool_7",
+                     "x" + TEMP_PREFIX + "1", "old_" + TEMP_PREFIX, "blender_", "pytest-of-somebody", "Photos 2019"):
+            leftovers.add(name, 30.0)
+        # old FILES, one of them named with the prefix
+        leftovers.add(TEMP_PREFIX + "a_file", 30.0, kind="file")
+        leftovers.add(TEMP_PREFIX + "notes.txt", 30.0, kind="file")
+        leftovers.add("report.txt", 30.0, kind="file")
+        # an old folder named with the prefix that is NOT directly in the temporary directory
+        leftovers.add("someone_elses/" + TEMP_PREFIX + "deeper", 30.0)
+        kit.set_age(temp / "someone_elses", 30.0, deep=False)
+        # ... and one inside a young folder of the module's own
+        leftovers.add(TEMP_PREFIX + "running_job/" + TEMP_PREFIX + "inner", 30.0)
+
+        standin = standins("ok", watch=temp)
+        out_dir, options = tmp_path / "out", opts(standin)
+        result = finish(kit.textured_mesh(), out_dir, options)
+
+        kit.check_result(result, standin.path, out_dir, options)
+        assert len(leftovers.names(goes=True)) == 8
+        leftovers.check_at_job_start(standin.jobs()[0])
+        leftovers.check_after_a_job()
+
+    @pytest.mark.parametrize("mode", ["exit3", "no_output", "empty_output"])
+    def test_F6_leftovers_are_removed_even_when_the_run_then_fails(
+        self, standins, kit, tmp_path, blender_free_env, mode
+    ):
+        temp = blender_free_env.temp
+        leftovers = kit.Leftovers(temp)
+        leftovers.old("killed_job_1")
+        leftovers.old("killed_job_2", 300.0)
+        leftovers.young("still_running")
+        leftovers.add("unrelated", 30.0)
+        standin = standins(mode, watch=temp)
+        with pytest.raises(BlenderRunError):
+            finish(kit.tetra_mesh(), tmp_path / "out", opts(standin))
+        leftovers.check_at_job_start(standin.jobs()[0])
+        leftovers.check_after_a_job()
+
+    def test_F6_leftovers_are_removed_even_when_the_program_then_cannot_be_started(
+        self, kit, tmp_path, blender_free_env
+    ):
+        """The call was about to start Blender - that the start then fails
+        changes nothing about what was cleared away first."""
+        leftovers = kit.Leftovers(blender_free_env.temp)
+        leftovers.old("killed_job_1")
+        leftovers.young("still_running")
+        leftovers.add("unrelated", 30.0)
+        with pytest.raises(BlenderRunError):
+            finish(kit.tetra_mesh(), tmp_path / "out", BlenderOptions(blender_path=unstartable(tmp_path), timeout_s=30.0))
+        leftovers.check_after_a_job()
+
+    @pytest.mark.parametrize("program", ["ok", "version_fail", "cannot be started"])
+    def test_F6_a_call_that_starts_no_job_removes_nothing(self, standins, kit, tmp_path, blender_free_env, program):
+        """F3: nothing is asked for, so Blender is not started for a job -
+        and such a call removes nothing, however old."""
+        leftovers = kit.Leftovers(blender_free_env.temp)
+        leftovers.old("killed_job_1")
+        leftovers.old("killed_job_2", 24.0 * 400)
+        leftovers.young("still_running")
+        leftovers.add("unrelated", 30.0)
+        leftovers.add(TEMP_PREFIX + "a_file", 30.0, kind="file")
+        path = unstartable(tmp_path) if program == "cannot be started" else standins(program).path
+        options = BlenderOptions(blender_path=path, save_blend=False, render=False, timeout_s=30.0)
+        result = finish(kit.textured_mesh(), tmp_path / "out", options)
+        assert result.files == {}
+        leftovers.check_nothing_removed()
+
+    @pytest.mark.parametrize("refused", ["not a mesh", "out_dir is a file", "out_dir is empty", "not options",
+                                         "blender not found"])
+    def test_F6_a_refused_call_removes_nothing(self, standins, kit, tmp_path, blender_free_env, monkeypatch, refused):
+        """A call that is refused - wrong input, or no Blender to be found -
+        does not start Blender, and "a call that does not start Blender
+        removes nothing"."""
+        leftovers = kit.Leftovers(blender_free_env.temp)
+        leftovers.old("killed_job_1")
+        leftovers.old("killed_job_2", 24.0 * 400)
+        leftovers.young("still_running")
+        leftovers.add("unrelated", 30.0)
+        standin = standins("ok")
+        monkeypatch.setenv(BLENDER_ENV_VAR, str(standin.path))
+        mesh, out_dir, options, expected = kit.tetra_mesh(), tmp_path / "out", opts(standin), BlenderInputError
+        if refused == "not a mesh":
+            mesh = {"vertices": [[0, 0, 0]]}
+        elif refused == "out_dir is a file":
+            out_dir = tmp_path / "taken"
+            out_dir.write_text("I am a file")
+        elif refused == "out_dir is empty":
+            out_dir = ""
+        elif refused == "not options":
+            options = {"basename": "piece"}
+        else:
+            options, expected = BlenderOptions(blender_path=tmp_path / "missing" / "blender.exe"), BlenderNotFoundError
+        with pytest.raises(expected):
+            finish(mesh, out_dir, options)
+        assert standin.jobs() == []
+        leftovers.check_nothing_removed()
+
+    def test_F6_looking_for_blender_removes_nothing(self, standins, kit, blender_free_env, monkeypatch):
+        leftovers = kit.Leftovers(blender_free_env.temp)
+        leftovers.old("killed_job_1")
+        leftovers.young("still_running")
+        standin = standins("ok")
+        assert kit.same_path(find_blender(standin.path), standin.path)
+        monkeypatch.setenv(BLENDER_ENV_VAR, str(standin.path))
+        assert kit.same_path(find_blender(), standin.path)
+        assert find_blender(blender_free_env.temp / "nothing") is None
+        leftovers.check_nothing_removed()
+
+    def test_F6_a_folder_is_cleared_once_it_has_become_old(self, standins, kit, tmp_path, blender_free_env):
+        temp = blender_free_env.temp
+        standin = standins("ok", watch=temp)
+        folder = kit.plant(temp, TEMP_PREFIX + "killed_a_moment_ago")
+        finish(kit.tetra_mesh(), tmp_path / "out 1", opts(standin))
+        assert kit.intact(folder), "a folder made a moment ago must be left alone"
+        kit.set_age(folder, STALE - FIVE_MINUTES)
+        finish(kit.tetra_mesh(), tmp_path / "out 2", opts(standin))
+        assert kit.intact(folder), "a folder not yet over the limit must be left alone"
+        kit.set_age(folder, STALE + FIVE_MINUTES)
+        finish(kit.tetra_mesh(), tmp_path / "out 3", opts(standin))
+        assert not folder.exists(), "a folder over the limit is a leftover and must be removed"
+        assert kit.temp_listing(temp) == []
+        assert [folder.name in call["watched"] for call in standin.jobs()] == [True, True, False]
+
+    def test_F6_a_leftover_that_cannot_be_removed_is_no_error_and_no_word_in_the_result(
+        self, standins, kit, tmp_path, blender_free_env
+    ):
+        """One old leftover is held fast (on Windows: a file in it is kept
+        open by somebody).  The call still succeeds, says nothing about it,
+        leaves it where it is - and still clears the other leftovers."""
+        if not WINDOWS and os.geteuid() == 0:
+            pytest.skip("the administrator can remove anything")
+        temp = blender_free_env.temp
+        standin = standins("ok", watch=temp)
+        options = opts(standin)
+        control = finish(kit.tetra_mesh(), tmp_path / "control", options)
+        standin.clear()
+
+        leftovers = kit.Leftovers(temp)
+        for tag in ("a_first", "b_second", "y_last_but_one", "z_last"):
+            leftovers.old(tag)
+        leftovers.young("still_running")
+        leftovers.add("unrelated", 30.0)
+        stuck = kit.plant(temp, TEMP_PREFIX + "m_stuck", STALE + 1.0)
+        held_file = stuck / "more" / "texture.png"
+        out_dir = tmp_path / "out"
+        if WINDOWS:
+            holder = open(held_file, "rb")  # an open file cannot be deleted on Windows
+        else:
+            os.chmod(stuck / "more", 0o500)  # nothing can be deleted out of a read-only folder
+        try:
+            result = finish(kit.tetra_mesh(), out_dir, options)  # must not raise
+            call = standin.jobs()[0]
+            if WINDOWS:
+                assert stuck.is_dir() and held_file.is_file(), "what cannot be removed is left where it is"
+                assert held_file.read_bytes() == holder.read()
+        finally:
+            if WINDOWS:
+                holder.close()
+            else:
+                os.chmod(stuck / "more", 0o700)
+
+        # no error, and a result like any other
+        kit.check_result(result, standin.path, out_dir, options)
+        assert result.version == control.version
+        assert sorted(result.log_tail.splitlines()) == sorted(control.log_tail.splitlines()), (
+            "the leftover that could not be removed must not add a word to the result"
+        )
+        assert stuck.name not in result.log_tail and "m_stuck" not in repr(result)
+        # the other leftovers were cleared all the same, before Blender was started
+        for name in leftovers.names(goes=True):
+            assert name not in call["watched"], f"{name!r} was not removed (one leftover could not be - the others can)"
+            assert not (temp / name).exists()
+        for item in leftovers.items:
+            if not item.goes:
+                assert kit.intact(item.path, item.kind)
+        expected = set(leftovers.names(goes=False)) | ({stuck.name} if WINDOWS or stuck.exists() else set())
+        assert set(kit.temp_listing(temp)) == expected
+
+    def test_F6_full_circle_a_job_killed_outright_leaves_a_folder_that_a_later_call_clears(
+        self, standins, kit, tmp_path, blender_free_env
+    ):
+        """The story the rule is there for.  A job runs in another Python
+        process; that process is killed outright, so it cannot tidy up.  What
+        it leaves in the temporary directory must be something a later call
+        recognises - a folder named with TEMP_PREFIX, directly in the
+        temporary directory -, a later call leaves it alone while it is young
+        and removes it once it is old."""
+        temp = blender_free_env.temp
+        hanging = standins("sleep", sleep_s=180.0, watch=temp)
+        log = tmp_path / "other_process.txt"
+        other = kit.start_finish_elsewhere(hanging.path, tmp_path / "out killed", log, timeout_s=900.0)
+        try:
+            kit.wait_until(lambda: hanging.sleeping() or other.poll() is not None, seconds=150.0)
+            assert hanging.sleeping() and other.poll() is None, (
+                "the job in the other process did not get going:\n" + log.read_text(encoding="utf-8", errors="replace")[-3000:]
+            )
+            call = hanging.jobs()[0]
+            own = kit.top_folder_in_temp(call["script_path"], temp)
+            during = kit.temp_listing(temp)
+            other.kill()  # outright: no chance to tidy up
+            other.wait(timeout=30)
+        finally:
+            if other.poll() is None:
+                other.kill()
+                other.wait(timeout=30)
+            hanging.stop()  # the pretend Blender is asked to leave ...
+            assert hanging.gone(30.0), "the pretend Blender is still running"  # ... and has left
+
+        assert own is not None and own.startswith(TEMP_PREFIX), (
+            f"the running job kept its files in {call['script_path']!r} - not in a folder of the temporary "
+            f"directory named with {TEMP_PREFIX!r}, so nothing could ever find it again"
+        )
+        assert own in during
+        left = kit.temp_listing(temp)
+        for name in left:
+            assert (temp / name).is_dir() and name.startswith(TEMP_PREFIX), (
+                f"the killed job left {name!r} in the temporary directory - something rule F6 never clears"
+            )
+        if not left:
+            return  # (a module that manages to leave nothing even then has nothing to clear)
+
+        standin = standins("ok", watch=temp)
+        files_before = sorted(str(p.relative_to(temp)) for p in temp.rglob("*"))
+        finish(kit.tetra_mesh(), tmp_path / "out later 1", opts(standin))
+        assert sorted(str(p.relative_to(temp)) for p in temp.rglob("*")) == files_before, (
+            "a leftover only moments old was touched - it could be a job that is still running"
+        )
+        for name in left:
+            kit.set_age(temp / name, STALE + 0.25)
+        finish(kit.tetra_mesh(), tmp_path / "out later 2", opts(standin))
+        assert kit.temp_listing(temp) == [], "the killed job's leftover was not removed once it was old"
+        assert all(name not in standin.jobs()[1]["watched"] for name in left)

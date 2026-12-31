@@ -28,6 +28,8 @@ from contracts.blender import (
     BLEND_KEY,
     BLENDER_ENV_VAR,
     RENDER_KEY,
+    STALE_TEMP_HOURS,
+    TEMP_PREFIX,
     BlenderError,
     BlenderInputError,
     BlenderNotFoundError,
@@ -39,6 +41,7 @@ from contracts.mesh import Mesh
 
 from ._locate import find_blender
 from ._runner import RunOutcome, run_program
+from ._tidy import remove_leftovers
 
 __all__ = ["finish"]
 
@@ -51,7 +54,6 @@ _SCRIPT_NAME = "sketch2piece_blender_job.py"
 _MESH_NAME = "mesh.npz"
 _TEXTURE_NAME = "texture.png"
 _JOB_NAME = "job.json"
-_TEMP_PREFIX = "sketch2piece_blender_"
 _PNG_CHUNK = 64 * 1024
 """The PNG's picture data is written in pieces of this many bytes."""
 
@@ -93,6 +95,15 @@ def finish(
           ``//<basename>_texture.png``, so that the ``.blend`` does not carry
           the temporary folder's path.  Without a texture ``"texture"`` is
           null and the colours per point are used instead.
+        * Before Blender is started, leftovers of killed jobs are cleared
+          away: folders directly inside the system's temporary directory
+          whose names start with ``TEMP_PREFIX`` and that were last changed
+          more than ``STALE_TEMP_HOURS`` hours ago (no job may run that
+          long).  Nothing else there is touched - no younger folder, no other
+          name, no file, no link - and a leftover that cannot be removed is
+          left without an error and without a word in the result.  A call
+          that fails on its inputs, finds no Blender, or asks for nothing
+          removes nothing.
         * Files from an earlier run with the same names are removed before
           Blender starts, so an old file is never mistaken for a new one.
           Nothing else in the folder is touched.
@@ -149,13 +160,19 @@ def _finish(mesh: object, out_dir: object, options: object) -> BlenderResult:
     program = _locate_blender(opts)
     _make_folder(folder)
 
-    version, version_output = _read_version(program, min(_VERSION_TIMEOUT_S, opts.timeout_s))
-
     targets: dict[str, str] = {}
     if opts.save_blend:
         targets[BLEND_KEY] = os.path.join(folder, opts.basename + ".blend")
     if opts.render:
         targets[RENDER_KEY] = os.path.join(folder, opts.basename + "_render.png")
+
+    if targets:
+        # Blender is about to be started for a job: first clear away what
+        # killed jobs left behind (rule F6).  Not done when nothing was asked
+        # for, nor when the call fails before this point.
+        _remove_old_leftovers()
+
+    version, version_output = _read_version(program, min(_VERSION_TIMEOUT_S, opts.timeout_s))
 
     if not targets:
         return BlenderResult(
@@ -273,6 +290,20 @@ def _make_folder(folder: str) -> None:
         raise BlenderInputError(f"The output folder '{folder}' could not be created ({error}).") from None
     if not os.path.isdir(folder):
         raise BlenderInputError(f"The output folder '{folder}' could not be created.")
+
+
+def _remove_old_leftovers() -> None:
+    """Rule F6: remove this module's private folders that a killed job left in
+    the system's temporary directory more than STALE_TEMP_HOURS hours ago.
+
+    No job may run that long, so such a folder belongs to nobody.  Never
+    raises and never says anything: a leftover that cannot be removed simply
+    stays for a later call to try again.
+    """
+    try:
+        remove_leftovers(tempfile.gettempdir(), TEMP_PREFIX, float(STALE_TEMP_HOURS) * 3600.0)
+    except Exception:
+        pass
 
 
 def _read_version(program: str, timeout_s: float) -> tuple[str | None, str]:
@@ -424,7 +455,7 @@ def _write_job(workdir: str, mesh: Mesh, targets: dict[str, str], opts: BlenderO
 def _run_job(program: str, mesh: Mesh, targets: dict[str, str], opts: BlenderOptions) -> RunOutcome:
     """Prepare the private folder, run Blender, remove the folder."""
     try:
-        workdir = os.path.abspath(tempfile.mkdtemp(prefix=_TEMP_PREFIX))
+        workdir = os.path.abspath(tempfile.mkdtemp(prefix=TEMP_PREFIX))
     except (OSError, ValueError) as error:
         raise BlenderRunError(f"Blender could not be started: no temporary folder could be made ({error}).") from None
     try:

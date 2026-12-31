@@ -27,18 +27,31 @@ Its behaviour is switchable per generated stand-in (``mode``):
     chatty              print 10 000 lines, then behave like ``ok``
     version_fail        ``--version`` exits 1 with no version; jobs work
 
+THE TEMPORARY DIRECTORY IS PRIVATE.  The module keeps its working files in
+"the system's temporary directory" and (rule F6) clears old leftovers of its
+own out of it.  No test may count or delete anything in the user's real
+temporary folder, and tests running side by side must not disturb each other:
+so every test of this folder runs with the temporary directory pointed at an
+empty folder of its own (``blender_free_env.temp``; the variables TMPDIR, TEMP
+and TMP and Python's ``tempfile.tempdir``), and so does everything the test
+starts - the pretend Blender included.
+
 Test files cannot import each other (pytest runs with
 ``--import-mode=importlib``), so everything shared is handed out as fixtures.
 """
 
 from __future__ import annotations
 
+import contextlib
 import io
 import itertools
 import json
 import os
 import stat
+import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -46,7 +59,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from contracts.blender import BLEND_KEY, BLENDER_ENV_VAR, RENDER_KEY, BlenderResult
+import contracts
+from contracts.blender import BLEND_KEY, BLENDER_ENV_VAR, RENDER_KEY, STALE_TEMP_HOURS, TEMP_PREFIX, BlenderResult
 from contracts.mesh import Mesh
 
 DEFAULT_VERSION_TEXT = (
@@ -75,6 +89,8 @@ MARKER = @MARKER@
 HEAD_MARKER = @HEAD_MARKER@
 SLEEP_S = @SLEEP_S@
 PNG = @PNG@
+WATCH = @WATCH@
+STOP = LOG + ".stop"
 
 
 def say(text):
@@ -84,29 +100,41 @@ def say(text):
 
 def record(entry):
     entry["pid"] = os.getpid()
+    entry["ppid"] = os.getppid()
     with open(LOG, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry) + "\n")
 
 
 def wait(seconds):
-    """Sleep.  On Windows the launcher is a separate cmd.exe process: when
-    that one is stopped, leave at once, so that stopping "the program" stops
-    all of the stand-in exactly as stopping blender.exe would.
-    Returns False when the launcher went away."""
-    if os.name != "nt":
-        time.sleep(seconds)
-        return True
-    import ctypes
+    """Hang for ``seconds``.  Returns False - "leave at once" - when
+    * the tests ask for it (a file ``STOP`` appears), or
+    * on Windows, the launcher went away.  The launcher is a separate cmd.exe
+      process: when that one is stopped, all of the stand-in stops, exactly as
+      stopping blender.exe would."""
+    end = time.time() + seconds
+    handle = None
+    if os.name == "nt":
+        import ctypes
 
-    kernel = ctypes.windll.kernel32
-    kernel.OpenProcess.restype = ctypes.c_void_p
-    kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-    kernel.WaitForSingleObject.restype = ctypes.c_uint32
-    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    handle = kernel.OpenProcess(0x00100000, 0, os.getppid())
-    if not handle:
-        return False
-    return kernel.WaitForSingleObject(handle, int(seconds * 1000)) != 0
+        kernel = ctypes.windll.kernel32
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        handle = kernel.OpenProcess(0x00100000, 0, os.getppid())
+        if not handle:
+            return False
+    while True:
+        left = end - time.time()
+        if left <= 0:
+            return True
+        if os.path.exists(STOP):
+            return False
+        step = min(0.1, left)
+        if handle is None:
+            time.sleep(step)
+        elif kernel.WaitForSingleObject(handle, int(step * 1000) + 1) == 0:
+            return False
 
 
 def write_outputs(job, empty=False, only=None):
@@ -140,6 +168,13 @@ def main(argv):
 
     entry["job_path"] = job_path
     entry["script_path"] = script_path
+    if WATCH is not None:
+        # what lies in the watched folder at the moment Blender is started
+        try:
+            entry["watched"] = sorted(os.listdir(WATCH))
+            entry["watched_folders"] = [n for n in entry["watched"] if os.path.isdir(os.path.join(WATCH, n))]
+        except OSError as exc:
+            entry["watch_error"] = repr(exc)
     entry["job_is_file"] = os.path.isfile(job_path)
     entry["script_is_file"] = os.path.isfile(script_path)
     stem = os.path.join(CAPTURE, "run_%d_%d" % (os.getpid(), time.time_ns() % 10**9))
@@ -196,6 +231,8 @@ def main(argv):
         return 3
     if MODE == "sleep":
         say(MARKER)
+        # the start signal: everything is printed, from here on the program just hangs
+        record({"kind": "sleeping", "at": time.time()})
         if not wait(SLEEP_S):
             os._exit(1)
         record({"kind": "overslept"})
@@ -274,9 +311,28 @@ class StandIn:
     def overslept(self) -> bool:
         return any(c["kind"] == "overslept" for c in self.calls())
 
+    def sleeping(self) -> list[dict]:
+        """The start signals of a hanging stand-in (mode ``sleep``): one entry,
+        with the time ``at`` it was written, once the program has printed all
+        it prints and has begun to hang."""
+        return [c for c in self.calls() if c["kind"] == "sleeping"]
+
     def clear(self) -> None:
         if self.log_path.exists():
             self.log_path.unlink()
+
+    def stop(self) -> None:
+        """Ask every hanging run of this stand-in to leave at once (they look
+        for this file ten times a second)."""
+        Path(str(self.log_path) + ".stop").write_text("stop\n", encoding="utf-8")
+
+    def gone(self, seconds: float = 15.0) -> bool:
+        """Wait until no run of this stand-in (and no launcher of one) is
+        running any more; True when that is so."""
+        def nothing_runs() -> bool:
+            return not any(pid_alive(c[key]) for c in self.jobs() for key in ("pid", "ppid") if key in c)
+
+        return bool(wait_until(nothing_runs, seconds))
 
 
 def write_standin(
@@ -287,6 +343,7 @@ def write_standin(
     sleep_s: float = 20.0,
     name: str = "blender",
     tag: str = "0",
+    watch: Path | None = None,
 ) -> StandIn:
     if mode not in MODES:
         raise ValueError(f"unknown stand-in mode {mode!r}")
@@ -306,6 +363,7 @@ def write_standin(
         ("HEAD_MARKER", head_marker),
         ("SLEEP_S", float(sleep_s)),
         ("PNG", _tiny_png()),
+        ("WATCH", None if watch is None else str(watch)),
     ):
         source = source.replace(f"@{key}@", repr(value))
     if os.name == "nt":
@@ -353,6 +411,256 @@ def pid_alive(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def wait_until(condition, seconds: float, step: float = 0.05):
+    """Call ``condition`` until it returns something true or the time is up;
+    returns its last answer."""
+    deadline = time.time() + seconds
+    answer = condition()
+    while not answer and time.time() < deadline:
+        time.sleep(step)
+        answer = condition()
+    return answer
+
+
+# --------------------------------------------------------------------------
+# the temporary directory (rules F2 and F6)
+# --------------------------------------------------------------------------
+TEMP_VARIABLES = ("TMPDIR", "TEMP", "TMP")
+
+
+def _point_temp_at(patch, folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in TEMP_VARIABLES:
+        patch.setenv(name, str(folder))
+    # Python remembers the temporary directory after first use; this is its
+    # documented switch for "use this one from now on".
+    patch.setattr(tempfile, "tempdir", str(folder))
+
+
+@contextlib.contextmanager
+def private_temp(folder: Path):
+    """Inside the ``with``: "the system's temporary directory" is ``folder``,
+    for this process and for every program it starts.  (For fixtures that
+    outlive one test; an ordinary test already has ``blender_free_env.temp``.)"""
+    with pytest.MonkeyPatch.context() as patch:
+        _point_temp_at(patch, Path(folder))
+        yield Path(folder)
+
+
+def set_age(path: Path, hours: float, deep: bool = True) -> None:
+    """Make a file or folder - and, unless ``deep`` is False, everything in
+    it - look last changed ``hours`` hours ago (negative = in the future)."""
+    stamp = time.time() - hours * 3600.0
+    path = Path(path)
+    if deep and path.is_dir():
+        for root, folders, files in os.walk(path, topdown=False):
+            for name in files + folders:
+                os.utime(os.path.join(root, name), (stamp, stamp))
+    os.utime(path, (stamp, stamp))
+
+
+LEFTOVER_FILES = {
+    "script.py": b"import bpy  # left behind by a job that was killed\n",
+    "job.json": b'{"mesh": "mesh.npz", "texture": "texture.png", "name": "piece"}',
+    "mesh.npz": b"PK\x03\x04 not really a mesh, only something to delete",
+    os.path.join("more", "texture.png"): b"\x89PNG\r\n\x1a\n not really a picture",
+}
+
+
+def plant(temp: Path, name: str, age_hours: float | None = None, *, kind: str = "folder") -> Path:
+    """Put something into the temporary directory: a ``folder`` that looks like
+    what a killed job leaves behind (script, job, mesh, a sub-folder with a
+    picture), or a plain ``file``.  ``age_hours`` says how long ago it was
+    last changed; None = just now."""
+    path = Path(temp) / name
+    if kind == "file":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"a file, not a folder\n")
+    else:
+        for relative, content in LEFTOVER_FILES.items():
+            target = path / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+    if age_hours is not None:
+        set_age(path, age_hours)
+    return path
+
+
+def intact(path: Path, kind: str = "folder") -> bool:
+    """True when something planted with ``plant`` is still there, whole."""
+    path = Path(path)
+    if kind == "file":
+        return path.is_file() and path.read_bytes() == b"a file, not a folder\n"
+    return path.is_dir() and all(
+        (path / relative).is_file() and (path / relative).read_bytes() == content
+        for relative, content in LEFTOVER_FILES.items()
+    )
+
+
+def temp_listing(temp: Path) -> list[str]:
+    """The names lying directly in the temporary directory."""
+    return sorted(entry.name for entry in Path(temp).iterdir())
+
+
+def stamp_of(path: Path) -> int:
+    """When something was last changed (to compare before and after)."""
+    return os.stat(path).st_mtime_ns
+
+
+def top_folder_in_temp(path, temp: Path) -> str | None:
+    """The name of the folder directly inside ``temp`` under which ``path``
+    lies; None when ``path`` is not inside a folder of ``temp``."""
+    inside = os.path.normcase(os.path.realpath(os.fspath(path)))
+    root = os.path.normcase(os.path.realpath(os.fspath(temp)))
+    try:
+        relative = os.path.relpath(inside, root)
+    except ValueError:  # another drive
+        return None
+    parts = Path(relative).parts
+    if len(parts) < 2 or parts[0] == os.pardir:
+        return None
+    return parts[0]
+
+
+class Leftovers:
+    """What a test puts into the temporary directory before a call, together
+    with what rule F6 says must become of each thing: an old leftover of the
+    module GOES, everything else stays exactly as it was."""
+
+    def __init__(self, temp: Path):
+        self.temp = Path(temp)
+        self.items: list[SimpleNamespace] = []
+
+    def add(self, name: str, age_hours: float | None = None, *, kind: str = "folder", goes: bool = False) -> Path:
+        """Plant ``name`` (may be ``folder/name`` for something one level
+        down).  ``goes`` = the rule says the next job run removes it."""
+        path = plant(self.temp, name, age_hours, kind=kind)
+        self.items.append(SimpleNamespace(
+            name=name, top=Path(name).parts[0], path=path, kind=kind, goes=goes, stamp=stamp_of(path),
+        ))
+        return path
+
+    def old(self, tag: str, age_hours: float = STALE_TEMP_HOURS + 1.0) -> Path:
+        """An old leftover of the module: a folder named with the prefix,
+        directly in the temporary directory, last changed long enough ago."""
+        return self.add(TEMP_PREFIX + tag, age_hours, goes=True)
+
+    def young(self, tag: str, age_hours: float | None = None) -> Path:
+        """A folder of the module's that may belong to a job still running."""
+        return self.add(TEMP_PREFIX + tag, age_hours)
+
+    def by_the_rule(self, name: str, age_hours: float | None, kind: str = "folder") -> Path:
+        """Plant something and let the rule's own wording say whether it goes:
+        a FOLDER, DIRECTLY in the temporary directory, whose name STARTS WITH
+        the prefix, last changed MORE THAN the limit ago."""
+        goes = (
+            kind == "folder"
+            and len(Path(name).parts) == 1
+            and name.startswith(TEMP_PREFIX)
+            and age_hours is not None
+            and age_hours > STALE_TEMP_HOURS
+        )
+        return self.add(name, age_hours, kind=kind, goes=goes)
+
+    def names(self, *, goes: bool) -> list[str]:
+        return sorted({item.top for item in self.items if item.goes is goes})
+
+    def forget_the_removed(self) -> None:
+        """After a job run was checked: the old leftovers are gone for good."""
+        self.items = [item for item in self.items if not item.goes]
+
+    def check_after_a_job(self) -> None:
+        """After a call that started Blender for a job: the old leftovers are
+        gone, everything else is untouched, and the call left nothing of its
+        own behind."""
+        self._check(removed=True)
+
+    def check_nothing_removed(self) -> None:
+        """After a call that did not start Blender for a job: everything is
+        still there, untouched."""
+        self._check(removed=False)
+
+    def _check(self, removed: bool) -> None:
+        for item in self.items:
+            if item.goes and removed:
+                assert not os.path.lexists(item.path), f"the old leftover {item.name!r} was not removed"
+                continue
+            assert intact(item.path, item.kind), f"{item.name!r} was removed or changed - it must not be touched"
+            assert stamp_of(item.path) == item.stamp, (
+                f"{item.name!r} was touched: its time of last change is different now"
+            )
+        expected = sorted({item.top for item in self.items if not (item.goes and removed)})
+        found = temp_listing(self.temp)
+        assert found == expected, (
+            f"the temporary directory should now hold {expected}, it holds {found}"
+        )
+
+    def check_at_job_start(self, call: dict) -> None:
+        """What the pretend Blender found in the temporary directory at the
+        moment it was started for the job (it must have been told to look:
+        ``write_standin(..., watch=temp)``): the old leftovers are ALREADY
+        gone - they are removed first -, everything else is there, and any
+        other folder is one of the module's own, named with the prefix."""
+        assert "watch_error" not in call, call.get("watch_error")
+        assert "watched" in call, "this stand-in was not told to watch the temporary directory"
+        seen = set(call["watched"])
+        planted = {item.top for item in self.items}
+        for name in self.names(goes=True):
+            assert name not in seen, (
+                f"the old leftover {name!r} was still there when Blender was started - leftovers are removed FIRST"
+            )
+        for name in self.names(goes=False):
+            assert name in seen, f"{name!r} was missing when Blender was started"
+        for name in set(call["watched_folders"]) - planted:
+            assert name.startswith(TEMP_PREFIX), (
+                f"during the run the temporary directory held a folder {name!r} whose name does not start "
+                f"with {TEMP_PREFIX!r}"
+            )
+        own = top_folder_in_temp(call["script_path"], self.temp)
+        assert own is not None, (
+            f"the job's script {call['script_path']!r} does not lie in a folder of the temporary directory"
+        )
+        assert own.startswith(TEMP_PREFIX) and own not in planted, (
+            f"the job's own temporary folder is {own!r}: its name must start with {TEMP_PREFIX!r} "
+            "(and it must be a new folder)"
+        )
+
+
+_FINISH_ELSEWHERE = """
+import sys
+from contracts.blender import BlenderOptions
+from contracts.mesh import Mesh
+from sketch2piece.blender import finish
+
+mesh = Mesh(
+    vertices=[[0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 10]],
+    faces=[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+    colors=[[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]],
+)
+finish(mesh, sys.argv[2], BlenderOptions(blender_path=sys.argv[1], timeout_s=float(sys.argv[3])))
+"""
+
+
+def start_finish_elsewhere(program: Path, out_dir: Path, log: Path, timeout_s: float = 600.0) -> subprocess.Popen:
+    """Start ``finish`` in ANOTHER Python process (so that it can be killed
+    outright).  The process is the real interpreter, not the virtual
+    environment's redirector - killing the redirector would leave the
+    interpreter running.  It inherits this process's environment, so it uses
+    the same private temporary directory.  Its output goes to ``log``."""
+    python = getattr(sys, "_base_executable", None) or sys.executable
+    env = dict(os.environ)
+    # everything this process can import, the other one can import too
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(Path(contracts.__file__).resolve().parent.parent)] + [entry for entry in sys.path if entry]
+    )
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    with open(log, "wb") as handle:
+        return subprocess.Popen(
+            [python, "-B", "-c", _FINISH_ELSEWHERE, str(program), str(out_dir), str(timeout_s)],
+            stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT, env=env,
+        )
 
 
 def tetra_mesh() -> Mesh:
@@ -548,7 +856,11 @@ def blender_free_env(monkeypatch, tmp_path_factory):
     """Every test starts on a computer "without Blender": the environment
     variable is unset and the search path and the usual install folders point
     at empty temporary folders.  Tests that want something to be found put it
-    into the folders returned here."""
+    into the folders returned here.
+
+    ``temp`` is the test's own, empty "system temporary directory" (see the
+    top of this file): whatever the module keeps or clears away there, it
+    never touches the user's real temporary folder."""
     root = tmp_path_factory.mktemp("no_blender_here")
     folders = SimpleNamespace(
         path_dir=root / "on_path",
@@ -557,9 +869,11 @@ def blender_free_env(monkeypatch, tmp_path_factory):
         local_app_data=root / "LocalAppData",
         home=root / "home",
         cwd=root / "current_folder",
+        temp=root / "temp",
     )
     for folder in vars(folders).values():
         folder.mkdir()
+    _point_temp_at(monkeypatch, folders.temp)
     # Anything a faulty module writes "here" lands in a temporary folder.
     monkeypatch.chdir(folders.cwd)
     monkeypatch.delenv(BLENDER_ENV_VAR, raising=False)
@@ -608,4 +922,16 @@ def kit():
         check_temp_files_gone=check_temp_files_gone,
         default_version_text=DEFAULT_VERSION_TEXT,
         modes=MODES,
+        wait_until=wait_until,
+        private_temp=private_temp,
+        set_age=set_age,
+        plant=plant,
+        intact=intact,
+        temp_listing=temp_listing,
+        Leftovers=Leftovers,
+        stamp_of=stamp_of,
+        top_folder_in_temp=top_folder_in_temp,
+        start_finish_elsewhere=start_finish_elsewhere,
+        temp_prefix=TEMP_PREFIX,
+        stale_hours=float(STALE_TEMP_HOURS),
     )

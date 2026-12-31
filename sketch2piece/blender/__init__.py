@@ -12,6 +12,7 @@ Nothing here downloads or installs anything, and no window is opened.
 Internals (private - other modules use only the two functions above):
     _locate.py       where to look for Blender
     _bridge.py       checking inputs, preparing the job, judging the outcome
+    _tidy.py         removing temporary folders that killed jobs left behind
     _runner.py       starting a program with a time limit and stopping it
     _winjob.py       Windows-only helper for stopping a whole program family
     _blender_job.py  the script that Blender itself runs (never imported here)

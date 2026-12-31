@@ -769,11 +769,15 @@ class SketchAnalyzer(Protocol):
             one lies on top.  Where an upper picture has drawing it covers
             what is below.  An ``erase`` extra instead removes whatever lies
             below it wherever it has drawing (that spot becomes paper) and
-            shows nothing itself.  The stack is then analysed as ONE drawing.
+            shows nothing itself.  The stack is then analysed as ONE drawing -
+            its regions, colours and kinds - but what is drawing and what is
+            paper has been settled picture by picture and is not judged again
+            (rule A9).
 
         Output - a SketchAnalysis that keeps G3-G13 (reading "the drawing" as
         the whole stack; for G12 the reduction k is counted in the base
-        picture's pixels), G1 and G2 in the form rule A8 gives them, and also:
+        picture's pixels; G13 within each picture only, see A9), G1 and G2 in
+        the form rule A8 gives them, and also:
             A1  NO EXTRAS, NO DIFFERENCE.  With ``extras`` empty the result is
                 that of ``analyze(base, options)`` - the same label map,
                 regions, colours, picture and warnings - with the two
@@ -827,6 +831,23 @@ class SketchAnalyzer(Protocol):
                 lies on the outermost row or column of the raster.  (G2's
                 "fills the raster" speaks of a single drawing; for a stack
                 this rule takes its place.)
+            A9  PAPER BETWEEN PICTURES STAYS PAPER.  A spot of the stack is
+                drawing only where one of the pictures, read on its own, has
+                drawing (its strokes and fills, and the paper that picture
+                itself encloses - G13 included) and no rubber has removed it.
+                Paper that only the pictures TOGETHER surround or nearly
+                surround - the gap between a piece and the sword held beside
+                it, the space between two items - is never enclosed and never
+                becomes part of the model, however narrow its way out.  So:
+                  * every region lies inside what its own picture drew:
+                    ``layer_boxes[k]`` contains every pixel of every region
+                    with ``layer`` k, and it is the box of that picture's own
+                    drawing, not of paper next to it;
+                  * the number of drawn pixels of the stack is never more
+                    than the sum of what each picture draws on its own there
+                    (it is less only through covering and rubbing out);
+                  * the warning about an opening treated as closed appears
+                    only when one of the pictures on its own gives it.
 
         Errors
             SketchInputError  everything ``analyze`` refuses, for ``base`` and

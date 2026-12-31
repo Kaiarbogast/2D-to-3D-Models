@@ -847,7 +847,9 @@ class SketchAnalyzer(Protocol):
                     than the sum of what each picture draws on its own there
                     (it is less only through covering and rubbing out);
                   * the warning about an opening treated as closed appears
-                    only when one of the pictures on its own gives it.
+                    only when one of the pictures on its own gives it, and no
+                    warning sentence is repeated: a stack whose pictures give
+                    the same warning carries it once.
                 A rubber is read like any other picture: it rubs wherever its
                 picture has drawing, and that includes the paper its own
                 outline encloses - on white paper and on a see-through sheet

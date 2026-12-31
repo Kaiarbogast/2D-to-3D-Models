@@ -1,0 +1,1029 @@
+"""Property-based tests for the ``interpret`` module (Hypothesis, black box).
+
+The central property of every public function: for ANY input it either returns
+a result that satisfies the contract's guarantees, or raises one of the
+documented typed errors - never anything else, and it never hangs.
+
+    build_prompt      any description, any region map       -> P1, P2, P4, P5
+    baseline_recipe   any description                        -> B6, B7, B8,
+                      and B1-B5 against an independent re-statement of the rules
+    parse_response    any text, any JSON value, damaged and
+                      wrapped replies, megabyte-sized noise  -> R1-R8
+    interpret         any backend behaviour, any server answer, any file
+
+All runs are derandomised (same examples every time) and keep no database.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import pytest
+from hypothesis import HealthCheck, assume, given, settings
+from hypothesis import strategies as st
+from PIL import Image
+from pydantic import ValidationError
+
+from contracts.interpret import (
+    BACK_SYNONYMS,
+    BASE_SYNONYMS,
+    BUILD_SYNONYMS,
+    DISC_BASE_PHRASES,
+    LAYER_SYNONYMS,
+    MAX_DESCRIPTION_CHARS,
+    MAX_PROMPT_CHARS,
+    MAX_RESPONSE_CHARS,
+    MODEL_UNAVAILABLE_PREFIX,
+    NO_BASE_PHRASES,
+    PAWN_WORDS,
+    ROUND_WORDS,
+    SQUARE_BASE_PHRASES,
+    STYLE_SYNONYMS,
+    THICKNESS_SYNONYMS,
+    THIN_WORDS,
+    TOKEN_WORDS,
+    InterpretInputError,
+    InterpretResult,
+    ModelConfig,
+    ModelUnavailableError,
+    PromptBundle,
+    RecipeSource,
+)
+from contracts.recipe import BackMode, BaseShape, Build, Layer, Part, Recipe, Style, Thickness, Tuning
+from contracts.sketch import MAX_REGIONS, SketchAnalysis
+from sketch2piece.interpret import baseline_recipe, build_prompt, interpret, parse_response
+
+COMMON = dict(deadline=None, database=None, derandomize=True, suppress_health_check=list(HealthCheck))
+MANY = settings(max_examples=150, **COMMON)
+SOME = settings(max_examples=60, **COMMON)
+FEW = settings(max_examples=25, **COMMON)
+
+FIELDS = ("subject", "style", "thickness", "base", "back", "parts")
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+# --------------------------------------------------------------------------
+# Strategies
+# --------------------------------------------------------------------------
+analysis_params = st.tuples(st.integers(0, 5000), st.integers(1, MAX_REGIONS))
+"""(seed, most regions) for ``kit.random_analysis``."""
+
+descriptions = st.one_of(
+    st.text(max_size=200),
+    st.text(min_size=1, max_size=30).map(lambda s: s * 100),  # up to 3000 characters
+    st.sampled_from(["", " ", "a pawn", "red wings, no base", "thin token on a square stand"]),
+)
+
+junk = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(),
+    st.floats(allow_nan=True),
+    st.binary(max_size=8),
+    st.lists(st.integers(), max_size=3),
+    st.dictionaries(st.text(max_size=4), st.integers(), max_size=2),
+    st.tuples(st.integers()),
+)
+"""Things that are neither text nor a region map nor a model."""
+
+json_scalars = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(-(10**6), 10**6),
+    st.floats(allow_nan=False, allow_infinity=False),
+    st.text(max_size=12),
+)
+json_values = st.recursive(
+    json_scalars,
+    lambda children: st.lists(children, max_size=4) | st.dictionaries(st.text(max_size=8), children, max_size=4),
+    max_leaves=20,
+)
+
+WORD_TABLES = {
+    "style": (STYLE_SYNONYMS, Style),
+    "thickness": (THICKNESS_SYNONYMS, Thickness),
+    "base": (BASE_SYNONYMS, BaseShape),
+    "back": (BACK_SYNONYMS, BackMode),
+    "build": (BUILD_SYNONYMS, Build),
+    "layer": (LAYER_SYNONYMS, Layer),
+}
+
+
+def known_words(field: str) -> dict:
+    """Every accepted word of a field -> the enum member it stands for."""
+    table, enum = WORD_TABLES[field]
+    words = {member.value: member for member in enum}
+    words.update(table)
+    return words
+
+
+ALL_WORDS = sorted({word for field in WORD_TABLES for word in known_words(field)})
+
+
+@st.composite
+def dressed(draw, word: str) -> str:
+    """The word in random letter case with blanks around it."""
+    letters = "".join(ch.upper() if draw(st.booleans()) else ch for ch in word)
+    if letters in ("None", "True", "False"):
+        letters = letters.lower()  # keep clear of the Python literals that R3 repairs
+    return draw(st.sampled_from(["", " ", "\t", "  "])) + letters + draw(st.sampled_from(["", " ", "\t ", "   "]))
+
+
+@st.composite
+def word_for(draw, field: str):
+    """(text as the model writes it, the member it must be read as)."""
+    words = known_words(field)
+    word = draw(st.sampled_from(sorted(words)))
+    return draw(dressed(word)), words[word]
+
+
+plain_names = st.lists(
+    st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=7), min_size=1, max_size=4
+).map(" ".join)
+"""Lower-case words with single blanks: cleaning leaves them untouched."""
+
+
+@st.composite
+def clean_replies(draw, region_ids: list[int]):
+    """A well-formed reply: (the JSON document, field -> expected recipe value)."""
+    document: dict = {}
+    expected: dict = {}
+
+    def key(name: str) -> str:
+        return draw(st.sampled_from([name, name.upper(), name.capitalize()]))
+
+    if draw(st.booleans()):
+        subject = draw(plain_names)
+        document[key("subject")] = subject
+        expected["subject"] = subject
+    for field in ("style", "thickness", "back"):
+        if draw(st.booleans()):
+            text, member = draw(word_for(field))
+            document[key(field)] = text
+            expected[field] = member
+    if draw(st.booleans()):
+        if draw(st.integers(0, 3)) == 0:
+            literal = draw(st.sampled_from([True, False, None]))
+            document[key("base")] = literal
+            expected["base"] = BaseShape.DISC if literal is True else BaseShape.NONE
+        else:
+            text, member = draw(word_for("base"))
+            document[key("base")] = text
+            expected["base"] = member
+    if draw(st.booleans()):
+        pool = draw(st.lists(st.sampled_from(region_ids), unique=True, max_size=min(len(region_ids), 8)))
+        items, parts = [], []
+        while pool:
+            take = draw(st.integers(1, len(pool)))
+            group, pool = sorted(pool[:take]), pool[take:]
+            build_text, build = draw(word_for("build"))
+            fields = {"regions": tuple(group), "build": build}
+            as_text = draw(st.booleans())
+            shown = [str(r) if as_text and draw(st.booleans()) else r for r in group]
+            if len(group) == 1 and draw(st.booleans()):
+                shown = shown[0]
+            item = {draw(st.sampled_from(["regions", "region"])): shown, "build": build_text}
+            if draw(st.booleans()):
+                name = draw(plain_names)
+                item["name"] = name
+                fields["name"] = name
+            if draw(st.booleans()):
+                text, member = draw(word_for("thickness"))
+                item["thickness"] = text
+                fields["thickness"] = member
+            if draw(st.booleans()):
+                text, member = draw(word_for("layer"))
+                item["layer"] = text
+                fields["layer"] = member
+            items.append(item)
+            parts.append(Part(**fields))
+        document[key("parts")] = items
+        expected["parts"] = tuple(parts)
+    return document, expected
+
+
+def dump(value, python: bool = False, trailing: bool = False) -> str:
+    """json.dumps with two optional sloppinesses the contract tolerates (R3):
+    Python-style True/False/None and a trailing comma in every list/object."""
+    if value is True:
+        return "True" if python else "true"
+    if value is False:
+        return "False" if python else "false"
+    if value is None:
+        return "None" if python else "null"
+    if isinstance(value, (list, tuple)):
+        inner = ", ".join(dump(v, python, trailing) for v in value)
+        return "[" + inner + ("," if trailing and value else "") + "]"
+    if isinstance(value, dict):
+        inner = ", ".join(f"{json.dumps(k)}: {dump(v, python, trailing)}" for k, v in value.items())
+        return "{" + inner + (", " if trailing and value else "") + "}"
+    return json.dumps(value)
+
+
+prose = st.sampled_from(
+    ["", "Sure!", "Here is the recipe:", "Hope this helps.", "The dragon is a figure, I think.\n", "Answer:\n\n", "OK"]
+)
+
+
+@st.composite
+def wrapped(draw, body: str) -> str:
+    """The reply the way chatty models send it: think block, prose, code fence."""
+    text = body
+    style = draw(st.sampled_from(["bare", "fence_json", "fence_plain"]))
+    if style == "fence_json":
+        text = f"```json\n{text}\n```"
+    elif style == "fence_plain":
+        text = f"```\n{text}\n```"
+    text = f"{draw(prose)}\n{text}\n{draw(prose)}"
+    if draw(st.booleans()):
+        tag = draw(st.sampled_from(["think", "THINK", "Think"]))
+        decoy = draw(st.sampled_from(["", "Let me see.", '{"style": "token", "base": "square", "parts": []}', "```json\n{}\n```"]))
+        text = f"<{tag}>{decoy}</{tag}>\n{text}"
+    return text
+
+
+def check_bundle(bundle, analysis: SketchAnalysis, include_image: bool) -> None:
+    assert isinstance(bundle, PromptBundle)
+    assert bundle.system and bundle.user
+    assert len(bundle.system) + len(bundle.user) <= MAX_PROMPT_CHARS, "P1"
+    assert isinstance(bundle.json_schema, dict) and bundle.json_schema["type"] == "object"
+    json.dumps(bundle.json_schema)
+    assert set(bundle.json_schema["properties"]) == set(FIELDS)
+    if include_image:
+        assert isinstance(bundle.image_png, bytes) and bundle.image_png[:8] == PNG_SIGNATURE, "P4"
+        image = Image.open(io.BytesIO(bundle.image_png))
+        image.load()
+        assert max(image.size) <= 512, "P4"
+    else:
+        assert bundle.image_png is None, "P4"
+
+
+# ==========================================================================
+# build_prompt
+# ==========================================================================
+@SOME
+@given(description=descriptions, params=analysis_params, include_image=st.booleans())
+def test_build_prompt_always_gives_a_valid_bundle(kit, description, params, include_image):
+    analysis = kit.random_analysis(*params)
+    bundle = build_prompt(description, analysis, include_image)
+    check_bundle(bundle, analysis, include_image)
+    for region in analysis.regions:  # P2: one line per region
+        lines = re.findall(rf"^{region.id}: .*$", bundle.user, flags=re.MULTILINE)
+        assert len(lines) >= 1, f"no line for region {region.id}"
+    assert bundle == build_prompt(description, analysis, include_image), "P5"
+
+
+word_characters = st.characters(categories=("Lu", "Ll", "Lo", "Nd", "Po", "Pd", "Sm", "Sc"))
+tidy_descriptions = st.lists(st.text(alphabet=word_characters, min_size=1, max_size=12), min_size=1, max_size=30).map(" ".join)
+"""Words separated by single blanks: nothing for the cleaning to change."""
+
+
+@SOME
+@given(description=tidy_descriptions, params=analysis_params)
+def test_P2_a_tidy_description_is_in_the_user_text_word_for_word(kit, description, params):
+    assume(len(description) <= MAX_DESCRIPTION_CHARS)
+    assume(not re.match(r"^\d+: ", description))  # would read like a region line
+    analysis = kit.random_analysis(*params)
+    bundle = build_prompt(description, analysis)
+    assert description in bundle.user
+    for region in analysis.regions:
+        lines = re.findall(rf"^{region.id}: .*$", bundle.user, flags=re.MULTILINE)
+        assert len(lines) == 1, f"region {region.id} has {len(lines)} lines"
+
+
+@SOME
+@given(words=st.lists(st.text(alphabet="abcdefghijklmnop", min_size=3, max_size=10), min_size=1, max_size=20), data=st.data())
+def test_P2_words_survive_any_mess_of_blanks_and_control_characters(kit, words, data):
+    glue = st.text(alphabet=" \t\n\r\x00\x0b\x1f", min_size=1, max_size=3)
+    description = data.draw(glue) + "".join(word + data.draw(glue) for word in words)
+    assume(len(description) <= MAX_DESCRIPTION_CHARS)
+    user = build_prompt(description, kit.dragon()).user
+    position = 0
+    for word in words:  # every word is there, in order
+        position = user.find(word, position)
+        assert position >= 0, f"{word!r} is missing or out of order"
+        position += len(word)
+    assert re.search(r" +".join(re.escape(word) for word in words), user), "words are no longer side by side"
+
+
+@SOME
+@given(
+    description=descriptions | junk,
+    use_real_analysis=st.booleans(),
+    other=junk | st.text(max_size=5),
+    include_image=st.booleans() | junk | st.text(max_size=3),
+    params=analysis_params,
+)
+def test_build_prompt_gives_a_bundle_or_an_input_error(kit, description, use_real_analysis, other, include_image, params):
+    analysis = kit.random_analysis(*params) if use_real_analysis else other
+    all_valid = isinstance(description, str) and use_real_analysis and isinstance(include_image, bool)
+    if all_valid:
+        check_bundle(build_prompt(description, analysis, include_image), analysis, include_image)
+    else:
+        with pytest.raises(InterpretInputError):
+            build_prompt(description, analysis, include_image)
+
+
+# ==========================================================================
+# baseline_recipe
+# ==========================================================================
+@MANY
+@given(description=descriptions, params=analysis_params)
+def test_baseline_always_gives_a_valid_recipe(kit, description, params):
+    analysis = kit.random_analysis(*params)
+    recipe = baseline_recipe(description, analysis)
+    kit.check_baseline(recipe, analysis)  # B7, B8
+    assert recipe == baseline_recipe(description, analysis), "B8"
+    assert (recipe.style, recipe.base, recipe.back) in {
+        (style, base, back)
+        for style, back in ((Style.PAWN, BackMode.MIRROR), (Style.TOKEN, BackMode.MIRROR), (Style.FIGURE, BackMode.PLAIN))
+        for base in BaseShape
+    }, "B1-B3: style and back always come as one of the three documented pairs"
+
+
+@SOME
+@given(description=tidy_descriptions, params=analysis_params)
+def test_B6_subject_is_the_start_of_a_tidy_description(kit, description, params):
+    assume(len(description) <= MAX_DESCRIPTION_CHARS)
+    recipe = baseline_recipe(description, kit.random_analysis(*params))
+    assert recipe.subject.rstrip() == description[:80].rstrip()
+
+
+def _appears(words, text: str) -> bool:
+    pattern = r"(?<![A-Za-z0-9_])(?:%s)s?(?![A-Za-z0-9_])" % "|".join(re.escape(w) for w in words)
+    return re.search(pattern, text, flags=re.IGNORECASE) is not None
+
+
+def _phrase_appears(phrases, text: str) -> bool:
+    for phrase in phrases:
+        pattern = r"(?<![A-Za-z0-9_])" + r"\s+".join(re.escape(w) for w in phrase.split()) + r"(?![A-Za-z0-9_])"
+        if re.search(pattern, text, flags=re.IGNORECASE):
+            return True
+    return False
+
+
+def rules_restated(text: str):
+    """B1-B5, written down a second time, independently of the module."""
+    if _appears(PAWN_WORDS, text):
+        style, thickness, base, back = Style.PAWN, Thickness.ROUND, BaseShape.NONE, BackMode.MIRROR
+    elif _appears(TOKEN_WORDS, text):
+        style, thickness, base, back = Style.TOKEN, Thickness.FLAT, BaseShape.NONE, BackMode.MIRROR
+    else:
+        style, thickness, base, back = Style.FIGURE, Thickness.NORMAL, BaseShape.DISC, BackMode.PLAIN
+    if _appears(ROUND_WORDS, text):
+        thickness = Thickness.ROUND
+    elif _appears(THIN_WORDS, text):
+        thickness = Thickness.THIN
+    if _phrase_appears(NO_BASE_PHRASES, text):
+        base = BaseShape.NONE
+    elif _phrase_appears(SQUARE_BASE_PHRASES, text):
+        base = BaseShape.SQUARE
+    elif _phrase_appears(DISC_BASE_PHRASES, text):
+        base = BaseShape.DISC
+    return style, thickness, base, back
+
+
+_SAFE = ["a", "the", "big", "happy", "dragon", "knight", "wizard", "cat", "with", "and", "for", "my", "hero", "sword", "hat"]
+_TRIGGERS = list(PAWN_WORDS + TOKEN_WORDS + ROUND_WORDS + THIN_WORDS)
+_PHRASES = list(NO_BASE_PHRASES + SQUARE_BASE_PHRASES + DISC_BASE_PHRASES)
+
+keyword_tokens = st.one_of(
+    st.sampled_from(_SAFE),
+    st.sampled_from(_SAFE),
+    st.builds(
+        lambda word, plural, case: getattr(word + ("s" if plural else ""), case)(),
+        st.sampled_from(_TRIGGERS),
+        st.booleans(),
+        st.sampled_from(["lower", "upper", "capitalize"]),
+    ),
+    st.builds(lambda phrase, case: getattr(phrase, case)(), st.sampled_from(_PHRASES), st.sampled_from(["lower", "upper", "title"])),
+)
+
+
+@MANY
+@given(tokens=st.lists(keyword_tokens, max_size=10))
+def test_B1_to_B5_agree_with_the_rules_restated(kit, tokens):
+    description = " ".join(tokens)
+    recipe = baseline_recipe(description, kit.dragon())
+    assert (recipe.style, recipe.thickness, recipe.base, recipe.back) == rules_restated(description), description
+
+
+@SOME
+@given(description=descriptions | junk, use_real_analysis=st.booleans(), other=junk | st.text(max_size=5), params=analysis_params)
+def test_baseline_gives_a_recipe_or_an_input_error(kit, description, use_real_analysis, other, params):
+    analysis = kit.random_analysis(*params) if use_real_analysis else other
+    if isinstance(description, str) and use_real_analysis:
+        kit.check_baseline(baseline_recipe(description, analysis), analysis)
+    else:
+        with pytest.raises(InterpretInputError):
+            baseline_recipe(description, analysis)
+
+
+# ==========================================================================
+# parse_response
+# ==========================================================================
+def parse_checked(kit, text: str, description: str, analysis: SketchAnalysis) -> InterpretResult:
+    result = parse_response(text, description, analysis)
+    kit.check_result(result, text[:MAX_RESPONSE_CHARS], baseline_recipe(description, analysis), analysis)
+    return result
+
+
+@MANY
+@given(text=st.text(max_size=400), description=descriptions, params=analysis_params)
+def test_R1_any_text_gives_a_valid_result(kit, text, description, params):
+    parse_checked(kit, text, description, kit.random_analysis(*params))
+
+
+reply_alphabet = st.sampled_from(list('{}[]",:` \n') + ["style", "parts", "regions", "build", "pawn", "slab", "<think>", "</think>", "```", "```json", "true", "None", "1", "2", "\\"])
+
+
+@MANY
+@given(pieces=st.lists(reply_alphabet, max_size=60), params=analysis_params)
+def test_R1_any_soup_of_json_punctuation_gives_a_valid_result(kit, pieces, params):
+    parse_checked(kit, "".join(pieces), "a happy dragon", kit.random_analysis(*params))
+
+
+@MANY
+@given(value=json_values, description=descriptions, params=analysis_params, indent=st.sampled_from([None, 0, 2]))
+def test_R1_any_json_value_gives_a_valid_result(kit, value, description, params, indent):
+    text = json.dumps(value, indent=indent)
+    parse_checked(kit, text, description, kit.random_analysis(*params))
+
+
+region_values = st.one_of(
+    st.integers(-3, 40),
+    st.text(alphabet="0123456789", max_size=3),
+    st.lists(st.integers(-3, 40) | st.text(alphabet="0123456789 -", max_size=3) | json_scalars, max_size=8),
+    json_values,
+)
+loose_words = st.one_of(st.sampled_from(ALL_WORDS), st.sampled_from(ALL_WORDS).flatmap(dressed), st.text(max_size=8), json_values)
+loose_parts = st.one_of(
+    json_values,
+    st.lists(
+        st.one_of(
+            json_scalars,
+            st.fixed_dictionaries(
+                {},
+                optional={
+                    "regions": region_values,
+                    "region": region_values,
+                    "build": loose_words,
+                    "name": st.text(max_size=60) | json_scalars,
+                    "thickness": loose_words,
+                    "layer": loose_words,
+                    "REGIONS": region_values,
+                    "extra": json_values,
+                },
+            ),
+        ),
+        max_size=6,
+    ),
+)
+loose_replies = st.fixed_dictionaries(
+    {},
+    optional={
+        "subject": st.text(max_size=120) | json_values,
+        "style": loose_words,
+        "thickness": loose_words,
+        "base": loose_words | st.booleans() | st.none(),
+        "back": loose_words,
+        "parts": loose_parts,
+        "STYLE": loose_words,
+        "Parts": loose_parts,
+        "tuning": json_values,
+        "mood": json_values,
+    },
+)
+
+
+@MANY
+@given(document=loose_replies, description=descriptions, params=analysis_params)
+def test_R4_R6_any_reply_shaped_object_gives_a_valid_result(kit, document, description, params):
+    analysis = kit.random_analysis(*params)
+    result = parse_checked(kit, json.dumps(document), description, analysis)
+    # R5 / R4 for the fields whose value is certainly a known word
+    lower_keys = [key.lower() for key in document]
+    for field in ("style", "thickness", "base", "back"):
+        if lower_keys.count(field) != 1 or field not in document:
+            continue  # the same key twice in different letter case: either may win
+        value = document[field]
+        words = known_words(field)
+        if isinstance(value, str) and value.isascii() and value.strip(" \t").lower() in words:
+            assert getattr(result.recipe, field) is words[value.strip(" \t").lower()], f"{field}={value!r}"
+            assert field in result.used_fields
+        elif field == "base" and (value is None or isinstance(value, bool)):
+            assert result.recipe.base is (BaseShape.DISC if value is True else BaseShape.NONE)
+            assert "base" in result.used_fields
+        elif field == "base" and isinstance(value, (int, float)) and value in (0, 1):
+            continue  # 0 / 1 standing in for false / true: the contract does not say
+        elif not isinstance(value, str):
+            assert field not in result.used_fields, f"{field}={value!r} is not a word"
+    assert result == parse_response(json.dumps(document), description, analysis), "R8"
+
+
+@MANY
+@given(data=st.data(), params=analysis_params, python=st.booleans(), trailing=st.booleans())
+def test_R2_to_R7_a_well_formed_reply_is_taken_over_exactly(kit, data, params, python, trailing):
+    analysis = kit.random_analysis(*params)
+    description = data.draw(st.sampled_from(["a happy dragon", "", "thin pawn on a square base", "red wings"]))
+    document, expected = data.draw(clean_replies([r.id for r in analysis.regions]))
+    text = data.draw(wrapped(dump(document, python=python, trailing=trailing)))
+    result = parse_checked(kit, text, description, analysis)
+
+    baseline = baseline_recipe(description, analysis)
+    assert result.used_fields == tuple(f for f in FIELDS if f in expected)
+    for field in FIELDS:
+        wanted = expected[field] if field in expected else getattr(baseline, field)
+        assert getattr(result.recipe, field) == wanted, f"{field}: {text!r}"
+    assert result.source is (RecipeSource.MODEL if expected else RecipeSource.BASELINE)
+    assert result.raw_response == text
+
+
+FULL = json.dumps(
+    {
+        "subject": "blue knight",
+        "style": "token",
+        "thickness": "thin",
+        "base": "square",
+        "back": "mirror",
+        "parts": [
+            {"name": "wings", "regions": [2, 3], "build": "slab", "thickness": "flat", "layer": "back"},
+            {"name": "eye", "regions": [5], "build": "skip"},
+        ],
+    }
+)
+
+
+@MANY
+@given(
+    edits=st.lists(
+        st.tuples(
+            st.sampled_from(["delete", "insert", "replace", "duplicate"]),
+            st.floats(0.0, 1.0),
+            st.sampled_from(list('{}[]",:\\ \n') + ["null", "true", "9", "x", "```", "<think>", "\x00", "é"]),
+        ),
+        min_size=1,
+        max_size=4,
+    )
+)
+def test_R1_a_damaged_reply_still_gives_a_valid_result(kit, edits):
+    text = FULL
+    for kind, where, piece in edits:
+        at = int(where * len(text))
+        if kind == "delete":
+            text = text[:at] + text[at + 3 :]
+        elif kind == "insert":
+            text = text[:at] + piece + text[at:]
+        elif kind == "replace":
+            text = text[:at] + piece + text[at + len(piece) :]
+        else:
+            text = text[:at] + text[at : at + 20] + text[at:]
+    result = parse_checked(kit, text, "a happy dragon", kit.dragon())
+    assert result == parse_response(text, "a happy dragon", kit.dragon()), "R8"
+
+
+@SOME
+@given(
+    text=st.text(max_size=40) | junk,
+    description=st.text(max_size=40) | junk,
+    use_real_analysis=st.booleans(),
+    other=junk | st.text(max_size=5),
+)
+def test_parse_response_gives_a_result_or_an_input_error(kit, text, description, use_real_analysis, other):
+    analysis = kit.dragon() if use_real_analysis else other
+    if isinstance(text, str) and isinstance(description, str) and use_real_analysis:
+        parse_checked(kit, text, description, analysis)
+    else:
+        with pytest.raises(InterpretInputError):
+            parse_response(text, description, analysis)
+
+
+# ---- megabyte-sized adversarial replies: each in its own process, so that a
+# ---- hang is a failed test and not a frozen test run --------------------------
+CHILD_SCRIPT = r'''
+import json, sys, time
+sys.path.insert(0, sys.argv[1])
+case = sys.argv[2]
+import numpy as np
+from contracts.interpret import MAX_RESPONSE_CHARS, InterpretResult
+from contracts.recipe import Recipe, Tuning
+from contracts.sketch import SketchAnalysis
+from sketch2piece.interpret import parse_response
+
+M = 2_000_000
+PAWN = '{"style": "pawn"}'
+MAKERS = {
+    "open_braces": lambda: "{" * M,
+    "close_braces": lambda: "}" * M,
+    "empty_objects": lambda: "{}" * (M // 2),
+    "open_brackets": lambda: "[" * M,
+    "nested_objects": lambda: '{"a":' * 400_000 + "1" + "}" * 400_000,
+    "nested_lists": lambda: "[" * 1_000_000 + "]" * 1_000_000,
+    "nested_parts_within_limit": lambda: '{"parts": ' + "[" * 90_000 + "]" * 90_000 + "}",
+    "fence_marks": lambda: "```" * 700_000,
+    "json_fences": lambda: "```json\n{" * 200_000,
+    "think_tags": lambda: "<think>" * 300_000,
+    "think_pairs": lambda: "<think></think>" * 150_000,
+    "unclosed_think_then_braces": lambda: "<think>" + "{" * M,
+    "quotes": lambda: '{"' * 1_000_000,
+    "backslashes": lambda: '{"a": "' + "\\" * M,
+    "commas": lambda: "{" + "," * M + "}",
+    "digit_string": lambda: '{"parts": [{"regions": "' + "7" * 150_000 + '", "build": "slab"}]}',
+    "four_thousand_parts": lambda: json.dumps({"parts": [{"regions": [i % 9], "build": "slab", "name": "p"} for i in range(4000)]}),
+    "ten_megabytes_of_text": lambda: "lorem ipsum dolor sit amet " * 400_000,
+    "valid_then_noise": lambda: PAWN + "x{" * 1_000_000,
+    "noise_then_valid": lambda: "{x" * 90_000 + PAWN,
+    "brackets_then_valid": lambda: "[{" * 45_000 + " " + PAWN,
+    "fence_after_noise": lambda: "{[" * 40_000 + "\n```json\n" + PAWN + "\n```",
+    "think_noise_then_valid": lambda: "<think>" + "{" * 100_000 + "</think>" + PAWN,
+}
+text = MAKERS[case]()
+lab = np.zeros((20, 24), dtype=np.uint8)
+lab[4:16, 8:16] = 1
+lab[6:12, 2:8] = 2
+lab[6:12, 16:22] = 3
+lab[16:18, 8:16] = 4
+lab[6:8, 10:12] = 5
+analysis = SketchAnalysis.from_labels(lab, [(40, 180, 80), (225, 45, 45), (225, 45, 45), (0, 0, 0), (255, 255, 255)])
+out = {"case": case, "size": len(text)}
+started = time.perf_counter()
+try:
+    result = parse_response(text, "a happy dragon", analysis)
+    out["seconds"] = time.perf_counter() - started
+    problems = []
+    if not isinstance(result, InterpretResult):
+        problems.append("not an InterpretResult")
+    else:
+        Recipe.model_validate(result.recipe.model_dump())
+        if result.raw_response != text[:MAX_RESPONSE_CHARS]:
+            problems.append("raw_response is not the text cut to the limit")
+        if result.recipe.tuning != Tuning():
+            problems.append("tuning changed")
+        if any(not 1 <= rid <= 5 for part in result.recipe.parts for rid in part.regions):
+            problems.append("unknown region id")
+        if (result.source.value == "model") != bool(result.used_fields):
+            problems.append("source does not follow used_fields")
+        out["style"] = result.recipe.style.value
+        out["used"] = list(result.used_fields)
+    out["problems"] = problems
+except BaseException as exc:  # reported to the parent, which fails the test
+    out["seconds"] = time.perf_counter() - started
+    out["error"] = type(exc).__name__ + ": " + str(exc)[:200]
+print("RESULT " + json.dumps(out))
+'''
+
+ADVERSARIAL = {
+    # case -> style the reply must produce ("figure" is the baseline's)
+    "open_braces": None,
+    "close_braces": None,
+    "empty_objects": None,
+    "open_brackets": None,
+    "nested_objects": None,
+    "nested_lists": None,
+    "nested_parts_within_limit": None,
+    "fence_marks": None,
+    "json_fences": None,
+    "think_tags": None,
+    "think_pairs": None,
+    "unclosed_think_then_braces": None,
+    "quotes": None,
+    "backslashes": None,
+    "commas": None,
+    "digit_string": None,
+    "four_thousand_parts": None,
+    "ten_megabytes_of_text": "figure",
+    "valid_then_noise": "pawn",
+    "noise_then_valid": "pawn",
+    "brackets_then_valid": "pawn",
+    "fence_after_noise": "pawn",
+    "think_noise_then_valid": "pawn",
+}
+TIME_LIMIT = 20.0  # seconds allowed for one parse_response call
+
+
+@pytest.fixture(scope="module")
+def adversarial_runs(tmp_path_factory):
+    """Run every adversarial case in its own Python process (four at a time)."""
+    folder = tmp_path_factory.mktemp("adversarial")
+    script = folder / "child.py"
+    script.write_text(CHILD_SCRIPT, encoding="utf-8")
+
+    def run(case: str) -> dict:
+        try:
+            done = subprocess.run(
+                [sys.executable, str(script), str(PROJECT_ROOT), case],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=TIME_LIMIT + 25,
+                cwd=str(folder),
+            )
+        except subprocess.TimeoutExpired:
+            return {"case": case, "hang": True}
+        for line in done.stdout.splitlines():
+            if line.startswith("RESULT "):
+                return json.loads(line[len("RESULT ") :])
+        return {"case": case, "crash": (done.stderr or done.stdout)[-600:], "code": done.returncode}
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(zip(ADVERSARIAL, pool.map(run, ADVERSARIAL)))
+
+
+@pytest.mark.parametrize("case", sorted(ADVERSARIAL))
+def test_R1_megabytes_of_noise_give_a_result_quickly(adversarial_runs, case):
+    outcome = adversarial_runs[case]
+    assert not outcome.get("hang"), f"parse_response did not finish within {TIME_LIMIT + 25:.0f} s"
+    assert "crash" not in outcome, f"the Python process died: {outcome.get('crash')}"
+    assert "error" not in outcome, f"parse_response raised {outcome.get('error')}"
+    assert outcome["problems"] == []
+    assert outcome["seconds"] < TIME_LIMIT, f"took {outcome['seconds']:.1f} s"
+    wanted = ADVERSARIAL[case]
+    if wanted is not None:
+        assert outcome["style"] == wanted
+        assert outcome["used"] == (["style"] if wanted == "pawn" else [])
+
+
+# ==========================================================================
+# interpret
+# ==========================================================================
+class Scripted:
+    def __init__(self, answer=None, error=None) -> None:
+        self.answer, self.error, self.calls = answer, error, 0
+
+    def complete(self, prompt):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.answer
+
+
+def assert_like_parse(result, text: str, description: str, analysis: SketchAnalysis) -> None:
+    expected = parse_response(text, description, analysis)
+    assert isinstance(result, InterpretResult)
+    assert result.recipe == expected.recipe
+    assert result.source is expected.source
+    assert result.used_fields == expected.used_fields
+    assert result.raw_response == expected.raw_response == text[:MAX_RESPONSE_CHARS]
+    assert set(expected.warnings) <= set(result.warnings)
+
+
+def assert_fell_back(kit, result, description: str, analysis: SketchAnalysis) -> None:
+    baseline = baseline_recipe(description, analysis)
+    kit.check_result(result, None, baseline, analysis)
+    assert result.recipe == baseline
+    assert result.source is RecipeSource.BASELINE and result.used_fields == ()
+    assert any(w.startswith(MODEL_UNAVAILABLE_PREFIX) for w in result.warnings)
+
+
+@SOME
+@given(description=descriptions, params=analysis_params)
+def test_I1_without_a_model_the_result_is_the_baseline(kit, description, params):
+    analysis = kit.random_analysis(*params)
+    baseline = baseline_recipe(description, analysis)
+    for model in (None, ModelConfig()):
+        result = interpret(description, analysis, model)
+        kit.check_result(result, None, baseline, analysis)
+        assert result.recipe == baseline
+        assert result.source is RecipeSource.BASELINE and result.raw_response is None
+
+
+@SOME
+@given(text=st.text(max_size=300) | json_values.map(json.dumps), description=descriptions, params=analysis_params)
+def test_I5_I8_whatever_text_a_backend_returns_goes_through_parse_response(kit, text, description, params):
+    analysis = kit.random_analysis(*params)
+    backend = Scripted(answer=text)
+    result = interpret(description, analysis, backend)
+    assert backend.calls == 1
+    assert_like_parse(result, text, description, analysis)
+    kit.check_result(result, text, baseline_recipe(description, analysis), analysis)
+
+
+ERROR_TYPES = [
+    RuntimeError, ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, TimeoutError,
+    ConnectionError, ZeroDivisionError, UnicodeError, LookupError, ArithmeticError, EOFError, Exception,
+]  # fmt: skip
+
+
+@SOME
+@given(error_type=st.sampled_from(ERROR_TYPES), message=st.text(max_size=30), description=descriptions, params=analysis_params)
+def test_I5_I7_whatever_a_backend_raises_gives_the_baseline(kit, error_type, message, description, params):
+    analysis = kit.random_analysis(*params)
+    backend = Scripted(error=error_type(message))
+    result = interpret(description, analysis, backend)
+    assert backend.calls == 1
+    assert_fell_back(kit, result, description, analysis)
+
+
+@SOME
+@given(answer=junk | json_values.filter(lambda v: not isinstance(v, str)), params=analysis_params)
+def test_I5_I7_whatever_non_text_a_backend_returns_gives_the_baseline(kit, answer, params):
+    analysis = kit.random_analysis(*params)
+    result = interpret("a happy dragon", analysis, Scripted(answer=answer))
+    assert_fell_back(kit, result, "a happy dragon", analysis)
+
+
+@SOME
+@given(
+    model=st.one_of(st.integers(), st.floats(), st.text(max_size=6), st.binary(max_size=4), st.lists(st.integers(), max_size=2), st.dictionaries(st.text(max_size=3), st.text(max_size=3), max_size=2), st.booleans(), st.tuples(st.text(max_size=3))),
+    description=descriptions | junk,
+)
+def test_interpret_refuses_any_model_that_is_none_of_the_three(kit, model, description):
+    with pytest.raises(InterpretInputError):
+        interpret(description, kit.dragon(), model)
+
+
+def test_I2_any_file_content_goes_through_parse_response(kit, tmp_path):
+    analysis = kit.dragon()
+    path = tmp_path / "reply.txt"
+
+    # no carriage returns and no byte-order mark: the contract does not say
+    # how a reader treats those two
+    contents = st.one_of(
+        st.binary(max_size=300),
+        st.text(max_size=200).map(lambda s: s.encode("utf-8")),
+        json_values.map(lambda v: json.dumps(v).encode("utf-8")),
+    ).map(lambda b: b.replace(b"\r", b"")).filter(lambda b: not b.startswith(b"\xef\xbb\xbf"))
+
+    @SOME
+    @given(content=contents, mode=st.sampled_from(["fallback", "raise"]))
+    def run(content, mode):
+        path.write_bytes(content)
+        text = content.decode("utf-8", errors="replace")
+        result = interpret("a happy dragon", analysis, ModelConfig(kind="file", response_file=path, on_failure=mode))
+        assert_like_parse(result, text, "a happy dragon", analysis)
+        assert path.read_bytes() == content
+
+    run()
+    assert [p.name for p in tmp_path.iterdir()] == ["reply.txt"]
+
+
+def test_I3_I4_I7_any_server_answer_gives_a_documented_outcome(kit):
+    analysis = kit.dragon()
+    description = "a happy dragon"
+
+    bodies = st.one_of(
+        st.binary(max_size=200),
+        st.text(max_size=100).map(lambda s: s.encode("utf-8")),
+        json_values.map(lambda v: json.dumps(v).encode("utf-8")),
+        st.builds(lambda content: ("ollama", content), st.text(max_size=120) | json_values.map(json.dumps)),
+        st.builds(lambda content: ("openai", content), st.text(max_size=120) | json_values.map(json.dumps)),
+    )
+
+    with kit.FakeServer() as server:
+
+        @SOME
+        @given(
+            kind=st.sampled_from(["ollama", "openai"]),
+            mode=st.sampled_from(["fallback", "raise"]),
+            status=st.sampled_from([200, 200, 200, 400, 404, 422, 500, 503]),
+            body=bodies,
+            send_image=st.booleans(),
+        )
+        def run(kind, mode, status, body, send_image):
+            proper = None  # the reply text, when the server answers in the proper shape
+            if isinstance(body, tuple):
+                shape, content = body
+                answer = kit.ollama_answer(content, status) if shape == "ollama" else kit.openai_answer(content, status)
+                if shape == kind and status == 200 and content.strip():
+                    proper = content  # (an empty reply text may or may not count as "no text")
+            else:
+                answer = {"status": status, "body": body}
+            server.reset([answer])
+            config = ModelConfig(kind=kind, model="m", url=server.url, timeout_s=20, on_failure=mode, send_image=send_image)
+            try:
+                result = interpret(description, analysis, config)
+            except ModelUnavailableError as exc:
+                assert mode == "raise", "FALLBACK must never raise ModelUnavailableError"
+                assert proper is None, "a proper answer is not a failure (I8)"
+                assert str(exc).strip()
+                return
+            assert 1 <= len(server.requests) <= (1 if proper is not None else 4)
+            assert all(r.method == "POST" for r in server.requests)
+            if proper is not None:
+                assert_like_parse(result, proper, description, analysis)
+            elif result.raw_response is None:
+                assert mode == "fallback", "RAISE must raise when the model cannot be used"
+                assert_fell_back(kit, result, description, analysis)
+            else:
+                assert_like_parse(result, result.raw_response, description, analysis)
+
+        run()
+
+
+# ==========================================================================
+# The data types
+# ==========================================================================
+thicknesses = st.sampled_from(list(Thickness))
+parts_strategy = st.lists(
+    st.builds(
+        Part,
+        name=st.text(min_size=1, max_size=40),
+        regions=st.lists(st.integers(1, MAX_REGIONS), min_size=1, max_size=6, unique=True).map(tuple),
+        build=st.sampled_from(list(Build)),
+        thickness=st.none() | thicknesses,
+        thickness_scale=st.floats(0.1, 3.0),
+        layer=st.sampled_from(list(Layer)),
+    ),
+    max_size=5,
+).map(tuple)
+recipes = st.builds(
+    Recipe,
+    subject=st.text(max_size=80),
+    style=st.sampled_from(list(Style)),
+    thickness=thicknesses,
+    base=st.sampled_from(list(BaseShape)),
+    base_color=st.none() | st.tuples(st.integers(0, 255), st.integers(0, 255), st.integers(0, 255)),
+    back=st.sampled_from(list(BackMode)),
+    parts=parts_strategy,
+    tuning=st.builds(
+        Tuning,
+        height_mm=st.floats(5.0, 500.0),
+        base_scale=st.floats(0.5, 3.0),
+        thickness_scale=st.floats(0.1, 3.0),
+        smooth=st.integers(0, 10),
+        paint_outlines=st.booleans(),
+    ),
+)
+
+
+@MANY
+@given(recipe=recipes)
+def test_recipe_survives_json_and_dict_round_trips(recipe):
+    assert Recipe.model_validate_json(recipe.model_dump_json(indent=2)) == recipe
+    assert Recipe.model_validate(json.loads(recipe.model_dump_json())) == recipe
+    assert Recipe.model_validate(recipe.model_dump()) == recipe
+
+
+@MANY
+@given(regions=st.lists(st.integers(-2, MAX_REGIONS + 3), max_size=MAX_REGIONS + 3))
+def test_part_regions_rule(regions):
+    allowed = (
+        1 <= len(regions) <= MAX_REGIONS
+        and all(1 <= r <= MAX_REGIONS for r in regions)
+        and len(set(regions)) == len(regions)
+    )
+    if allowed:
+        assert Part(regions=regions, build="paint").regions == tuple(regions)
+    else:
+        with pytest.raises(ValidationError):
+            Part(regions=regions, build="paint")
+
+
+@MANY
+@given(height=st.floats(0.0, 600.0), base_height=st.none() | st.floats(0.0, 120.0))
+def test_tuning_height_rules(height, base_height):
+    allowed = 5.0 <= height <= 500.0 and (base_height is None or (0.5 <= base_height <= 100.0 and base_height <= 0.5 * height))
+    if allowed:
+        tuning = Tuning(height_mm=height, base_height_mm=base_height)
+        assert tuning.height_mm == height and tuning.base_height_mm == base_height
+    else:
+        with pytest.raises(ValidationError):
+            Tuning(height_mm=height, base_height_mm=base_height)
+
+
+@MANY
+@given(
+    url=st.one_of(
+        st.text(alphabet=st.characters(min_codepoint=32, max_codepoint=126), max_size=40),
+        st.sampled_from(["http://", "https://", "ftp://", "file://", "HTTP://", ""]).flatmap(
+            lambda start: st.text(alphabet=st.characters(min_codepoint=32, max_codepoint=126), max_size=20).map(lambda rest: start + rest)
+        ),
+    )
+)
+def test_model_config_accepts_only_http_addresses_without_blanks(url):
+    try:
+        config = ModelConfig(url=url)
+    except ValidationError:
+        return
+    assert config.url == url
+    assert url.lower().startswith(("http://", "https://"))
+    assert not any(ch.isspace() for ch in url)
+
+
+@MANY
+@given(
+    kind=st.sampled_from(["none", "file", "ollama", "openai"]),
+    model=st.none() | st.text(max_size=5),
+    response_file=st.none() | st.just("reply.txt"),
+    temperature=st.floats(-1.0, 3.0),
+    timeout_s=st.floats(-1.0, 4000.0),
+)
+def test_model_config_is_refused_or_complete(kind, model, response_file, temperature, timeout_s):
+    try:
+        config = ModelConfig(kind=kind, model=model, response_file=response_file, temperature=temperature, timeout_s=timeout_s)
+    except ValidationError:
+        return
+    assert 0.0 <= config.temperature <= 2.0
+    assert 0.0 < config.timeout_s <= 3600.0
+    if kind in ("ollama", "openai"):
+        assert config.model
+    if kind == "file":
+        assert config.response_file == Path("reply.txt")

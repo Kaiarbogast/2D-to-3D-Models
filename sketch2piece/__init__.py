@@ -9,6 +9,8 @@ Each sub-package implements exactly one contract from the top-level
     sketch2piece.export     files, preview, 3D viewer    (contracts/export.py)
     sketch2piece.blender    optional Blender hand-off    (contracts/blender.py)
     sketch2piece.pipeline   runs it all + command line   (contracts/pipeline.py)
+    sketch2piece.server     the tool as a network service (contracts/server.py, server.yaml)
+    sketch2piece.client     use such a server from another program (contracts/client.py)
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

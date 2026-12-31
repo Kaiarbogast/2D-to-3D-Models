@@ -1,0 +1,360 @@
+openapi: 3.0.3
+info:
+  title: sketch2piece server
+  version: "1"
+  description: |
+    Turn a rough colour sketch and a few words into a 3D board-game piece, as
+    a service on your own network.
+
+    Typical use, from any language:
+
+      1. POST /api/pieces   with the picture (base64) and a description
+      2. read "files" in the answer and GET the ones you want
+         (for example "glb" for the model, "sprites" for the sprite sheet),
+         or GET the bundle.zip for everything at once
+
+    The rules the server keeps (S1 - S18) are written in contracts/server.py;
+    the data shapes below mirror the models defined there.
+
+    Things a caller can NOT do, on purpose: name a file, folder, program or
+    network address on the server.
+servers:
+  - url: http://127.0.0.1:8765
+    description: The server on this computer (default port)
+security:
+  - password: []
+tags:
+  - name: pieces
+  - name: service
+paths:
+  /:
+    get:
+      tags: [service]
+      summary: A small built-in page for trying the server from a browser
+      security: []
+      responses:
+        "200":
+          description: One self-contained HTML page (loads nothing from elsewhere)
+          content:
+            text/html:
+              schema: { type: string }
+  /api/health:
+    get:
+      tags: [service]
+      summary: Is the server there, and how is it set up?
+      security: []
+      responses:
+        "200":
+          description: The server is running
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthDocument" }
+  /api/pieces:
+    get:
+      tags: [pieces]
+      summary: List the pieces the server knows, newest first
+      responses:
+        "200":
+          description: The list
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PieceList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [pieces]
+      summary: Make a piece from a sketch and a description
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PieceRequest" }
+      responses:
+        "201":
+          description: The piece is finished ("wait" was true)
+          headers:
+            Location:
+              description: /api/pieces/{id}
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PieceDocument" }
+        "202":
+          description: |
+            Accepted but not finished: "wait" was false, or the build took
+            longer than the server is willing to hold the request open.  Ask
+            again with GET /api/pieces/{id}.
+          headers:
+            Location:
+              description: /api/pieces/{id}
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PieceDocument" }
+        "400":
+          description: The request is malformed; the message names the field
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorDocument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "411":
+          description: The request has no Content-Length
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorDocument" }
+        "413":
+          description: The request is larger than the server accepts
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorDocument" }
+        "415":
+          description: The request is not application/json
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorDocument" }
+        "422":
+          description: |
+            The request was understood but the piece could not be made from
+            it (not a readable picture, nothing drawn, nothing buildable, the
+            model could not be reached and the server is set to be strict...).
+            The body is the piece's document with status "failed".
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PieceDocument" }
+        "500":
+          description: |
+            Something unexpected went wrong while building.  The body is the
+            piece's document with status "failed" and error kind
+            "InternalError".
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PieceDocument" }
+        "503":
+          description: Too many requests are already waiting; try again later
+          headers:
+            Retry-After:
+              description: Seconds to wait before trying again
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorDocument" }
+  /api/pieces/{id}:
+    parameters:
+      - $ref: "#/components/parameters/PieceId"
+    get:
+      tags: [pieces]
+      summary: How is this piece doing, and where are its files?
+      responses:
+        "200":
+          description: The piece's document
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PieceDocument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [pieces]
+      summary: Remove a finished piece and its files from the server
+      responses:
+        "204":
+          description: Removed
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/NotReady" }
+  /api/pieces/{id}/files/{filename}:
+    parameters:
+      - $ref: "#/components/parameters/PieceId"
+      - name: filename
+        in: path
+        required: true
+        description: A file name exactly as it appears at the end of an entry in the document's "files"
+        schema: { type: string }
+    get:
+      tags: [pieces]
+      summary: Download one file of a finished piece
+      responses:
+        "200":
+          description: |
+            The file's bytes.  Content-Type by ending: .glb model/gltf-binary,
+            .stl model/stl, .ply and .obj and .mtl and .txt text/plain or
+            application/octet-stream, .png image/png, .html text/html,
+            .json application/json, .blend application/octet-stream.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/NotReady" }
+  /api/pieces/{id}/bundle.zip:
+    parameters:
+      - $ref: "#/components/parameters/PieceId"
+    get:
+      tags: [pieces]
+      summary: Download every file of a finished piece as one zip
+      responses:
+        "200":
+          description: A zip archive holding each listed file under its plain file name
+          content:
+            application/zip:
+              schema: { type: string, format: binary }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/NotReady" }
+components:
+  securitySchemes:
+    password:
+      type: http
+      scheme: bearer
+      description: |
+        Only needed when the server was started with a shared password (the
+        environment variable SKETCH2PIECE_TOKEN, or the one named by
+        --token-env).  /api/health reports "auth_required".
+  parameters:
+    PieceId:
+      name: id
+      in: path
+      required: true
+      description: A piece id as given by the server
+      schema:
+        type: string
+        pattern: "^p[0-9a-f]{16}$"
+  responses:
+    Unauthorized:
+      description: The password is missing or wrong
+      headers:
+        WWW-Authenticate:
+          description: Always "Bearer"
+          schema: { type: string }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorDocument" }
+    NotFound:
+      description: No such piece, file or address
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorDocument" }
+    NotReady:
+      description: The piece is still queued or being built
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorDocument" }
+  schemas:
+    PieceRequest:
+      type: object
+      additionalProperties: false
+      required: [sketch]
+      properties:
+        sketch:
+          type: string
+          format: byte
+          description: The picture file (PNG, JPEG, BMP, GIF or WebP) as base64 text
+        description:
+          type: string
+          maxLength: 10000
+          default: ""
+          description: What the sketch shows, in a few words
+        name:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          default: piece
+          description: Base name of the model files
+        use_model:
+          type: boolean
+          default: true
+          description: false = built-in rules for this piece even if the server has a model
+        recipe:
+          nullable: true
+          description: A recipe (see contracts/recipe.py) to build from instead of interpreting
+          allOf:
+            - type: object
+        height_mm: { type: number, minimum: 5, maximum: 500, nullable: true }
+        mesh_step: { type: integer, minimum: 1, maximum: 8, nullable: true }
+        sprites:
+          type: integer
+          minimum: 0
+          maximum: 64
+          nullable: true
+          description: Directions in the sprite sheet; 0 = none
+        work_size: { type: integer, minimum: 16, maximum: 512, nullable: true }
+        formats:
+          type: array
+          nullable: true
+          items: { type: string, enum: [glb, stl, ply, obj] }
+        wait:
+          type: boolean
+          default: true
+          description: true = answer when finished; false = answer at once with the id
+    PieceError:
+      type: object
+      additionalProperties: false
+      required: [kind, message]
+      properties:
+        kind:
+          type: string
+          description: Short machine-readable name, e.g. SketchEmptyError, BadRequest, Unauthorized, NotFound, NotReady, TooLarge, Busy, InternalError
+        message:
+          type: string
+          description: One or two plain sentences for a person
+    ErrorDocument:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error: { $ref: "#/components/schemas/PieceError" }
+    PieceDocument:
+      type: object
+      additionalProperties: false
+      required: [id, name, status, created]
+      properties:
+        id: { type: string, pattern: "^p[0-9a-f]{16}$" }
+        name: { type: string }
+        status: { type: string, enum: [queued, running, done, failed] }
+        created: { type: string, description: "UTC, ISO 8601, ending in Z" }
+        finished: { type: string, nullable: true }
+        error:
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/PieceError"
+        warnings: { type: array, items: { type: string } }
+        recipe: { type: object, nullable: true, description: "The recipe the piece was built from" }
+        recipe_origin: { type: string, enum: [model, baseline, file], nullable: true }
+        stats: { type: object, nullable: true, description: "Size, triangle count and so on (ShapeStats)" }
+        timings_s:
+          type: object
+          nullable: true
+          additionalProperties: { type: number }
+        files:
+          type: object
+          description: |
+            key -> address path of the file, for example
+            "glb": "/api/pieces/p0123456789abcdef/files/dragon.glb".
+            Possible keys: glb, stl, ply, obj, mtl, texture, preview, viewer,
+            sprites, sprites_meta, recipe, regions, prompt, schema, response,
+            blend, render.  Empty until the piece is done.
+          additionalProperties: { type: string }
+        bundle:
+          type: string
+          nullable: true
+          description: /api/pieces/{id}/bundle.zip once the piece is done
+    PieceList:
+      type: object
+      additionalProperties: false
+      required: [pieces]
+      properties:
+        pieces:
+          type: array
+          items: { $ref: "#/components/schemas/PieceDocument" }
+    HealthDocument:
+      type: object
+      additionalProperties: false
+      required: [status, name, api_version, version, auth_required, model, queued, running, pieces]
+      properties:
+        status: { type: string, enum: [ok] }
+        name: { type: string, enum: [sketch2piece] }
+        api_version: { type: integer, enum: [1] }
+        version: { type: string }
+        auth_required: { type: boolean }
+        model: { type: string, enum: [none, ollama, openai] }
+        model_name: { type: string, nullable: true }
+        queued: { type: integer, minimum: 0 }
+        running: { type: integer, minimum: 0 }
+        pieces: { type: integer, minimum: 0 }

@@ -23,6 +23,9 @@ WHERE THE IMPLEMENTATION LIVES
 
 WHAT ENDS UP IN THE PIECE'S FOLDER
     <name>.glb / .stl / .ply / .obj   the model            (from export)
+    <name>.mtl, <name>_texture.png    the .obj's colours   (from export)
+    <name>_sprites.png / .json        the piece pictured from all round, for
+                                      games that draw flat pictures (export)
     preview.png, viewer.html          look at it           (from export)
     recipe.json        the recipe that was used - edit it and rebuild with
                        ``--recipe`` to change the piece without any AI
@@ -39,8 +42,9 @@ THE COMMAND LINE (``main``)
                         [--out DIR] [--name NAME]
                         [--model none|file|ollama|openai] [--model-name NAME]
                         [--model-url URL] [--response FILE] [--no-image]
-                        [--api-key-env NAME] [--strict-model]
+                        [--api-key-env NAME] [--strict-model] [--think]
                         [--recipe FILE] [--height MM] [--work-size N]
+                        [--mesh-step N] [--sprites N]
                         [--formats glb,stl,ply,obj]
                         [--blender auto|off|require] [--blender-path FILE]
     sketch2piece prompt --sketch FILE [--desc TEXT | --desc-file FILE]
@@ -54,12 +58,22 @@ THE COMMAND LINE (``main``)
     * ``--model`` defaults to ``none`` (built-in rules, no AI).
     * ``--strict-model`` stops with an error when the model cannot be reached,
       instead of quietly falling back to the built-in rules.
+    * ``--think`` lets a "thinking" model reason before answering (slower).
+    * ``--mesh-step N`` (1-8) sets how fine the 3D surface is: 1 = finest and
+      biggest files, larger = coarser and smaller files.  The colours stay
+      sharp either way because they live in the texture picture.
+    * ``--sprites N`` (0-64, default 16) sets how many directions the sprite
+      sheet shows the piece from; 0 writes no sprite sheet.
     * ``prompt`` asks no model: it writes prompt.txt, regions.png and
       reply_schema.json so the question can be put to any model by hand; save
       the answer in a text file and pass it to
       ``build --model file --response FILE``.
     * ``check`` prints what is available on this computer (Python, the
       libraries, Blender) and returns 0.
+    * A fourth command, ``serve``, runs the tool as a service on the local
+      network.  It belongs to the server module (contracts/server.py) and is
+      handed over to it before ``main`` is called, so ``main`` never sees it;
+      ``main``'s help text mentions it in one line.
 """
 
 from __future__ import annotations
@@ -146,6 +160,10 @@ class BuildRequest(ContractModel):
     """Rebuild from this recipe instead of interpreting."""
     height_mm: float | None = Field(None, ge=5.0, le=500.0)
     """Overrides ``recipe.tuning.height_mm`` whatever the recipe says."""
+    mesh_step: int | None = Field(None, ge=1, le=8)
+    """Overrides ``recipe.tuning.mesh_step`` whatever the recipe says."""
+    sprite_frames: int = Field(16, ge=0, le=64)
+    """Directions in the sprite sheet; 0 = no sprite sheet."""
     sketch_options: SketchOptions = SketchOptions()
     formats: tuple[ExportFormat, ...] = (
         ExportFormat.GLB,
@@ -167,10 +185,11 @@ class BuildRequest(ContractModel):
 class BuildReport(ContractModel):
     out_dir: Path
     files: dict[str, Path]
-    """Every file written, by key: the export keys ('glb', 'stl', 'ply',
-    'obj', 'preview', 'viewer'), plus 'recipe', 'regions', 'prompt',
-    'schema', 'report', plus 'response' when a model answered, plus 'blend' /
-    'render' when Blender ran.  All absolute, all existing."""
+    """Every file written, by key: whatever export reported ('glb', 'stl',
+    'ply', 'obj', 'mtl', 'texture', 'preview', 'viewer', 'sprites',
+    'sprites_meta' - each only if it was written), plus 'recipe', 'regions',
+    'prompt', 'schema', 'report', plus 'response' when a model answered, plus
+    'blend' / 'render' when Blender ran.  All absolute, all existing."""
     recipe: Recipe
     """The recipe the piece was actually built from."""
     recipe_origin: RecipeOrigin
@@ -225,13 +244,16 @@ class Pipeline(Protocol):
                 JSON and validated as a Recipe; ``interpret`` is NOT called;
                 origin FILE.  Otherwise ``interpret(description, analysis,
                 request.model)``; origin MODEL or BASELINE as the result says.
-            L3  HEIGHT.  If ``height_mm`` is given it replaces
-                ``recipe.tuning.height_mm`` before building (keeping every
-                other setting).  The recipe saved and reported is the one
-                actually used.
+            L3  OVERRIDES.  If ``height_mm`` is given it replaces
+                ``recipe.tuning.height_mm`` before building, and if
+                ``mesh_step`` is given it replaces
+                ``recipe.tuning.mesh_step`` (keeping every other setting).
+                The recipe saved and reported is the one actually used.
             L4  EXPORT is called with ``basename = request.name``, ``formats =
-                request.formats``, preview and viewer on, and ``title`` = the
-                recipe's subject (or the name if the subject is empty).
+                request.formats``, ``sprite_frames = request.sprite_frames``,
+                preview and viewer on, and ``title`` = the recipe's subject
+                (or the name if the subject is empty).  Every key export
+                reports is passed on in ``BuildReport.files``.
             L5  BLENDER.  OFF: neither Blender function is called.  AUTO:
                 ``find_blender(request.blender_path)``; nothing found -> a
                 'blender:' warning, build succeeds; found ->
@@ -260,7 +282,7 @@ class Pipeline(Protocol):
                                 None nor a Deps; ``recipe_file`` is missing,
                                 unreadable or not a valid recipe (the message
                                 says which field is wrong); out_dir exists as
-                                a file; ``height_mm`` makes the recipe invalid.
+                                a file; an override makes the recipe invalid.
             Everything the stages raise on purpose passes through unchanged
             (SketchInputError, SketchEmptyError, ModelUnavailableError,
             ShapeEmptyError, ExportIOError, and Blender errors under REQUIRE).

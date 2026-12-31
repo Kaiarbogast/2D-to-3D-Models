@@ -86,7 +86,8 @@ class RegionKind(str, Enum):
 class Region(ContractModel):
     """One colour area of the drawing.
 
-    Everything except ``color`` and ``kind`` is *derived* from the label map by
+    Everything except ``color`` and ``kind`` is *derived* from the label map
+    (and, for ``inside``, from which regions are outlines) by
     :func:`derive_regions`; a SketchAnalysis refuses to exist if the numbers
     here disagree with its label map.
     """
@@ -109,7 +110,21 @@ class Region(ContractModel):
     directly above, below, left or right of it."""
     enclosed_by: int | None = None
     """Set when the region does not touch background and has exactly one
-    neighbour: that neighbour's id.  Otherwise None."""
+    neighbour: that neighbour's id.  Otherwise None.  NOTE: for anything drawn
+    with an outline this is the outline stroke around it - use ``inside`` to
+    ask "what is this region part of"."""
+    inside: int | None = None
+    """Looking THROUGH outline strokes: the one solid (non-OUTLINE) region this
+    region lies completely within.  An eye drawn with a black ring on a face
+    has ``inside`` = the face.  None when the region reaches the paper (directly
+    or through the strokes around it), when it borders more than one solid
+    region, and always for OUTLINE regions themselves.
+
+    Precisely: start from the region's direct neighbours; whenever a neighbour
+    is an OUTLINE region, also take the neighbours of the whole connected group
+    of OUTLINE regions it belongs to.  If the paper is touched by the region or
+    by any such group -> None.  Otherwise, if exactly one non-OUTLINE region
+    other than itself was collected -> that region's id; else None."""
 
 
 def derive_regions(
@@ -120,7 +135,7 @@ def derive_regions(
     """Compute the canonical Region records for a label map.
 
     This is the single definition of the derived numbers (area, bbox,
-    centroid, neighbours, touches_background, enclosed_by).
+    centroid, neighbours, touches_background, enclosed_by, inside).
 
     Inputs
         labels  2-D array of region ids, 0 = background, ids 1..N with no gaps
@@ -135,6 +150,7 @@ def derive_regions(
         * labels is all background (N == 0), or N > MAX_REGIONS
         * an id between 1 and N never appears (gap)
         * ``colors`` / ``kinds`` do not have exactly N entries
+        * an entry of ``kinds`` is not a RegionKind (or its text value)
     """
     lab = as_array(labels, dtype=np.uint8, shape=(None, None), name="labels")
     n = int(lab.max()) if lab.size else 0
@@ -145,7 +161,10 @@ def derive_regions(
     color_list = list(colors)
     if len(color_list) != n:
         raise ValueError(f"colors: expected {n} entries (one per region), got {len(color_list)}")
-    kind_list = [RegionKind.FILL] * n if kinds is None else list(kinds)
+    try:
+        kind_list = [RegionKind.FILL] * n if kinds is None else [RegionKind(k) for k in kinds]
+    except (ValueError, TypeError):
+        raise ValueError("kinds: every entry must be 'fill', 'outline' or 'detail'") from None
     if len(kind_list) != n:
         raise ValueError(f"kinds: expected {n} entries (one per region), got {len(kind_list)}")
     counts = np.bincount(lab.ravel(), minlength=n + 1)
@@ -172,6 +191,43 @@ def derive_regions(
             neighbors[p].add(q)
             neighbors[q].add(p)
 
+    # "inside": what a region lies within when outline strokes are looked through
+    is_outline = {i: kind_list[i - 1] is RegionKind.OUTLINE for i in range(1, n + 1)}
+    group = {i: i for i in range(1, n + 1) if is_outline[i]}
+
+    def _find(i: int) -> int:
+        while group[i] != i:
+            group[i] = group[group[i]]
+            i = group[i]
+        return i
+
+    for i in sorted(group):
+        for j in sorted(neighbors[i]):
+            if is_outline[j]:
+                a_root, b_root = _find(i), _find(j)
+                if a_root != b_root:
+                    group[max(a_root, b_root)] = min(a_root, b_root)
+    group_touches: dict[int, bool] = {}
+    group_solids: dict[int, set[int]] = {}
+    for i in sorted(group):
+        g = _find(i)
+        group_touches[g] = group_touches.get(g, False) or touches[i]
+        group_solids.setdefault(g, set()).update(j for j in neighbors[i] if not is_outline[j])
+    inside: dict[int, int | None] = {}
+    for i in range(1, n + 1):
+        if is_outline[i]:
+            inside[i] = None
+            continue
+        reaches_paper = touches[i]
+        solids = {j for j in neighbors[i] if not is_outline[j]}
+        for j in neighbors[i]:
+            if is_outline[j]:
+                g = _find(j)
+                reaches_paper = reaches_paper or group_touches[g]
+                solids |= group_solids[g]
+        solids.discard(i)
+        inside[i] = next(iter(solids)) if (not reaches_paper and len(solids) == 1) else None
+
     out = []
     for i in range(1, n + 1):
         rows, cols = np.nonzero(lab == i)
@@ -188,6 +244,7 @@ def derive_regions(
                 neighbors=nb,
                 touches_background=touches[i],
                 enclosed_by=enclosed,
+                inside=inside[i],
             )
         )
     return tuple(out)
@@ -241,6 +298,7 @@ class SketchAnalysis(ContractModel):
                 and got.neighbors == want.neighbors
                 and got.touches_background == want.touches_background
                 and got.enclosed_by == want.enclosed_by
+                and got.inside == want.inside
                 and abs(got.centroid[0] - want.centroid[0]) <= 1e-6
                 and abs(got.centroid[1] - want.centroid[1]) <= 1e-6
             )
@@ -314,10 +372,12 @@ class SketchAnalysis(ContractModel):
 class SketchOptions(ContractModel):
     """Knobs for reading the drawing.  The defaults suit a small rough sketch."""
 
-    work_size: int = Field(128, ge=16, le=MAX_RASTER)
+    work_size: int = Field(256, ge=16, le=MAX_RASTER)
     """Longest side, in pixels, of the working region map.  The drawing is
     cropped to what was actually drawn and scaled (up or down) to fill it.
-    Bigger = finer 3D detail but slower (time grows roughly with its cube)."""
+    Bigger = crisper colour edges and finer shapes, but slower and bigger
+    files.  256 suits a small sketch (about one working pixel per drawn
+    pixel); 128 is a quick draft."""
     max_colors: int = Field(8, ge=1, le=16)
     """Most distinct colours the drawing is reduced to."""
     background: RGB | None = None
@@ -366,9 +426,18 @@ class SketchAnalyzer(Protocol):
             G5  Unless it is the only region, no region is smaller than
                 ``max(4, min_region_fraction * silhouette_area_px)`` pixels.
             G6  There are at most MAX_REGIONS regions and at least one is FILL.
-            G7  ``kind`` follows these rules: OUTLINE = dark and thin (line
-                art); DETAIL = ``enclosed_by`` is set and the region covers
-                less than 15 % of the drawing; everything else FILL.
+            G7  ``kind`` follows these rules, applied in this order:
+                OUTLINE = dark, thin, stroke-like line art - a stroke is at
+                least three times longer (along its bounding box) than it is
+                thick, at any size, so the small ring around an eye is an
+                outline too, while a round pupil is not;
+                DETAIL = not an outline, ``inside`` is set (it lies within one
+                other region, looking through outline strokes) and it covers
+                less than 15 % of the drawing;
+                everything else FILL.
+                So an outlined wing that sticks out of a body is FILL (its
+                outline touches the paper), and an outlined eye or belly patch
+                is DETAIL.
             G8  Same input and options always give the identical result.
             G9  A transparent picture (alpha channel) treats transparent
                 pixels as background.

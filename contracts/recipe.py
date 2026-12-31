@@ -178,7 +178,7 @@ class Tuning(ContractModel):
     """Total height of the finished piece, stand included, in millimetres."""
     base_height_mm: float | None = Field(None, ge=0.5, le=100.0)
     """Thickness of the stand.  None = 8 % of ``height_mm``."""
-    base_scale: float = Field(1.15, ge=0.5, le=3.0)
+    base_scale: float = Field(0.85, ge=0.5, le=3.0)
     """Stand width compared with the drawing's width (1.0 = same width)."""
     thickness_scale: float = Field(1.0, ge=0.1, le=3.0)
     """Makes the whole piece deeper (>1) or shallower (<1)."""
@@ -187,6 +187,17 @@ class Tuning(ContractModel):
     paint_outlines: bool = True
     """False = outline strokes are not painted on; the neighbouring fill
     colour is used instead."""
+    mesh_step: int = Field(2, ge=1, le=8)
+    """How coarse the surface may be: the spacing of the building grid in
+    working pixels of the drawing.  1 = finest surface and by far the most
+    triangles; each step up cuts the triangle count roughly by the square
+    (2 -> a quarter, 4 -> a sixteenth), which is what games want.  Small
+    drawings are built finer than asked so they never come out blocky (see
+    contracts/shape.py, G15).  Colour is not affected: the texture is always
+    painted at full detail."""
+    texture_size: int = Field(2048, ge=256, le=4096)
+    """Side, in pixels, of the square colour texture that travels with the
+    model."""
 
     @model_validator(mode="after")
     def _base_fits(self) -> "Tuning":

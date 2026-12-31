@@ -4,7 +4,8 @@ WHAT THE MODULE DOES (plain language)
     If Blender (free, open source, blender.org - no account needed) is
     installed, this module starts it invisibly in the background, hands it the
     finished model, and gets back a ready-to-edit ``.blend`` file with the
-    colours set up and a properly lit render.  If Blender is not installed the
+    colours set up (the texture picture is packed INSIDE the .blend, so that
+    one file carries everything) and a properly lit render.  If Blender is not installed the
     rest of the tool works exactly the same; only these two extra files are
     missing.
 
@@ -28,6 +29,7 @@ HOW BLENDER IS RUN (fixed, so that it can be tested with a stand-in program)
 
         {
           "mesh":        "<absolute path to an .npz file>",
+          "texture":     "<absolute path to a .png file>"          or null,
           "blend":       "<absolute path to write the .blend to>"  or null,
           "render":      "<absolute path to write the .png to>"    or null,
           "render_size": 800,
@@ -38,6 +40,14 @@ HOW BLENDER IS RUN (fixed, so that it can be tested with a stand-in program)
     ``vertices`` float32 (N, 3), ``faces`` int32 (M, 3), ``colors`` uint8
     (N, 3) - already converted to Blender's Z-up axes:
     file (x, y, z) = mesh (x, -z, y), in millimetres.
+
+    When the mesh has a texture (``mesh.has_texture``) the ``.npz`` also
+    holds ``corner_uvs`` float32 (M, 3, 2), already converted to Blender's
+    convention where ``v`` counts UP from the bottom of the picture:
+    file (u, v) = mesh (u, 1 - v); and ``"texture"`` in the job is the path
+    of a PNG file, written by this module into the same temporary folder,
+    that decodes to exactly ``mesh.texture``.  Without a texture the ``.npz``
+    has no ``corner_uvs`` entry and ``"texture"`` is null.
 
     The run counts as successful when the program exits with code 0 AND every
     non-null output path in the job exists as a non-empty file afterwards.
@@ -172,9 +182,13 @@ class BlenderBridge(Protocol):
                 version check still happens).
             F4  Inside Blender (what a real Blender run produces): one object
                 named ``basename`` holding the mesh, smooth-shaded, with the
-                sketch colours as a colour attribute wired into its material;
-                the scene measured in millimetres; a camera and lights framing
-                the piece; the render is a square PNG.
+                sketch colours stored as a colour attribute; the scene
+                measured in millimetres; a camera and lights framing the
+                piece; the render is a square PNG.  The material's Base Color
+                comes from the texture when there is one - the mesh then has
+                a UV map and the picture is PACKED into the .blend, so the
+                .blend needs no other file - and from the colour attribute
+                otherwise.
 
         Errors
             BlenderInputError     mesh is not a Mesh; out_dir is not a str or

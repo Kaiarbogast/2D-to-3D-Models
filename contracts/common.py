@@ -18,6 +18,7 @@ __all__ = [
     "Channel",
     "RGB",
     "SAFE_NAME_PATTERN",
+    "RESERVED_NAMES",
     "is_safe_name",
     "as_array",
 ]
@@ -62,10 +63,25 @@ so a name can never point outside the output folder."""
 
 _SAFE_NAME_RE = re.compile(SAFE_NAME_PATTERN)
 
+RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+"""Names Windows keeps for devices; a file called NUL.glb cannot be created
+there.  Refused on every system (compared ignoring case) so that a piece made
+on one computer can always be copied to another."""
+
 
 def is_safe_name(name: object) -> bool:
-    """True when ``name`` is a str matching SAFE_NAME_PATTERN.  Never raises."""
-    return isinstance(name, str) and _SAFE_NAME_RE.match(name) is not None
+    """True when ``name`` is a str that matches SAFE_NAME_PATTERN from its first
+    character to its last (a trailing line break does NOT pass) and is not one
+    of RESERVED_NAMES in any letter case.  Never raises."""
+    return (
+        isinstance(name, str)
+        and _SAFE_NAME_RE.fullmatch(name) is not None
+        and name.upper() not in RESERVED_NAMES
+    )
 
 
 def as_array(value: Any, *, dtype: Any, shape: tuple[int | None, ...], name: str) -> np.ndarray:
@@ -114,7 +130,8 @@ def as_array(value: Any, *, dtype: Any, shape: tuple[int | None, ...], name: str
             info = np.iinfo(target)
             if arr.min() < info.min or arr.max() > info.max:
                 raise ValueError(f"{name}: values must be between {info.min} and {info.max}")
-    out = np.array(arr, dtype=target, order="C", copy=True)
+    with np.errstate(over="ignore"):  # too-large values are refused just below
+        out = np.array(arr, dtype=target, order="C", copy=True)
     if target.kind == "f" and out.size and not np.isfinite(out).all():
         raise ValueError(f"{name}: values are too large")
     out.setflags(write=False)

@@ -217,6 +217,10 @@ class ModelConfig(ContractModel):
     send_image: bool = True
     """Also send the region-map picture (for models that can see images)."""
     temperature: float = Field(0.0, ge=0.0, le=2.0)
+    think: bool = False
+    """OLLAMA only: let a "thinking" model reason before it answers.  Slower
+    (often several times), sometimes better.  Whatever it thinks is thrown
+    away; only the answer is read.  Ignored by the other kinds."""
     timeout_s: float = Field(180.0, gt=0.0, le=3600.0)
     api_key_env: str | None = None
     """OPENAI only: NAME of an environment variable holding an access token,
@@ -228,8 +232,8 @@ class ModelConfig(ContractModel):
     def _url_is_http(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        if any(ch.isspace() for ch in value):
-            raise ValueError("url must not contain spaces")
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("url must not contain spaces or control characters")
         parts = urlsplit(value)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError("url must look like http://host:port or https://host:port")
@@ -238,7 +242,7 @@ class ModelConfig(ContractModel):
     @field_validator("api_key_env")
     @classmethod
     def _env_name(cls, value: str | None) -> str | None:
-        if value is not None and not _ENV_NAME_RE.match(value):
+        if value is not None and not _ENV_NAME_RE.fullmatch(value):
             raise ValueError("api_key_env must be the NAME of an environment variable")
         return value
 
@@ -315,8 +319,13 @@ class Interpreter(Protocol):
                 one line per region that starts with ``"<id>: "`` followed by
                 that region's colour name, where it sits, how big it is and
                 what kind it is - all in plain words a text-only model can
-                use.  The description appears only in ``user``, never in
-                ``system`` (it is data, not instructions).
+                use.  A region is described as sitting inside another one
+                only when its ``inside`` is set, and then that line names
+                exactly that region's id (``"inside region <id>"``); the
+                ``enclosed_by`` number, which is usually just the drawn
+                outline, is never used for this.  The description appears
+                only in ``user``, never in ``system`` (it is data, not
+                instructions).
             P3  ``json_schema`` is a JSON-Schema object (``"type": "object"``)
                 that ``json.dumps`` can write, whose ``properties`` are exactly
                 subject, style, thickness, base, back, parts.  The ``enum``
@@ -358,7 +367,8 @@ class Interpreter(Protocol):
             B7  it MAY add parts from colour hints ("red wings" -> the red
                 regions become a thin part behind the body).  Whatever it adds
                 refers only to region ids that exist, never claims a region
-                twice, and never claims every FILL region.
+                twice, never claims an OUTLINE region, and never claims every
+                FILL region.
             B8  ``tuning`` is left at its defaults; same inputs, same recipe.
 
         Errors
@@ -435,7 +445,8 @@ class Interpreter(Protocol):
             I2  FILE: the reply is the content of ``response_file`` read as
                 UTF-8 text (bad bytes replaced), then ``parse_response``.
             I3  OLLAMA: one HTTP ``POST {url}/api/chat`` with a JSON body
-                holding ``"model"``, ``"stream": false``, ``"think": false``,
+                holding ``"model"``, ``"stream": false``, ``"think"`` (JSON
+                true or false, exactly ``config.think``),
                 ``"format": <json_schema>``, ``"options": {"temperature": t}``
                 and ``"messages"``: a ``system`` message and a ``user``
                 message (``"content"`` = the prompt texts).  With

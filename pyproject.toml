@@ -1,15 +1,15 @@
 [project]
 name = "sketch2piece"
-version = "0.1.0"
+version = "0.2.0"
 description = "Turn a rough colour sketch and a short description into a 3D board-game piece, on your own computer."
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26", "pillow>=10", "pydantic>=2.6"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "hypothesis>=6", "faker>=24"]
+dev = ["pytest>=8", "hypothesis>=6", "faker>=24", "pyyaml>=6"]
 
 [project.scripts]
-sketch2piece = "sketch2piece.pipeline:main"
+sketch2piece = "sketch2piece.__main__:run"
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -17,6 +17,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["sketch2piece*", "contracts*"]
+
+[tool.setuptools.package-data]
+contracts = ["*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -13,4 +13,8 @@ talk to each other only through the types in this package.
     export.py     Mesh                       -> files, preview picture, 3D viewer
     blender.py    Mesh                       -> .blend + render (optional, needs Blender)
     pipeline.py   one call / command line that runs all of the above
+    server.py     the tool as a service on your own network (Python side)
+    server.yaml   ... and its web interface, as an OpenAPI description
+    client.py     calling such a server from another program (standard
+                  library only, so it can be copied on its own)
 """

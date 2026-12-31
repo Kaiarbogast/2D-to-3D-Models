@@ -7,14 +7,19 @@ number where a list is expected, missing fields, or plain prose.  The reader
 takes whatever is usable, field by field, on top of the baseline recipe, and
 says in plain words what it dropped or repaired.  It never fails on a reply.
 
-Two answers would wreck the player's drawing and are refused whoever gives
-them: spinning a drawing that is not symmetric and solid (rule R9), and
-taking the main body away or rebuilding it as a part (rule R6).  Regions of
+Three answers would wreck the player's drawing and are refused whoever gives
+them: spinning a drawing that is not symmetric and solid (rule R9), taking
+the main body away or rebuilding it as a part (rule R6), and leaving out
+something that was drawn (rule R11: "skip" is read as "paint").  Regions of
 items stacked on the piece are never the model's to place either.
+
+A small model often stops in the middle of its answer.  What it had finished
+by then is still used (rule R10).
 
 Three steps:
     1. find the answer   - strip <think> blocks, then look for a JSON object
-                           (code fences first, then anywhere in the text)
+                           (code fences first, then anywhere in the text),
+                           and failing that for one that was cut off
     2. parse it          - a small JSON reader of our own that also accepts a
                            trailing comma and Python's True / False / None
     3. take it over      - field by field, with the word lists of the contract
@@ -24,7 +29,7 @@ from __future__ import annotations
 
 import re
 from enum import Enum
-from typing import Any
+from typing import Any, Iterable, NamedTuple
 
 from contracts.interpret import (
     BACK_SYNONYMS,
@@ -40,12 +45,19 @@ from contracts.sketch import MAX_REGIONS
 from ._regions import Drawing
 from ._text import clean_text, join_some, show_value
 
-__all__ = ["read_reply", "FIELD_ORDER"]
+__all__ = ["read_reply", "Reading", "FIELD_ORDER", "MODEL_BUILDS"]
 
 FIELD_ORDER = ("subject", "style", "thickness", "base", "back", "parts")
 SUBJECT_CHARS = 80
 NAME_CHARS = 40
 DEFAULT_PART_NAME = "part"
+
+MODEL_BUILDS: tuple[Build, ...] = tuple(member for member in Build if member is not Build.SKIP)
+"""The builds a model may choose for a part.  "skip" is not one of them: a
+model cannot leave out something the player drew (rule R11).  The question
+offers exactly these."""
+
+CUT_OFF_NOTE = "The model's answer was cut off before it was finished; only what it had finished was used."
 
 MAX_WARNINGS = 200
 """A reply can hold thousands of broken items; after this many individual
@@ -193,20 +205,23 @@ def _no_token(text: str, pos: int, steps: int) -> tuple[None, int, int]:
     return None, stop, steps
 
 
-def _parse_object(text: str, start: int) -> tuple[dict[str, Any] | None, int, int]:
-    """Read the JSON object that starts with the ``{`` at ``text[start]``.
+def _parse_container(text: str, start: int) -> tuple[Any, int, int]:
+    """Read the JSON object or list that starts with the ``{`` or ``[`` at
+    ``text[start]``.
 
     Accepts standard JSON plus a trailing comma before ``}`` / ``]`` and
     Python-style True / False / None.  Works without recursion, so nesting
     depth is no problem, and stops at the first thing that is not JSON.
 
-    Returns ``(object, end, steps)``: the dict and the index just after its
-    closing ``}`` - or ``(None, how_far_it_looked, steps)``.
+    Returns ``(value, end, steps)``: the dict or list and the index just
+    after its closing bracket - or ``(None, how_far_it_looked, steps)``.
+    When the text ran out before the closing bracket, ``how_far_it_looked``
+    is the length of the text.
     """
     match = _TOKEN.match
     parents: list[tuple[Any, Any]] = []  # (container, key in it or _IN_LIST)
-    current: Any = {}
-    in_object = True
+    in_object = text[start] == "{"
+    current: Any = {} if in_object else []
     fresh = True  # just after an opening bracket or a comma
     pos = start + 1
     steps = 0
@@ -291,33 +306,233 @@ def _fenced_object(content: str) -> dict[str, Any] | None:
     at = _FENCE_TAG.match(content).end()  # skip a language tag such as "json"
     if at >= len(content) or content[at] != "{":
         return None
-    found, end, _ = _parse_object(content, at)
+    found, end, _ = _parse_container(content, at)
     if found is None or content[end:].strip():
         return None
     return found
 
 
-def _find_answer(text: str) -> dict[str, Any] | None:
-    """The first code fence whose content is a JSON object, or failing that
-    the first balanced ``{ ... }`` anywhere in the text that is one."""
+# --------------------------------------------------------------------------
+# Step 1c: an answer that was cut off (rule R10)
+# --------------------------------------------------------------------------
+# a brace, or a string (which may be unfinished: it then runs to the end)
+_BRACE_OR_STRING = re.compile(r'[{}]|"[^"\\]*+(?:\\.[^"\\]*+)*+"?', re.DOTALL)
+
+
+def _closing(text: str, start: int) -> int | None:
+    """Where the ``{`` at ``text[start]`` is closed: the index just after its
+    ``}``, counting braces and reading strings as strings (a brace inside a
+    string is not structure).  None when it is never closed."""
+    depth = 0
+    for mark in _BRACE_OR_STRING.finditer(text, start):
+        char = text[mark.start()]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return mark.end()
+    return None
+
+
+def _first_unclosed(text: str) -> int | None:
+    """The first ``{`` of the text that is never closed, or None."""
+    start = text.find("{")
+    while start != -1:
+        end = _closing(text, start)
+        if end is None:
+            return start
+        start = text.find("{", end)
+    return None
+
+
+def _stopped_at(text: str, pos: int) -> int:
+    """Where the reading stops when nothing readable stands at ``pos``."""
+    return _no_token(text, pos, 0)[1]
+
+
+def _list_items(text: str, pos: int) -> tuple[list[Any], int, bool]:
+    """Read a list item by item; ``pos`` is just after its ``[``.
+
+    Returns ``(items, position, closed)``.  When the closing ``]`` was found:
+    all items, the index just after it, True - the same list the JSON reader
+    gives.  Otherwise the list was cut off (or holds something that is not
+    JSON): the items that were finished before that - a string with its
+    closing quote, a list or object with its closing bracket, or anything
+    followed by a comma - the place where the reading stopped, and False.
+    """
+    match = _TOKEN.match
+    items: list[Any] = []
+    while True:
+        token = match(text, pos)
+        if token is None:
+            return items, _stopped_at(text, pos), False
+        kind = token.lastgroup
+        end = token.end()
+        char = text[end - 1] if kind == "p" else ""
+        if char == "]":  # an empty list, or a trailing comma (tolerance R3)
+            return items, end, True
+        if char == "{" or char == "[":
+            value, end, _ = _parse_container(text, end - 1)
+            if value is None:
+                return items, end, False
+            closed = True
+        else:
+            value = _scalar(kind, token.group(kind))
+            if value is _NO_VALUE:
+                return items, end, False
+            closed = kind == "s"
+        after = match(text, end)
+        mark = text[after.end() - 1] if after is not None and after.lastgroup == "p" else ""
+        if mark == "," or mark == "]":
+            items.append(value)
+            if mark == "]":
+                return items, after.end(), True
+            pos = after.end()
+            continue
+        if closed:
+            items.append(value)
+        return items, (_stopped_at(text, end) if after is None else after.end()), False
+
+
+def _finished_value(text: str, pos: int, partial_list: bool) -> tuple[Any, int, bool]:
+    """Read one member value of an answer that was cut off, at ``text[pos]``.
+
+    A value is finished when it is a string with its closing quote, a list or
+    object with its closing bracket, or anything that is followed by a comma.
+    With ``partial_list`` an unfinished list counts as well when at least one
+    of its items is a finished object; it is then the list of its finished
+    items.
+
+    Returns ``(value, position, more)``.  ``value`` is _NO_VALUE when nothing
+    finished stands here.  ``more`` is True when a comma follows - the
+    position is then just after it; otherwise the position is where the
+    reading stopped (the cut, as a rule).
+    """
+    token = _TOKEN.match(text, pos)
+    if token is None:
+        return _NO_VALUE, _stopped_at(text, pos), False
+    kind = token.lastgroup
+    pos = token.end()
+    char = text[pos - 1] if kind == "p" else ""
+    if char == "[" and partial_list:
+        value, pos, closed = _list_items(text, pos)
+        if not closed:
+            if any(isinstance(item, dict) for item in value):
+                return value, pos, False
+            return _NO_VALUE, pos, False
+    elif char == "{" or char == "[":
+        value, pos, _ = _parse_container(text, pos - 1)
+        if value is None:
+            return _NO_VALUE, pos, False
+        closed = True
+    else:
+        value = _scalar(kind, token.group(kind))
+        if value is _NO_VALUE:
+            return _NO_VALUE, pos, False
+        closed = kind == "s"
+    after = _TOKEN.match(text, pos)
+    if after is not None and after.lastgroup == "p" and text[after.end() - 1] == ",":
+        return value, after.end(), True
+    return (value if closed else _NO_VALUE), (_stopped_at(text, pos) if after is None else after.end()), False
+
+
+def _finished_members(text: str, start: int) -> tuple[dict[str, Any], int]:
+    """Rule R10: what a cut-off answer had finished.
+
+    ``text[start]`` is the ``{`` of an object that is never closed.  Returns
+    its members whose values were finished before the cut (see
+    :func:`_finished_value`; an unfinished ``parts`` list is among them when
+    at least one of its items was finished) - empty when nothing was - and
+    the place where the reading stopped: the cut, or the first thing that is
+    not JSON.
+    """
+    match = _TOKEN.match
+    members: dict[str, Any] = {}
+    pos = start + 1
+    while True:
+        name = match(text, pos)
+        if name is None:
+            return members, _stopped_at(text, pos)
+        if name.lastgroup != "s":
+            return members, name.end()
+        colon = match(text, name.end())
+        if colon is None:
+            return members, _stopped_at(text, name.end())
+        if colon.lastgroup != "p" or text[colon.end() - 1] != ":":
+            return members, colon.end()
+        key = _string(name.group("s"))
+        value, pos, more = _finished_value(text, colon.end(), key.strip().lower() == "parts")
+        if value is not _NO_VALUE:
+            members[key] = value
+        if not more:
+            return members, pos
+
+
+def _find_answer(text: str) -> tuple[dict[str, Any] | None, bool]:
+    """The model's answer in ``text``, and whether it had been cut off.
+
+    Rule R2: the first code fence whose content is a JSON object, or failing
+    that the first balanced ``{ ... }`` anywhere in the text that is one.
+
+    Rule R10: an object that was cut off gives the members it had finished.
+    The cut-off answer is the first object whose ``{`` is never closed - and
+    only that one.  Nothing INSIDE it is ever read as if it were the answer:
+    not a half-written part, and not a finished one either.  A complete
+    object that follows the place where it stops being JSON still is the
+    answer (a model that starts over).
+
+    Returns ``(None, False)`` when there is no answer of either kind.
+    """
     marks = [mark.span() for mark in _FENCE.finditer(text)]
     for index in range(0, len(marks) - 1, 2):
         found = _fenced_object(text[marks[index][1] : marks[index + 1][0]])
         if found is not None:
-            return found
+            return found, False
 
+    length = len(text)
     spent = 0
+    looked_for_cut = False  # True once the first never-closed object is known
+    finished: dict[str, Any] = {}  # what that object had finished
+    inside_until = 0  # up to here the text belongs to the cut-off answer
     for candidate in _OBJECT_START.finditer(text):
         if spent > SEARCH_BUDGET:
             break
         start = candidate.start()
-        found, stop, steps = _parse_object(text, start)
+        if start < inside_until:
+            continue
+        if not looked_for_cut:
+            closed_at = _closing(text, start)
+            if closed_at is None:
+                # never closed, so it cannot be a complete object: it is the
+                # cut-off answer, if there is one at all
+                looked_for_cut = True
+                finished, stop = _finished_members(text, start)
+                spent += (length - start) // 4 + (stop - start) // 4
+                # it reads as JSON up to ``stop`` (for an answer that was
+                # simply cut off, the end of the text), and all of that
+                # belongs to it; a "{" that the reader tripped over there
+                # may start an answer of its own
+                inside_until = stop - 1 if text[stop - 1] == "{" else stop
+                continue
+            spent += (closed_at - start) // 4
+        found, stop, steps = _parse_container(text, start)
         if found is not None:
-            return found
+            return found, False
         # a failed try costs its reading steps, plus a little for every
         # character it had to look at (long strings and runs of blanks)
         spent += steps + (stop - start) // 8
-    return None
+
+    if finished:
+        return finished, True
+    if not looked_for_cut:
+        # (only when the search above had to give up early)
+        start = _first_unclosed(text)
+        if start is not None:
+            finished, _ = _finished_members(text, start)
+            if finished:
+                return finished, True
+    return None, False
 
 
 # --------------------------------------------------------------------------
@@ -329,12 +544,15 @@ class _Warnings:
     def __init__(self) -> None:
         self.items: list[str] = []
         self.extra = 0
+        self.pawn_refused = False  # rule R9 said its piece (and it is listed)
 
-    def add(self, message: str) -> None:
+    def add(self, message: str) -> bool:
+        """Note a warning.  True when it is listed, False when only counted."""
         if len(self.items) < MAX_WARNINGS:
             self.items.append(message)
-        else:
-            self.extra += 1
+            return True
+        self.extra += 1
+        return False
 
     def result(self) -> list[str]:
         if self.extra:
@@ -354,8 +572,8 @@ def _word(value: Any, enum_cls: type[Enum], synonyms: dict[str, Any]) -> Any:
     return synonyms.get(word)
 
 
-def _allowed(enum_cls: type[Enum]) -> str:
-    return ", ".join(member.value for member in enum_cls)
+def _allowed(members: Iterable[Enum]) -> str:
+    return ", ".join(member.value for member in members)
 
 
 def _by_lower_key(obj: dict[str, Any]) -> dict[str, Any]:
@@ -409,9 +627,17 @@ def _read_part(item: Any, number: int, drawing: Drawing, claimed: set[int], warn
     if build is None:
         warn.add(
             f"{label} was dropped: its 'build' is {show_value(fields['build'])}, "
-            f"which is not one of {_allowed(Build)}."
+            f"which is not one of {_allowed(MODEL_BUILDS)}."
         )
         return None
+    if build is Build.SKIP:
+        # rule R11: a model cannot leave out something the player drew
+        build = Build.PAINT
+        warn.add(
+            f"{label}: the model wanted to leave this out (its 'build' is {show_value(fields['build'])}), "
+            "but what the player drew is never left out: it stays on the piece as colour "
+            f"(build \"{Build.PAINT.value}\")."
+        )
 
     # regions (required)
     raw_regions = fields["regions"] if "regions" in fields else fields.get("region", _NO_VALUE)
@@ -572,7 +798,7 @@ def _take_over(answer: dict[str, Any], baseline: Recipe, drawing: Drawing, warn:
             )
         elif member is Style.PAWN and not drawing.can_spin:
             # rule R9: spinning would lose the shape the player drew
-            warn.add(
+            warn.pawn_refused = warn.add(
                 f"Reply field 'style' is {show_value(raw)}, but the drawing is not symmetric enough to be spun "
                 "(a spun piece needs a drawing whose left and right sides match and that is solid from side "
                 f"to side, or the shape that was drawn is lost); \"{values[field].value}\" is kept."
@@ -614,7 +840,18 @@ def _take_over(answer: dict[str, Any], baseline: Recipe, drawing: Drawing, warn:
     return recipe, tuple(field for field in FIELD_ORDER if field in used)
 
 
-def read_reply(text: str, baseline: Recipe, drawing: Drawing) -> tuple[Recipe, tuple[str, ...], list[str]]:
+class Reading(NamedTuple):
+    """What :func:`read_reply` made of a reply."""
+
+    recipe: Recipe
+    used_fields: tuple[str, ...]
+    warnings: list[str]
+    pawn_refused: bool
+    """True when the reply asked for a spun piece, the drawing cannot be spun
+    (rule R9), and ``warnings`` says so."""
+
+
+def read_reply(text: str, baseline: Recipe, drawing: Drawing) -> Reading:
     """Turn a reply (already cut to the maximum length) into a recipe.
 
     Inputs
@@ -624,33 +861,42 @@ def read_reply(text: str, baseline: Recipe, drawing: Drawing) -> tuple[Recipe, t
                   one is the main body, which belong to items, and whether
                   the drawing can be spun
 
-    Output ``(recipe, used_fields, warnings)``.  Never raises: a reply that
-    cannot be read at all gives the baseline, no used fields and a warning.
+    Output - a :class:`Reading`: ``(recipe, used_fields, warnings,
+    pawn_refused)``.  Never raises: a reply that cannot be read at all gives
+    the baseline, no used fields and a warning.
+
+    An answer that was cut off is read as the JSON object of what it had
+    finished - same recipe, same used fields, same warnings - with one more
+    warning at the end saying that it was cut off.
     """
     warn = _Warnings()
     try:
         # NUL characters are never part of an answer (they show up when a
         # reply file was saved in a two-byte encoding), so they go first
         cleaned, after_think = _strip_think(text.replace("\x00", ""))
-        answer = None
+        answer, cut_off = None, False
         if after_think is not None:
-            answer = _find_answer(cleaned[after_think:])
+            answer, cut_off = _find_answer(cleaned[after_think:])
         if answer is None:
-            answer = _find_answer(cleaned)
+            answer, cut_off = _find_answer(cleaned)
         if answer is None:
             if text.strip():
                 warn.add("The model's reply contains no JSON answer that can be read; the built-in rules were used.")
             else:
                 warn.add("The model's reply is empty; the built-in rules were used.")
-            return baseline, (), warn.result()
+            return Reading(baseline, (), warn.result(), False)
         recipe, used = _take_over(answer, baseline, drawing, warn)
-        return recipe, used, warn.result()
+        notes = warn.result()
+        if cut_off:
+            notes.append(CUT_OFF_NOTE)
+        return Reading(recipe, used, notes, warn.pawn_refused)
     except Exception as problem:  # the last line of defence for rule R1
-        return (
+        return Reading(
             baseline,
             (),
             [
                 "The model's reply could not be read "
                 f"(unexpected problem: {type(problem).__name__}); the built-in rules were used."
             ],
+            False,
         )

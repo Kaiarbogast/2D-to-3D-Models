@@ -19,12 +19,21 @@ Realistic volume, in every form the module accepts:
                    region <id>" exactly when it is so, parts made from colour
                    hints never take a stroke, and the ``think`` switch reaches
                    the Ollama server as configured
+    cut-off and    (revision 3.1) answers that stop in the middle are used as
+    left-out       far as they were finished (R10); parts a model wants to
+                   skip stay on the piece as colour (R11)
     fidelity       (revision 3) drawings that can and cannot be spun, pieces
                    with items stacked on them: pawn words and pawn replies
                    only count for a drawing that can be spun, the main body
                    and the items are never taken into parts
     short question (revision 3) the three-answer question in six languages,
                    and on the wire for both kinds of server
+    the player's   (revision 3.1) what ``interpret`` adds on top of a reply:
+    own words      a pawn word that could not be followed is reported (I11),
+                   and a stand named in the description is kept whatever a
+                   model answers (I12) - for hundreds of descriptions and
+                   replies, with nobody to ask, with every kind of model and
+                   with models that cannot be used
 
 Every Faker is seeded, so the made-up data are the same on every run.  The
 servers run on 127.0.0.1 only; every file lives under pytest's temp folder.
@@ -36,6 +45,7 @@ import io
 import json
 import re
 import unicodedata
+from collections import Counter
 
 import pytest
 from faker import Faker
@@ -184,6 +194,8 @@ def test_bulk_descriptions_in_six_languages_make_valid_prompts(kit, region_maps)
                 lines = re.findall(rf"^{region.id}: .*$", bundle.user, flags=re.MULTILINE)
                 assert len(lines) == 1, f"P2: region {region.id} has {len(lines)} lines"
             kit.check_inside_wording(bundle.user, analysis)  # P2: "inside region <id>" follows ``inside``
+            if "skip" not in description.casefold():  # P3 (revision 3.1): leaving something out is not on offer
+                assert "skip" not in bundle.system.lower() and "skip" not in bundle.user.lower(), f"P3 ({locale})"
             assert bundle.json_schema["type"] == "object" and set(bundle.json_schema["properties"]) == set(FIELDS)
             json.dumps(bundle.json_schema)
             if include_image:
@@ -502,8 +514,17 @@ def reply_description(fake: Faker, kit) -> str:
 
 
 def assert_reply_taken_over(kit, result, text: str, expected: dict, description: str, analysis) -> None:
+    """R4 for a reply handed straight to ``parse_response``.
+
+    (Revision 3.1: when the description names a stand, ``interpret`` keeps it
+    whatever base the reply names - I12.  What ``parse_response`` called on
+    its own does then is not said, so here both outcomes are accepted: the
+    reply's base taken and listed, or the description's stand kept and the
+    base not listed.  ``interpret`` itself is held to I12 further down.)"""
     baseline = baseline_recipe(description, analysis)
     kit.check_result(result, text[:MAX_RESPONSE_CHARS], baseline, analysis)  # R7
+    if "base" in expected and kit.stand_asked_for(description) is not None and "base" not in result.used_fields:
+        expected = {field: value for field, value in expected.items() if field != "base"}
     assert result.used_fields == tuple(field for field in FIELDS if field in expected), f"R4: {text!r}"
     for field in FIELDS:
         wanted = expected[field] if field in expected else getattr(baseline, field)
@@ -553,19 +574,18 @@ class Canned:
         return self.answer
 
 
-def assert_same(result, reference) -> None:
-    """``result`` is what ``parse_response`` made of the same reply (the
-    route may add warnings of its own)."""
+def assert_same(kit, result, reference, description: str, analysis) -> None:
+    """``result`` came out of ``interpret``, ``reference`` straight out of
+    ``parse_response`` for the same reply: the same thing, apart from what
+    ``interpret`` adds on top - the warning of I11 and the stand of I12 (and
+    the route may add warnings of its own).  See ``kit.check_like_parse``."""
     assert isinstance(result, InterpretResult)
-    assert result.recipe == reference.recipe
-    assert result.source is reference.source
-    assert result.used_fields == reference.used_fields
-    assert result.raw_response == reference.raw_response
-    assert set(reference.warnings) <= set(result.warnings)
+    kit.check_like_parse(result, reference, baseline_recipe(description, analysis), description, analysis)
 
 
 def test_bulk_the_same_reply_through_every_model_route(kit, region_maps, tmp_path):
     fake = make_fake("routes")
+    stands_kept = 0
     with kit.FakeServer() as server:
         for index in range(44):
             analysis = region_maps[index % len(region_maps)]
@@ -583,6 +603,15 @@ def test_bulk_the_same_reply_through_every_model_route(kit, region_maps, tmp_pat
             # 0. straight into parse_response - the reference
             reference = parse_response(text, description, analysis)
             assert_reply_taken_over(kit, reference, text, expected, description, analysis)
+            # revision 3.1: through every route below, a stand named in the
+            # description is kept whatever base the reply names (I12)
+            baseline = baseline_recipe(description, analysis)
+            fields, verdict = kit.what_interpret_takes(asked, description, analysis)
+            stands_kept += verdict == "kept"
+
+            def assert_route(result) -> None:
+                assert_same(kit, result, reference, description, analysis)
+                kit.check_taken_over(result, fields, verdict, baseline)
 
             # 1. no model at all: the baseline, whatever a model would have said
             for nothing in (None, ModelConfig()):
@@ -595,7 +624,7 @@ def test_bulk_the_same_reply_through_every_model_route(kit, region_maps, tmp_pat
             path.write_bytes(text.encode("utf-8"))
             for response_file in (path, str(path)):
                 config = ModelConfig(kind="file", response_file=response_file, on_failure="raise")
-                assert_same(interpret(description, analysis, config), reference)
+                assert_route(interpret(description, analysis, config))
             assert path.read_bytes() == text.encode("utf-8"), "the response file must not be changed"
 
             # 3. a fake Ollama server (every third time with "think" switched on)
@@ -605,7 +634,7 @@ def test_bulk_the_same_reply_through_every_model_route(kit, region_maps, tmp_pat
                 kind="ollama", model=model_name, url=server.url, send_image=send_image,
                 temperature=temperature, timeout_s=30, on_failure="raise", think=think, questions=questions,
             )  # fmt: skip
-            assert_same(interpret(description, analysis, config), reference)
+            assert_route(interpret(description, analysis, config))
             assert [(r.method, r.path) for r in server.requests] == [("POST", "/api/chat")], "I3"
             assert server.requests[0].json["model"] == model_name
             assert server.requests[0].json["think"] is think, "I3: think exactly as configured"
@@ -620,7 +649,7 @@ def test_bulk_the_same_reply_through_every_model_route(kit, region_maps, tmp_pat
                 kind="openai", model=model_name, url=server.url + ("/v1" if index % 4 == 0 else ""), send_image=send_image,
                 temperature=temperature, timeout_s=30, on_failure="raise", think=think, questions=questions,
             )  # fmt: skip
-            assert_same(interpret(description, analysis, config), reference)
+            assert_route(interpret(description, analysis, config))
             assert [(r.method, r.path) for r in server.requests] == [("POST", "/v1/chat/completions")], "I4"
             assert server.requests[0].json["model"] == model_name
             schema = server.requests[0].json["response_format"]["json_schema"]["schema"]
@@ -628,11 +657,12 @@ def test_bulk_the_same_reply_through_every_model_route(kit, region_maps, tmp_pat
 
             # 5. a custom backend
             backend = Canned(text)
-            assert_same(interpret(description, analysis, backend), reference)
+            assert_route(interpret(description, analysis, backend))
             assert len(backend.prompts) == 1, "I5: the backend is asked exactly once"
             assert backend.prompts[0] == build_prompt(description, analysis, True), "I5, I10: the full question with the picture"
             assert set(backend.prompts[0].json_schema["properties"]) == set(FIELDS), "I10"
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(f"reply {i}.txt" for i in range(44))
+    assert stands_kept >= 3, "some of the made-up replies should name another base than the description"
 
 
 # --------------------------------------------------------------------------
@@ -686,7 +716,7 @@ def test_bulk_replies_that_are_no_recipe_still_give_a_usable_recipe(kit, region_
             if count % 3 == 0:
                 assert result == parse_response(text, description, analysis), "R8"
             if count % 4 == 0:  # I8: nonsense from a model is not a failure
-                assert_same(interpret(description, analysis, Canned(text)), result)
+                assert_same(kit, interpret(description, analysis, Canned(text)), result, description, analysis)
             count += 1
     assert count == 288
 
@@ -959,12 +989,247 @@ def test_bulk_replies_never_spin_a_lopsided_drawing_nor_take_the_body_or_the_ite
         assert not kept & set(items), "R6: a stacked item ended up in a part"
         items_dropped += bool(items)
         if body is not None:
-            painted = any(body in part.regions for part in parts if part.build is Build.PAINT)
+            # (R11, revision 3.1: a part the reply wants to skip is read as a PAINT part)
+            painted = any(body in part.regions for part in parts if part.build in (Build.PAINT, Build.SKIP))
             assert (body in kept) is painted, "R6: the main body may be in a PAINT part and nowhere else"
             body_kept += painted
             body_dropped += not painted
     assert spun >= 80 and not_spun >= 80
     assert body_kept >= 20 and body_dropped >= 150 and items_dropped >= 60
+
+
+# --------------------------------------------------------------------------
+# Revision 3.1: the player's own words (I11, I12)
+# --------------------------------------------------------------------------
+def test_bulk_pawn_words_that_could_not_be_followed_are_reported(kit, region_maps, tmp_path):
+    """400 made-up descriptions around the keyword rules, for drawings that
+    can and cannot be spun - with nobody to ask, with a model that answers
+    and with a model that cannot be used: a warning has the word "spun"
+    whenever a pawn word was typed for a drawing that cannot be spun, and
+    never for a drawing that can."""
+    fake = make_fake("spun")
+    rnd = fake.random
+    reported = followed = 0
+    routes = Counter()
+    for index in range(400):
+        analysis = region_maps[index % len(region_maps)]
+        can_spin = kit.spinnable(analysis)
+        description, _ = keyword_description(fake, kit, can_spin)
+        baseline = baseline_recipe(description, analysis)
+        typed = keyword_description_has_pawn_word(description)
+        assert kit.says_pawn(description) is typed  # the two yardsticks of the tests agree
+
+        route = rnd.choice(["nobody", "nobody", "switched off", "answers", "answers", "missing file", "backend fails"])
+        if route == "nobody":
+            result = interpret(description, analysis)
+        elif route == "switched off":
+            result = interpret(description, analysis, ModelConfig(kind="none", questions=rnd.choice(["full", "basic"])))
+        elif route == "answers":
+            document, asked = make_reply(fake, [r.id for r in analysis.regions])
+            text = json.dumps(document)
+            result = interpret(description, analysis, Canned(text))
+            kit.check_result(result, text, baseline, analysis)
+            fields, verdict = kit.what_interpret_takes(asked, description, analysis)
+            kit.check_taken_over(result, fields, verdict, baseline)  # R4, R6, R9, I12
+        elif route == "missing file":
+            config = ModelConfig(kind="file", response_file=tmp_path / f"missing {index}.txt", questions=rnd.choice(["full", "basic"]))
+            result = interpret(description, analysis, config)
+        else:
+
+            class Broken:
+                def complete(self, prompt):
+                    raise RuntimeError(fake.sentence())
+
+            result = interpret(description, analysis, Broken())
+        if route != "answers":
+            kit.check_result(result, None, baseline, analysis)
+            assert result.recipe == baseline and result.source is RecipeSource.BASELINE
+        if route in ("missing file", "backend fails"):
+            assert any(w.startswith(MODEL_UNAVAILABLE_PREFIX) for w in result.warnings), f"I7: {result.warnings}"
+
+        where = f"{description!r} ({route}; symmetry {analysis.symmetry:.3f}, row solidity {analysis.row_solidity:.3f})"
+        if typed and not can_spin:
+            assert kit.spun_warnings(result), f'I11: no warning has the word "spun" - {where}: {result.warnings}'
+            reported += 1
+            routes[route] += 1
+        if can_spin:
+            assert not kit.spun_warnings(result), f"I11: nothing to report - {where}: {result.warnings}"
+            followed += typed
+    assert reported >= 60 and followed >= 60, "both sides of the spin guard should be well covered"
+    assert len(routes) == 5 and min(routes.values()) >= 5, f"every route should have had words to report: {dict(routes)}"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_bulk_a_stand_named_by_the_player_comes_first(kit, region_maps, tmp_path):
+    """180 made-up replies to made-up descriptions, most of which name a
+    stand - through a custom backend, a file and both kinds of server asked
+    the short question: the stand that was typed is the recipe's, a reply
+    naming another base loses just that (with a warning), a reply naming the
+    same base changes nothing, and everything else is taken over."""
+    fake = make_fake("stands")
+    rnd = fake.random
+    verdicts, routes = Counter(), Counter()
+    path = tmp_path / "reply.txt"
+    with kit.FakeServer() as server:
+        for index in range(180):
+            analysis = region_maps[index % len(region_maps)]
+            description, wanted = keyword_description(fake, kit, kit.spinnable(analysis))
+            baseline = baseline_recipe(description, analysis)
+            stand = kit.stand_asked_for(description)
+            assert stand is None or stand is wanted[2] is baseline.base  # B5, and the yardsticks of the tests agree
+
+            document, asked = make_reply(fake, [r.id for r in analysis.regions], literal_base=index % 6 == 0)
+            if "base" not in asked and rnd.random() < 0.6:
+                written, member = pick_word(fake, "base")
+                document["base"] = written
+                asked["base"] = member
+            silent = {key: value for key, value in document.items() if key.lower() != "base"}
+            sloppy = index % 5 == 2
+            fields, verdict = kit.what_interpret_takes(asked, description, analysis)
+            # mostly a custom backend; every tenth reply comes from a server, every twentieth from a file
+            route = {3: "ollama", 13: "openai", 7: "file"}.get(index % 20, "custom")
+
+            def ask(text: str):
+                if route == "custom":
+                    return interpret(description, analysis, Canned(text))
+                questions = rnd.choice(["full", "basic", "basic"])
+                if route == "file":
+                    path.write_text(text, encoding="utf-8", newline="")
+                    return interpret(description, analysis, ModelConfig(kind="file", response_file=path, questions=questions))
+                answer = kit.ollama_answer(text) if route == "ollama" else kit.openai_answer(text)
+                server.reset([answer])
+                config = ModelConfig(kind=route, model="m", url=server.url, timeout_s=30, on_failure="raise", questions=questions, send_image=False)
+                result = interpret(description, analysis, config)
+                assert len(server.requests) == 1
+                return result
+
+            text = write(document, python=sloppy, trailing=sloppy)
+            result = ask(text)
+            where = f"{description!r} ({route}), reply {text!r}"
+            kit.check_result(result, text, baseline, analysis)
+            kit.check_taken_over(result, fields, verdict, baseline)
+            assert_same(kit, result, parse_response(text, description, analysis), description, analysis)
+            if stand is not None:
+                assert result.recipe.base is stand, f"I12: {where}"
+            if verdict != "as said":
+                plain = ask(write(silent, python=sloppy, trailing=sloppy))
+                assert result.recipe == plain.recipe, f"I12: the rest of the reply is still used - {where}"
+                if verdict == "kept":
+                    assert result.used_fields == plain.used_fields, where
+                    assert set(result.warnings) - set(plain.warnings), f"I12: no warning says that the description's own words were kept - {where}"
+                elif silent:  # (a reply of the base alone has nothing to be compared with)
+                    assert sorted(result.warnings) == sorted(plain.warnings), f"I12: the same base earns no warning - {where}"
+            verdicts[verdict] += 1
+            routes[route] += verdict == "kept"
+    assert verdicts["kept"] >= 45 and verdicts["same"] >= 18 and verdicts["as said"] >= 30, dict(verdicts)
+    assert len(routes) == 4 and min(routes.values()) >= 2, f"every route should have kept some stands: {dict(routes)}"
+
+
+# --------------------------------------------------------------------------
+# Revision 3.1: answers that were cut off (R10), parts a model wants to leave out (R11)
+# --------------------------------------------------------------------------
+def test_bulk_answers_that_were_cut_off_are_used_as_far_as_they_were_finished(kit, region_maps):
+    """480 made-up answers in six languages, each cut at a made-up place (and
+    once more right where one of its members ends): what the model had
+    finished is used exactly as if it had been the whole reply, with one
+    "cut off" warning; an answer that arrived whole is never called cut off."""
+    layouts = sorted(kit.LAYOUTS)
+    before = ["", "", "```json\n", "```\n", "<think>hm, {\"style\": \"token\"} perhaps</think>\n"]
+    kinds = Counter()
+    count = 0
+    for locale in LOCALES:
+        fake = make_fake("cut off", locale=locale)
+        rnd = fake.random
+        for index in range(80):
+            analysis = region_maps[count % len(region_maps)]
+            description = reply_description(fake, kit)
+            baseline = baseline_recipe(description, analysis)
+            document, _ = make_reply(fake, [r.id for r in analysis.regions], literal_base=index % 4 == 0)
+            if index % 3 == 0:
+                document["subject"] = label(f"{fake.first_name()} {fake.last_name()} {fake.job()}", 80)
+            members = [(key.lower(), value) for key, value in document.items()]
+            if index % 5 == 0:
+                members.insert(rnd.randint(0, len(members)), ("confidence", rnd.randint(0, 99)))
+            answer = kit.write_answer(members, layouts[count % len(layouts)], python=index % 7 == 0)
+            if index % 4 == 1:
+                prefix = prose(fake) + "\n"
+            else:
+                prefix = before[count % len(before)]
+
+            def read(text: str, said: str, drawing):
+                if count % 10 == 0:  # every tenth answer comes from a model (I8, I10)
+                    return interpret(said, drawing, Canned(text))
+                return parse_response(text, said, drawing)
+
+            cuts = [rnd.randint(0, len(answer.text)), len(answer.text)]
+            ends = sorted({member.end for member in answer.members} | {end for member in answer.members if member.items for _, end in member.items})
+            if ends:
+                cuts.append(rnd.choice(ends) + rnd.choice([0, 0, 1, -1]))
+            for cut in cuts:
+                kinds[kit.check_cut(read, answer, max(0, cut), description, analysis, baseline, prefix)] += 1
+            count += 1
+    assert count == 480
+    assert kinds["complete"] >= 480 and kinds["used"] >= 400 and kinds["nothing finished"] >= 25 and kinds["nested"] >= 40, dict(kinds)
+
+
+def test_bulk_parts_a_model_wants_to_leave_out_stay_as_colour(kit, region_maps):
+    """300 made-up replies whose parts ask, in every spelling, to skip
+    something the player drew: every such part comes back as a PAINT part
+    with its regions - the main body included - and a warning says so."""
+    fake = make_fake("left out")
+    rnd = fake.random
+    skip_words = ["skip"] + sorted(word for word, member in BUILD_SYNONYMS.items() if member is Build.SKIP)
+    assert len(skip_words) == 5
+    with_body = 0
+    for index in range(300):
+        analysis = region_maps[index % len(region_maps)]
+        description = reply_description(fake, kit)
+        baseline = baseline_recipe(description, analysis)
+        body = kit.main_body(analysis)
+        own = [r.id for r in analysis.regions if r.layer == 0]  # the model may not place stacked items at all (R6)
+        if not own:
+            continue
+        chosen = rnd.sample(own, rnd.randint(1, min(len(own), 6)))
+        if body is not None and body not in chosen and rnd.random() < 0.5:
+            chosen.append(body)
+        rnd.shuffle(chosen)
+        skipped, painted, expected = [], [], []
+        while chosen:
+            take = rnd.randint(1, min(3, len(chosen)))
+            group, chosen = sorted(chosen[:take]), chosen[take:]
+            name = label(rnd.choice(PART_NAMES), 40)
+            item = {"name": name, "regions": [str(rid) if rnd.random() < 0.3 else rid for rid in group]}
+            if rnd.random() < 0.7:  # a part the model wants to leave out
+                skipped.append(dict(item, build=spell(fake, rnd.choice(skip_words))))
+                painted.append(dict(item, build="paint"))
+                expected.append((name, tuple(group), Build.PAINT))
+            else:
+                word, build = pick_word(fake, "build")
+                while build is Build.SKIP:  # a part the model wants built - any way but left out
+                    word, build = pick_word(fake, "build")
+                skipped.append(dict(item, build=word))
+                painted.append(dict(item, build=word))
+                group = [rid for rid in group if rid != body or build is Build.PAINT]  # R6: the main body stays
+                if group:
+                    expected.append((name, tuple(group), build))
+        if not any(item["build"] == "paint" and other["build"] != "paint" for item, other in zip(painted, skipped)):
+            continue
+        format_name = FILE_FORMATS[index % len(FILE_FORMATS)]
+        text = FORMATS[format_name]({"parts": skipped}, fake)
+        twin = FORMATS[format_name]({"parts": painted}, make_fake("left out twin", index))
+        if index % 10 == 0:
+            result = interpret(description, analysis, Canned(text))
+            wanted = interpret(description, analysis, Canned(twin))
+        else:
+            result = parse_response(text, description, analysis)
+            wanted = parse_response(twin, description, analysis)
+        kit.check_result(result, text, baseline, analysis)
+        assert [(part.name, tuple(sorted(part.regions)), part.build) for part in result.recipe.parts] == expected, f"R11: {text!r}"
+        assert result.recipe == wanted.recipe
+        assert result.used_fields == ("parts",)
+        assert len(result.warnings) > len(wanted.warnings), f"R11: no warning says that the model wanted to leave something out: {result.warnings}"
+        with_body += body is not None and any(body in regions for _, regions, _ in expected)
+    assert with_body >= 60, "the main body should often have been among the parts to be left out"
 
 
 # --------------------------------------------------------------------------

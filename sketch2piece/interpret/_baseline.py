@@ -26,7 +26,7 @@ from contracts.sketch import RegionKind
 
 from ._regions import Drawing, RegionFacts
 
-__all__ = ["baseline"]
+__all__ = ["baseline", "pawn_word", "stated_stand"]
 
 SUBJECT_CHARS = 80
 
@@ -48,6 +48,40 @@ _THIN = _appears(THIN_WORDS)
 _NO_BASE = _appears(NO_BASE_PHRASES)
 _SQUARE_BASE = _appears(SQUARE_BASE_PHRASES)
 _DISC_BASE = _appears(DISC_BASE_PHRASES)
+
+# rule B5, in its order: the first list with a phrase in the description wins
+_STANDS = (
+    (_NO_BASE, BaseShape.NONE),
+    (_SQUARE_BASE, BaseShape.SQUARE),
+    (_DISC_BASE, BaseShape.DISC),
+)
+
+
+def _as_typed(found: re.Match[str]) -> str:
+    """The words a pattern found, as the player typed them, single-spaced."""
+    return " ".join(found.group(0).split())
+
+
+def pawn_word(description: str) -> str | None:
+    """The first pawn word (rule B1) in an already cleaned description, as it
+    was typed - or None when there is none.  Says nothing about whether the
+    drawing can be spun."""
+    found = _PAWN.search(description)
+    return _as_typed(found) if found else None
+
+
+def stated_stand(description: str) -> tuple[BaseShape, str] | None:
+    """Rule B5: the stand an already cleaned description asks for in so many
+    words ("no base", "square base", "round stand", ...).
+
+    Returns ``(stand, the words that say so, as typed)`` - or None when the
+    description says nothing about the stand.
+    """
+    for pattern, stand in _STANDS:
+        found = pattern.search(description)
+        if found:
+            return stand, _as_typed(found)
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -217,12 +251,9 @@ def baseline(description: str, drawing: Drawing) -> Recipe:
     elif _THIN.search(description):
         thickness = Thickness.THIN
 
-    if _NO_BASE.search(description):
-        base = BaseShape.NONE
-    elif _SQUARE_BASE.search(description):
-        base = BaseShape.SQUARE
-    elif _DISC_BASE.search(description):
-        base = BaseShape.DISC
+    stated = stated_stand(description)
+    if stated is not None:
+        base = stated[0]
 
     return Recipe(
         subject=description[:SUBJECT_CHARS],

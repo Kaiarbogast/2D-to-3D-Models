@@ -11,7 +11,9 @@ sentence instead of a table of regions.
 
 Every word list in the instructions and in the schema is generated from the
 recipe's own enums, so the prompt can never drift away from what the recipe
-accepts.
+accepts.  One recipe word is deliberately NOT offered: the build "skip".  A
+model is never given the choice of leaving out something the player drew, so
+that word appears neither in the instructions nor in the reply schema.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import io
 import json
 from enum import Enum
 from functools import lru_cache
-from typing import Any, Sequence
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -29,6 +31,7 @@ from contracts.recipe import BackMode, BaseShape, Build, Layer, Style, Thickness
 from contracts.sketch import SketchAnalysis
 
 from ._regions import Drawing, RegionFacts
+from ._reply import MODEL_BUILDS
 
 __all__ = [
     "SYSTEM_PROMPT",
@@ -47,11 +50,12 @@ MAX_IMAGE_SIDE = 512
 # --------------------------------------------------------------------------
 # Standing instructions
 # --------------------------------------------------------------------------
-def _choices(enum_cls: type[Enum], notes: dict[Any, str] | None = None) -> str:
-    """'"a" (note), "b" or "c"' for all values of an enum, in its own order."""
+def _choices(members: Iterable[Enum], notes: dict[Any, str] | None = None) -> str:
+    """'"a" (note), "b" or "c"' for the given enum values (a whole enum, or
+    some of its members), in their own order."""
     notes = notes or {}
     items = []
-    for member in enum_cls:
+    for member in members:
         note = notes.get(member)
         items.append(f'"{member.value}" ({note})' if note else f'"{member.value}"')
     if len(items) == 1:
@@ -73,7 +77,6 @@ _BUILD_NOTES = {
     Build.LATHE: "own round turned shape",
     Build.SLAB: "own flat plate",
     Build.PAINT: "colour only",
-    Build.SKIP: "leave out",
 }
 _LAYER_NOTES = {
     Layer.FRONT: "on top of the body",
@@ -141,13 +144,14 @@ def _system_prompt() -> str:
         "(wings, a shield, a hat). Each part has",
         '  "name": what it is,',
         '  "regions": [region numbers],',
-        f'  "build": {_choices(Build, _BUILD_NOTES)},',
+        f'  "build": {_choices(MODEL_BUILDS, _BUILD_NOTES)},',
         f'  "thickness": {_choices(Thickness)},',
         f'  "layer": {_choices(Layer, _LAYER_NOTES)}.',
         "The biggest region is usually the main body: do not list it.",
+        "Every region stays on the piece: one you do not list is simply part of the main body.",
         '"inside region N" means the region lies completely within region N, like an eye on a face.',
         "Eyes, mouths, stripes, outlines and other markings are colour only: "
-        f'leave them out or use "{Build.PAINT.value}".',
+        f'do not list them, or use "{Build.PAINT.value}".',
         f'Wings, capes and tails stick out of the body and are usually "{Thickness.THIN.value}" '
         f'and "{Layer.BACK.value}". '
         f'Things held in front (shield, book) are "{Layer.FRONT.value}", '
@@ -186,8 +190,9 @@ def user_text(description: str, facts: Sequence[RegionFacts]) -> str:
 # --------------------------------------------------------------------------
 # Reply schema
 # --------------------------------------------------------------------------
-def _word(enum_cls: type[Enum]) -> dict[str, Any]:
-    return {"type": "string", "enum": [member.value for member in enum_cls]}
+def _word(members: Iterable[Enum]) -> dict[str, Any]:
+    """A word from a fixed list: a whole enum, or some of its members."""
+    return {"type": "string", "enum": [member.value for member in members]}
 
 
 def reply_schema() -> dict[str, Any]:
@@ -195,14 +200,15 @@ def reply_schema() -> dict[str, Any]:
 
     Kept to the plain subset (type / properties / enum / items / required)
     that the constrained-output engines of local model servers understand.
-    A new dict is returned on every call.
+    A part's ``build`` may be any recipe build except "skip" (see the top of
+    this file).  A new dict is returned on every call.
     """
     part = {
         "type": "object",
         "properties": {
             "name": {"type": "string"},
             "regions": {"type": "array", "items": {"type": "integer"}},
-            "build": _word(Build),
+            "build": _word(MODEL_BUILDS),
             "thickness": _word(Thickness),
             "layer": _word(Layer),
         },

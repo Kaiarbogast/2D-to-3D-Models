@@ -10,8 +10,12 @@ The contract is ``contracts/interpret.py``.  Four public functions:
                      always come back with a usable recipe
 
 Whoever answers - keyword, model or reply file - the piece stays what the
-player drew: a drawing that is not symmetric and solid is never spun, and the
-main body is never taken away or rebuilt as a part.
+player drew: a drawing that is not symmetric and solid is never spun, the
+main body is never taken away or rebuilt as a part, and a model can leave
+nothing out ("skip" is read as "paint").  What the player typed counts too:
+a stand asked for in so many words is kept whatever a model answers, and a
+"pawn" word that could not be followed is reported.  A model's answer that
+was cut off is used as far as it had got.
 
 Everything else in this package is private:
 

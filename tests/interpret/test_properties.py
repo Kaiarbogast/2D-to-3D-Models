@@ -290,6 +290,8 @@ def test_build_prompt_always_gives_a_valid_bundle(kit, description, params, incl
         lines = re.findall(rf"^{region.id}: .*$", bundle.user, flags=re.MULTILINE)
         assert len(lines) >= 1, f"no line for region {region.id}"
     assert bundle == build_prompt(description, analysis, include_image), "P5"
+    if "skip" not in description.casefold():  # P3 (revision 3.1): leaving something out is not on offer
+        assert "skip" not in bundle.system.lower() and "skip" not in bundle.user.lower(), "P3: the question mentions skip"
 
 
 word_characters = st.characters(categories=("Lu", "Ll", "Lo", "Nd", "Po", "Pd", "Sm", "Sc"))
@@ -667,6 +669,8 @@ def test_R4_R6_any_reply_shaped_object_gives_a_valid_result(kit, document, descr
     for field in ("style", "thickness", "base", "back"):
         if lower_keys.count(field) != 1 or field not in document:
             continue  # the same key twice in different letter case: either may win
+        if field == "base" and kit.may_ask_for_a_stand(description):
+            continue  # a stand named by the player comes first in ``interpret`` (I12, tested below); for a bare parse_response the contract does not say
         value = document[field]
         words = known_words(field)
         if isinstance(value, str) and value.isascii() and value.strip(" \t").lower() in words:
@@ -689,7 +693,9 @@ def test_R4_R6_any_reply_shaped_object_gives_a_valid_result(kit, document, descr
 @given(data=st.data(), params=analysis_params, python=st.booleans(), trailing=st.booleans())
 def test_R2_to_R7_a_well_formed_reply_is_taken_over_exactly(kit, data, params, python, trailing):
     analysis = kit.random_analysis(*params)
-    description = data.draw(st.sampled_from(["a happy dragon", "", "thin pawn on a square base", "red wings"]))
+    # (descriptions that name no stand: one that does keeps it through
+    # ``interpret`` whatever the reply says - I12, tested further down)
+    description = data.draw(st.sampled_from(["a happy dragon", "", "a thin pawn", "red wings"]))
     document, asked = data.draw(clean_replies([r.id for r in analysis.regions]))
     # revision 3: no PAWN for a drawing that cannot be spun (R9); the main body
     # only in PAINT parts and no regions of stacked items (R6)
@@ -704,6 +710,70 @@ def test_R2_to_R7_a_well_formed_reply_is_taken_over_exactly(kit, data, params, p
         assert getattr(result.recipe, field) == wanted, f"{field}: {text!r}"
     assert result.source is (RecipeSource.MODEL if expected else RecipeSource.BASELINE)
     assert result.raw_response == text
+
+
+# ---- revision 3.1: an answer that was cut off (R10) -----------------------------------
+OTHER_MEMBERS = [
+    ("version", 2),
+    ("confidence", 0.75),
+    ("mood", None),
+    ("ok", True),
+    ("tags", ["a", "b"]),
+    ("extra", {"k": [1, {"deep": "x"}]}),
+    ("note", 'a "quoted" {brace}, [bracket] and a back\\slash'),
+]
+BEFORE_THE_ANSWER = [
+    "",
+    "Sure! Here is the recipe:\n",
+    "```json\n",
+    "```\n",
+    '<think>Let me see. {"style": "token", "base": "square"} maybe.</think>\n',
+    "<THINK>hmm</THINK>\nAnswer:\n```json\n",
+]
+
+
+@MANY
+@given(
+    data=st.data(),
+    params=analysis_params,
+    layout=st.sampled_from(["compact", "tight", "pretty", "trailing"]),
+    python=st.booleans(),
+    prefix=st.sampled_from(BEFORE_THE_ANSWER),
+    others=st.lists(st.sampled_from(OTHER_MEMBERS), unique_by=lambda member: member[0], max_size=3),
+)
+def test_R10_an_answer_cut_anywhere_keeps_what_was_finished(kit, data, params, layout, python, prefix, others):
+    """Any tidy answer, written in any of four layouts, cut at any place: the
+    members that were finished are read exactly as if they had been the whole
+    reply - plus one "cut off" warning; nothing finished gives the baseline;
+    the complete answer is never called cut off.  (A cut inside an inner
+    object leaves several "{" open: only R1 is promised there.)"""
+    analysis = kit.random_analysis(*params)
+    description = data.draw(st.sampled_from(["a happy dragon", "", "a thin pawn", "red wings"]))
+    baseline = baseline_recipe(description, analysis)
+    document, _ = data.draw(clean_replies([r.id for r in analysis.regions]))
+    members = [(key.lower(), value) for key, value in document.items()]
+    for other in others:
+        members.insert(data.draw(st.integers(0, len(members))), other)
+    answer = kit.write_answer(members, layout, python)
+    assert kit.unclosed_braces(answer.text) == 0
+
+    cut = data.draw(st.integers(0, len(answer.text)))
+    kit.check_cut(parse_response, answer, cut, description, analysis, baseline, prefix)
+    # ... and a cut right at, just before or just after the end of something
+    ends = {member.end for member in answer.members} | {member.comma for member in answer.members if member.comma}
+    ends |= {end for member in answer.members if member.items for _, end in member.items}
+    if ends:
+        edge = data.draw(st.sampled_from(sorted(ends))) + data.draw(st.sampled_from([-1, 0, 1]))
+        kit.check_cut(parse_response, answer, max(0, min(edge, len(answer.text))), description, analysis, baseline, prefix)
+
+
+@SOME
+@given(text=st.text(max_size=200) | json_values.map(json.dumps), cut=st.floats(0.0, 1.0), params=analysis_params)
+def test_R10_R1_any_text_cut_anywhere_still_gives_a_valid_result(kit, text, cut, params):
+    analysis = kit.random_analysis(*params)
+    for arrived in (text[: int(cut * len(text))], "{" + text, '{"style": "token", ' + text):
+        result = parse_checked(kit, arrived, "a happy dragon", analysis)
+        assert result == parse_response(arrived, "a happy dragon", analysis), "R8"
 
 
 FULL = json.dumps(
@@ -925,14 +995,13 @@ class Scripted:
         return self.answer
 
 
-def assert_like_parse(result, text: str, description: str, analysis: SketchAnalysis) -> None:
+def assert_like_parse(kit, result, text: str, description: str, analysis: SketchAnalysis) -> None:
+    """The result of ``interpret`` is what ``parse_response`` makes of the same
+    reply - apart from what ``interpret`` adds on top (revision 3.1): the
+    warning of I11 and the stand of I12.  See ``kit.check_like_parse``."""
     expected = parse_response(text, description, analysis)
-    assert isinstance(result, InterpretResult)
-    assert result.recipe == expected.recipe
-    assert result.source is expected.source
-    assert result.used_fields == expected.used_fields
-    assert result.raw_response == expected.raw_response == text[:MAX_RESPONSE_CHARS]
-    assert set(expected.warnings) <= set(result.warnings)
+    assert expected.raw_response == text[:MAX_RESPONSE_CHARS]
+    kit.check_like_parse(result, expected, baseline_recipe(description, analysis), description, analysis)
 
 
 def assert_fell_back(kit, result, description: str, analysis: SketchAnalysis) -> None:
@@ -955,6 +1024,93 @@ def test_I1_without_a_model_the_result_is_the_baseline(kit, description, params)
         assert result.source is RecipeSource.BASELINE and result.raw_response is None
 
 
+# ---- revision 3.1: what interpret adds on top of a reply (I11, I12) -------------------
+SAID = [
+    None,  # nobody is asked
+    '{"style": "token"}',
+    '{"style": "pawn"}',
+    '{"style": " Lathe ", "thickness": "thin"}',
+    '{"thickness": "fat", "base": true}',
+    '{"base": "square"}',
+    "no idea",
+    "",
+]
+
+
+@MANY
+@given(tokens=st.lists(keyword_tokens, max_size=8), shape=shapes, said=st.sampled_from(SAID))
+def test_I11_a_pawn_word_that_could_not_be_followed_is_always_reported(kit, tokens, shape, said):
+    """Any description around the keyword rules, any drawing around the two
+    limits of B9, any answer (or nobody to ask): a warning has the word
+    "spun" whenever a pawn word was typed and the drawing cannot be spun -
+    and never when the drawing can be spun."""
+    description = " ".join(tokens)
+    analysis = kit.block(*shape)
+    can_spin = kit.spinnable(analysis)
+    baseline = baseline_recipe(description, analysis)
+    typed = _appears(PAWN_WORDS, description)
+    assert kit.says_pawn(description) is typed  # the two yardsticks of the tests agree
+
+    result = interpret(description, analysis, None if said is None else Scripted(answer=said))
+    kit.check_result(result, said, baseline, analysis)
+    if said is None:
+        assert result.recipe == baseline and result.source is RecipeSource.BASELINE
+    else:
+        assert_like_parse(kit, result, said, description, analysis)
+    where = f"{description!r}, symmetry {analysis.symmetry:.3f}, row solidity {analysis.row_solidity:.3f}, answer {said!r}"
+    if typed and not can_spin:
+        assert kit.spun_warnings(result), f'I11: no warning has the word "spun" - {where}: {result.warnings}'
+    if can_spin:
+        assert not kit.spun_warnings(result), f"I11: nothing to report - {where}: {result.warnings}"
+    # I12, as far as it shows here: a stand that was typed is the recipe's
+    if _phrase_appears(_PHRASES, description):
+        assert result.recipe.base is rules_restated(description, can_spin)[2], f"I12: {where}"
+
+
+@settings(max_examples=100, **COMMON)
+@given(
+    data=st.data(),
+    tokens=st.lists(keyword_tokens, max_size=5),
+    phrase=st.sampled_from(_PHRASES + ["", ""]),
+    params=analysis_params,
+    python=st.booleans(),
+    trailing=st.booleans(),
+)
+def test_I12_a_well_formed_reply_through_interpret_keeps_the_stand_that_was_typed(kit, data, tokens, phrase, params, python, trailing):
+    """Any tidy reply to any description around the keyword rules: everything
+    usable is taken over (R4, R6, R9) - except a base that differs from the
+    stand the player typed (I12), which costs a warning; the same base
+    changes nothing and costs none."""
+    description = " ".join(tokens + ([phrase] if phrase else []))
+    analysis = kit.random_analysis(*params)
+    baseline = baseline_recipe(description, analysis)
+    stand = kit.stand_asked_for(description)
+    assert (stand is not None) is _phrase_appears(_PHRASES, description)  # the two yardsticks of the tests agree
+    assert stand is None or baseline.base is stand  # B5
+
+    document, asked = data.draw(clean_replies([r.id for r in analysis.regions]))
+    fields, verdict = kit.what_interpret_takes(asked, description, analysis)
+    text = dump(document, python=python, trailing=trailing)
+    backend = Scripted(answer=text)
+    result = interpret(description, analysis, backend)
+    assert backend.calls == 1
+    kit.check_result(result, text, baseline, analysis)
+    kit.check_taken_over(result, fields, verdict, baseline)
+    assert_like_parse(kit, result, text, description, analysis)  # ... and I11
+    if kit.spinnable(analysis):
+        assert not kit.spun_warnings(result)
+
+    if verdict != "as said":
+        silent = {key: value for key, value in document.items() if key.lower() != "base"}
+        plain = interpret(description, analysis, Scripted(answer=dump(silent, python=python, trailing=trailing)))
+        assert result.recipe == plain.recipe, "I12: the rest of the reply is still used"
+        if verdict == "kept":
+            assert result.used_fields == plain.used_fields
+            assert set(result.warnings) - set(plain.warnings), f"I12: no warning says that the description's own words were kept: {result.warnings}"
+        elif silent:  # (a reply of the base alone has nothing to be compared with)
+            assert sorted(result.warnings) == sorted(plain.warnings), "I12: the same base earns no warning"
+
+
 @SOME
 @given(text=st.text(max_size=300) | json_values.map(json.dumps), description=descriptions, params=analysis_params)
 def test_I5_I8_whatever_text_a_backend_returns_goes_through_parse_response(kit, text, description, params):
@@ -962,7 +1118,7 @@ def test_I5_I8_whatever_text_a_backend_returns_goes_through_parse_response(kit, 
     backend = Scripted(answer=text)
     result = interpret(description, analysis, backend)
     assert backend.calls == 1
-    assert_like_parse(result, text, description, analysis)
+    assert_like_parse(kit, result, text, description, analysis)
     kit.check_result(result, text, baseline_recipe(description, analysis), analysis)
 
 
@@ -1018,7 +1174,7 @@ def test_I2_any_file_content_goes_through_parse_response(kit, tmp_path):
         path.write_bytes(content)
         text = content.decode("utf-8", errors="replace")
         result = interpret("a happy dragon", analysis, ModelConfig(kind="file", response_file=path, on_failure=mode))
-        assert_like_parse(result, text, "a happy dragon", analysis)
+        assert_like_parse(kit, result, text, "a happy dragon", analysis)
         assert path.read_bytes() == content
 
     run()
@@ -1068,12 +1224,12 @@ def test_I3_I4_I7_any_server_answer_gives_a_documented_outcome(kit):
             assert 1 <= len(server.requests) <= (1 if proper is not None else 4)
             assert all(r.method == "POST" for r in server.requests)
             if proper is not None:
-                assert_like_parse(result, proper, description, analysis)
+                assert_like_parse(kit, result, proper, description, analysis)
             elif result.raw_response is None:
                 assert mode == "fallback", "RAISE must raise when the model cannot be used"
                 assert_fell_back(kit, result, description, analysis)
             else:
-                assert_like_parse(result, result.raw_response, description, analysis)
+                assert_like_parse(kit, result, result.raw_response, description, analysis)
 
         run()
 
@@ -1112,7 +1268,7 @@ def test_I3_think_on_the_wire_is_the_configured_value_for_any_settings(kit):
                 retry = server.requests[1].json
                 assert "think" not in retry, "I3: the simpler retry body has no think"
                 assert retry["format"] == "json" and "images" not in retry["messages"][1]
-            assert_like_parse(result, reply, description, analysis)
+            assert_like_parse(kit, result, reply, description, analysis)
 
         run()
 

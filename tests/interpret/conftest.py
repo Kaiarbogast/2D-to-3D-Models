@@ -19,6 +19,16 @@ Contents
       region maps for them - ``block`` (drawings exactly on, just above and
       just below the two limits of B9), ``crown``, and drawings with items
       stacked on them (``dressed``, ``hat_first``, ``covered_base``)
+    * revision 3.1: what ``interpret`` adds on top of a reply - ``says_pawn``
+      and ``spun_warnings`` (rule I11), ``stand_asked_for`` (rules B5 / I12),
+      ``what_interpret_takes`` / ``check_taken_over`` (R6, R9 and I12 applied
+      to what a tidy reply asks for) and ``check_like_parse`` (a result of
+      ``interpret`` against what ``parse_response`` made of the same reply);
+      answers that were cut off (rule R10) - ``write_answer`` writes a JSON
+      object and remembers where every member ends, ``finished_members`` says
+      what counts of it after a cut, ``check_cut`` holds a result to that;
+      and ``what_survives`` now reads a part the model wanted to leave out as
+      a PAINT part (rule R11)
 """
 
 from __future__ import annotations
@@ -28,6 +38,7 @@ import os
 import re
 import socket
 import socketserver
+import string
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -37,6 +48,8 @@ import pytest
 
 from contracts.interpret import (
     DISC_BASE_PHRASES,
+    MAX_DESCRIPTION_CHARS,
+    MAX_RESPONSE_CHARS,
     NO_BASE_PHRASES,
     PAWN_WORDS,
     ROUND_WORDS,
@@ -48,7 +61,7 @@ from contracts.interpret import (
     InterpretResult,
     RecipeSource,
 )
-from contracts.recipe import Build, Part, Recipe, Style, Tuning
+from contracts.recipe import BaseShape, Build, Part, Recipe, Style, Tuning
 from contracts.sketch import MAX_REGIONS, RegionKind, SketchAnalysis
 
 FIELDS = ("subject", "style", "thickness", "base", "back", "parts")
@@ -346,13 +359,15 @@ def item_ids(analysis: SketchAnalysis) -> set[int]:
 
 
 def what_survives(expected: dict, analysis: SketchAnalysis) -> dict:
-    """R6 and R9 applied to what a well-formed reply asks for.
+    """R6, R9 and R11 applied to what a well-formed reply asks for.
 
     ``expected`` maps reply fields to the values a tidy reply states (parts as
     ``Part`` objects whose region ids exist and are claimed once).  Returned is
     what the module may take over: no PAWN style for a drawing that cannot be
-    spun; in the parts no ids of stacked items, the main body only in PAINT
-    parts, and no part that is left without regions."""
+    spun; a part the reply wanted to SKIP as a PAINT part (R11, revision 3.1:
+    a model cannot leave out what the player drew); in the parts no ids of
+    stacked items, the main body only in PAINT parts, and no part that is
+    left without regions."""
     out = dict(expected)
     if out.get("style") is Style.PAWN and not spinnable(analysis):
         del out["style"]
@@ -360,9 +375,10 @@ def what_survives(expected: dict, analysis: SketchAnalysis) -> dict:
         body, items = main_body(analysis), item_ids(analysis)
         kept = []
         for part in out["parts"]:
-            regions = tuple(r for r in part.regions if r not in items and not (r == body and part.build is not Build.PAINT))
+            build = Build.PAINT if part.build is Build.SKIP else part.build
+            regions = tuple(r for r in part.regions if r not in items and not (r == body and build is not Build.PAINT))
             if regions:
-                kept.append(Part(**{**part.model_dump(), "regions": regions}))
+                kept.append(Part(**{**part.model_dump(), "regions": regions, "build": build}))
         out["parts"] = tuple(kept)
     return out
 
@@ -721,9 +737,305 @@ def check_result(result, expected_raw, baseline: Recipe, analysis: SketchAnalysi
     if "parts" in used:
         stacked = item_ids(analysis) & set(claimed)
         assert not stacked, f"R6: regions {sorted(stacked)} belong to stacked items, yet the reply's parts kept them"
+        # revision 3.1: a model cannot leave out what the player drew
+        left_out = [part.name for part in recipe.parts if part.build is Build.SKIP]
+        assert not left_out, f"R11: the reply's parts {left_out} came back as SKIP parts"
 
     assert isinstance(result.warnings, tuple)
     assert all(isinstance(w, str) for w in result.warnings)
+
+
+# --------------------------------------------------------------------------
+# Revision 3.1: what ``interpret`` adds on top of a reply (I11, I12)
+# --------------------------------------------------------------------------
+_ASCII_LOWER = {ord(letter): ord(letter.lower()) for letter in string.ascii_uppercase}
+_PAWN_WORD = re.compile(r"(?<!\w)(?:%s)s?(?!\w)" % "|".join(re.escape(word) for word in PAWN_WORDS))
+_SPUN = re.compile(r"(?<![A-Za-z])spun(?![A-Za-z])", flags=re.IGNORECASE)
+_STANDS = ((NO_BASE_PHRASES, BaseShape.NONE), (SQUARE_BASE_PHRASES, BaseShape.SQUARE), (DISC_BASE_PHRASES, BaseShape.DISC))
+
+
+def says_pawn(description: str) -> bool:
+    """True when one of the PAWN_WORDS appears in a tidy description the way
+    the contract says: a whole word, in any letter case, optionally with a
+    plural "s"."""
+    return _PAWN_WORD.search(description.translate(_ASCII_LOWER)) is not None
+
+
+def stand_asked_for(description: str):
+    """Rule B5, written down a second time for tidy descriptions: the stand
+    the description asks for in so many words - NONE before SQUARE before
+    DISC - or None when no base phrase appears in it (its words in order, one
+    blank between them, whole words, any letter case)."""
+    text = description.translate(_ASCII_LOWER)
+    for phrases, member in _STANDS:
+        for phrase in phrases:
+            if re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text):
+                return member
+    return None
+
+
+def may_ask_for_a_stand(description: str) -> bool:
+    """A wide net: every base phrase has the letters "base" or "stand" in it.
+    A description without them certainly asks for no stand."""
+    text = description.casefold()
+    return "base" in text or "stand" in text
+
+
+def spun_warnings(result) -> list[str]:
+    """The warnings that contain the word "spun" (rule I11)."""
+    return [warning for warning in result.warnings if _SPUN.search(warning)]
+
+
+def what_interpret_takes(expected: dict, description: str, analysis: SketchAnalysis) -> tuple[dict, str]:
+    """R6, R9 and I12 applied to what a well-formed reply asks for, when the
+    reply goes through ``interpret`` with a tidy ``description``.
+
+    Returns the fields ``interpret`` may take over, and a verdict on the base:
+
+        "as said"  the description names no stand, or the reply no base:
+                   nothing changes
+        "kept"     the description names another stand than the reply: the
+                   reply's base is not taken and a warning says so (I12)
+        "same"     both name the same stand: nothing changes and no warning
+                   is earned (whether "base" is then listed in ``used_fields``
+                   the contract leaves open)
+    """
+    out = what_survives(expected, analysis)
+    stand = stand_asked_for(description)
+    if stand is None or "base" not in out:
+        return out, "as said"
+    if out["base"] is stand:
+        return out, "same"
+    del out["base"]
+    return out, "kept"
+
+
+def check_taken_over(result, fields: dict, verdict: str, baseline: Recipe) -> None:
+    """R4 for a result of ``interpret``: ``fields`` (from
+    ``what_interpret_takes``) were taken over, everything else is the
+    baseline's."""
+    wanted = tuple(field for field in FIELDS if field in fields)
+    if verdict == "same":  # "base" may or may not be listed
+        assert tuple(f for f in result.used_fields if f != "base") == tuple(f for f in wanted if f != "base")
+    else:
+        assert result.used_fields == wanted, f"used_fields {result.used_fields}, expected {wanted} (the base: {verdict})"
+    for field in FIELDS:
+        value = fields[field] if field in fields else getattr(baseline, field)
+        assert getattr(result.recipe, field) == value, f"{field} (the base: {verdict})"
+    assert result.source is (RecipeSource.MODEL if result.used_fields else RecipeSource.BASELINE)
+
+
+def check_like_parse(result, reference, baseline: Recipe, description: str, analysis: SketchAnalysis) -> None:
+    """I2-I5, I8, I10 for a result of ``interpret``: it is what
+    ``parse_response`` made of the same reply (``reference``) - apart from
+    the two things ``interpret`` adds on top (revision 3.1):
+
+        I11  a warning with the word "spun" when the description has a pawn
+             word but the drawing cannot be spun
+        I12  the stand the description asks for in so many words, whatever
+             the reply said about the base
+
+    ``baseline`` is ``baseline_recipe(description, analysis)``.  A route may
+    add warnings of its own, so the reference's warnings only have to be
+    included.  (Whether ``parse_response``, called on its own, applies I11
+    and I12 as well is not said; this check holds either way.)"""
+    assert isinstance(result, InterpretResult)
+    assert result.raw_response == reference.raw_response
+    missing = set(reference.warnings) - set(result.warnings)
+    assert not missing, f"warnings of parse_response that interpret lost: {sorted(missing)}"
+    assert result.source is (RecipeSource.MODEL if result.used_fields else RecipeSource.BASELINE)
+
+    tidy = len(description) <= MAX_DESCRIPTION_CHARS
+    if not may_ask_for_a_stand(description):
+        # no stand asked for: exactly what parse_response made of the reply
+        assert result.recipe == reference.recipe
+        assert result.used_fields == reference.used_fields
+        assert result.source is reference.source
+    else:
+        # everything but the base is what parse_response made of the reply
+        assert result.recipe.model_dump(exclude={"base"}) == reference.recipe.model_dump(exclude={"base"})
+        assert [f for f in result.used_fields if f != "base"] == [f for f in reference.used_fields if f != "base"]
+        stand = stand_asked_for(description) if tidy else None
+        if stand is not None:
+            assert baseline.base is stand, f"B5: {description!r} asks for the stand {stand.value!r}"
+            assert result.recipe.base is stand, (
+                f"I12: {description!r} asks for the stand {stand.value!r}, the recipe has {result.recipe.base.value!r}"
+            )
+            if "base" in result.used_fields:  # only a model that gave the same base may have it listed
+                assert "base" in reference.used_fields and reference.recipe.base is stand, "I12: a different base is not listed"
+        else:
+            # the letters are there, a clear phrase is not (a plural, unusual
+            # blanks, a description cut at the limit): either reading is fine
+            assert result.recipe.base in (reference.recipe.base, baseline.base)
+            if "base" in result.used_fields:
+                assert "base" in reference.used_fields and result.recipe.base is reference.recipe.base
+    if tidy and says_pawn(description) and not spinnable(analysis):
+        assert spun_warnings(result), (
+            f'I11: {description!r} has a pawn word, the drawing cannot be spun, but no warning has the word "spun": {result.warnings}'
+        )
+
+
+# --------------------------------------------------------------------------
+# Revision 3.1: answers that were cut off (R10)
+# --------------------------------------------------------------------------
+LAYOUTS = {
+    # name: (opening, between members, between key and value, closing)
+    "compact": ("{", ", ", ": ", "}"),
+    "tight": ("{", ",", ":", "}"),
+    "pretty": ("{\n  ", ",\n  ", ": ", "\n}"),
+    "trailing": ("{ ", " , ", " : ", ", }"),  # a comma after the last member (R3)
+}
+
+
+def _written(value, python: bool) -> str:
+    """One JSON value as text; with ``python`` the three literals the Python way (R3)."""
+    if value is True:
+        return "True" if python else "true"
+    if value is False:
+        return "False" if python else "false"
+    if value is None:
+        return "None" if python else "null"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_written(item, python) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{json.dumps(key)}: {_written(item, python)}" for key, item in value.items()) + "}"
+    return json.dumps(value)
+
+
+def write_answer(members, layout: str = "compact", python: bool = False) -> SimpleNamespace:
+    """A model's answer - one JSON object - written member by member, with a
+    note of where everything ends, so that a test can cut it anywhere and
+    still know what had been finished.
+
+    ``members`` is a list of ``(key, value)``.  Returned: ``text`` and, per
+    member, ``key`` (as written, with its quotes), ``value`` (as written),
+    ``start`` / ``end`` of the value in ``text``, ``closes`` (the value ends
+    with a closing quote or bracket of its own), ``comma`` (the position just
+    after the comma that follows the value, or None) and - for a ``parts``
+    list - ``items``: every item as written and where it ends."""
+    opening, between, colon, closing = LAYOUTS[layout]
+    text, laid = opening, []
+    for index, (key, value) in enumerate(members):
+        if index:
+            text += between
+        key_text = json.dumps(key)
+        text += key_text + colon
+        start = len(text)
+        items = None
+        if key == "parts" and isinstance(value, list):
+            items, value_text = [], "["
+            for position, item in enumerate(value):
+                value_text += ", " if position else ""
+                value_text += _written(item, python)
+                items.append((_written(item, python), start + len(value_text)))
+            value_text += "]"
+        else:
+            value_text = _written(value, python)
+        text += value_text
+        laid.append(
+            SimpleNamespace(key=key_text, value=value_text, start=start, end=len(text), closes=value_text[-1] in '"]}', comma=None, items=items)
+        )
+    text += closing
+    for member in laid:  # where is the comma after each value, if there is one?
+        rest = text[member.end :]
+        if rest.lstrip(" \n").startswith(","):
+            member.comma = member.end + rest.index(",") + 1
+    return SimpleNamespace(text=text, members=laid)
+
+
+def finished_members(answer: SimpleNamespace, cut: int):
+    """Rule R10, written down for an answer made by ``write_answer`` of which
+    only the first ``cut`` characters arrived: the text of a JSON object
+    holding just the members that count - or None when none does.
+
+        * a string, list or object counts once its closing quote or bracket
+          is there; any value counts once the comma after it is there;
+        * an unfinished ``parts`` list counts with the items that were
+          finished, when there is at least one;
+        * everything else is dropped."""
+    kept = []
+    for member in answer.members:
+        if (member.closes and member.end <= cut) or (member.comma is not None and member.comma <= cut):
+            kept.append(f"{member.key}: {member.value}")
+        elif member.items is not None and member.start < cut:
+            done = [item for item, end in member.items if end <= cut]
+            if done:
+                kept.append(f"{member.key}: [{', '.join(done)}]")
+    return "{" + ", ".join(kept) + "}" if kept else None
+
+
+def unclosed_braces(text: str) -> int:
+    """How many "{" of a JSON text are still open at its end (strings read as strings)."""
+    depth, in_string, escaped = 0, False, False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+    return depth
+
+
+def says_cut_off(result) -> list[str]:
+    """The warnings that contain the words "cut off" (rule R10)."""
+    return [warning for warning in result.warnings if "cut off" in warning.lower()]
+
+
+def check_cut(parse, answer: SimpleNamespace, cut: int, description: str, analysis: SketchAnalysis, baseline: Recipe, prefix: str = "") -> str:
+    """Rule R10 for one cut: ``prefix`` and the first ``cut`` characters of
+    ``answer`` (from ``write_answer``) are given to ``parse`` - the module's
+    ``parse_response`` - and the result is held to the rule.  ``prefix`` is
+    what came before the answer (prose, a closed think block, an opening code
+    fence) and holds no "{" of its own outside think blocks.
+
+    Returns what kind of cut it was:
+
+        "complete"          nothing is missing: never a "cut off" warning
+        "nothing finished"  no member counts: the baseline, with a warning (R2)
+        "used"              the finished members are read exactly as if the
+                            reply had been a JSON object holding just them -
+                            same recipe, same used_fields, same warnings -
+                            plus exactly one more warning with "cut off" in it
+        "nested"            the cut fell inside an inner object, so several
+                            "{" are open: the contract promises only R1 there
+    """
+    text = prefix + answer.text[:cut]
+    result = parse(text, description, analysis)
+    check_result(result, text[:MAX_RESPONSE_CHARS], baseline, analysis)  # R1, R7
+    if cut >= len(answer.text):
+        whole = parse(answer.text, description, analysis)
+        assert result.recipe == whole.recipe and result.used_fields == whole.used_fields
+        assert not says_cut_off(result), f"R10: a complete answer was called cut off: {result.warnings}"
+        return "complete"
+    if unclosed_braces(answer.text[:cut]) > 1:
+        return "nested"
+    as_if = finished_members(answer, cut)
+    if as_if is None:
+        assert result.recipe == baseline, f"R10 / R2: nothing was finished in {text!r}, yet the recipe is not the baseline"
+        assert result.used_fields == () and result.source is RecipeSource.BASELINE
+        assert result.warnings, f"R2: no warning for {text!r}"
+        return "nothing finished"
+    reference = parse(as_if, description, analysis)
+    where = f"the cut-off answer {text!r} should be read like {as_if!r}"
+    assert result.recipe == reference.recipe, f"R10: {where}"
+    assert result.used_fields == reference.used_fields, f"R10: {where}"
+    assert result.source is reference.source
+    extra = list(result.warnings)
+    for warning in reference.warnings:
+        assert warning in extra, f"R10: {where} - this warning is missing: {warning!r} (got {result.warnings})"
+        extra.remove(warning)
+    assert len(extra) == 1 and "cut off" in extra[0].lower(), (
+        f'R10: {where}, with exactly one more warning that has the words "cut off" - the additional warnings are {extra}'
+    )
+    return "used"
 
 
 @pytest.fixture(scope="session")
@@ -771,4 +1083,17 @@ def kit() -> SimpleNamespace:
         filler=filler,
         check_baseline=check_baseline,
         check_result=check_result,
+        says_pawn=says_pawn,
+        stand_asked_for=stand_asked_for,
+        may_ask_for_a_stand=may_ask_for_a_stand,
+        spun_warnings=spun_warnings,
+        what_interpret_takes=what_interpret_takes,
+        check_taken_over=check_taken_over,
+        check_like_parse=check_like_parse,
+        LAYOUTS=LAYOUTS,
+        write_answer=write_answer,
+        finished_members=finished_members,
+        unclosed_braces=unclosed_braces,
+        says_cut_off=says_cut_off,
+        check_cut=check_cut,
     )

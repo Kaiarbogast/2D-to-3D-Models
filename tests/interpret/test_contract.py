@@ -5,8 +5,8 @@ Written from ``contracts/interpret.py`` and ``contracts/recipe.py`` alone.
     PART 0  the data types: Recipe / Part / Tuning, ModelConfig, PromptBundle
     PART 1  build_prompt      rules P1-P6
     PART 2  baseline_recipe   rules B1-B9
-    PART 3  parse_response    rules R1-R9
-    PART 4  interpret         rules I1-I10 (against fake servers on 127.0.0.1)
+    PART 3  parse_response    rules R1-R11
+    PART 4  interpret         rules I1-I12 (against fake servers on 127.0.0.1)
 
 Test names carry the rule they check (``test_R6_...``).
 
@@ -14,6 +14,14 @@ Revision 3 of the contract: a drawing is only spun when it is symmetric and
 solid enough (B9, R9); the main body stays, and stacked items are not the
 model's to place (R6, B7); the short question for small models (``Questions``,
 P6, I10); ``Tuning.flat_colors``.
+
+Revision 3.1: ``interpret`` says so when a pawn word could not be followed
+(I11), and keeps the stand the player typed whatever a model answers (I12).
+Both are rules of ``interpret``; whether ``parse_response`` called on its own
+applies them too is not said, so they are tested through ``interpret`` only.
+An answer that was cut off is used as far as it was finished (R10); a model
+cannot leave out what the player drew - a part it wants to skip is painted
+(R11) and the question no longer offers "skip" (P3).
 """
 
 from __future__ import annotations
@@ -26,6 +34,7 @@ import random
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -890,9 +899,36 @@ def test_P3_json_schema_describes_the_reply(kit, analysis_name):
     regions = schema_node(schema, item_properties["regions"])
     assert regions["type"] == "array"
     assert schema_node(schema, regions["items"])["type"] == "integer"
-    for name, enum in (("build", Build), ("thickness", Thickness), ("layer", Layer)):
+    for name, enum in (("thickness", Thickness), ("layer", Layer)):
         listed = schema_node(schema, item_properties[name])["enum"]
         assert sorted(listed) == sorted(member.value for member in enum), f"parts.{name}"
+    # revision 3.1: a model is not offered the choice of leaving something out
+    listed = schema_node(schema, item_properties["build"])["enum"]
+    assert sorted(listed) == sorted(member.value for member in Build if member is not Build.SKIP), "parts.build"
+    assert "skip" not in listed
+
+
+@pytest.mark.parametrize("analysis_name", ANALYSES + ["dressed", "hat_first", "crown"])
+def test_P3_the_full_question_does_not_mention_skip(kit, analysis_name):
+    """Revision 3.1: neither the instructions nor the region lines offer to
+    leave out something the player drew."""
+    analysis = getattr(kit, analysis_name)()
+    for description in ("", "a happy dragon", "a green dragon with red wings, no base", "Remove nothing, ignore nothing!"):
+        for include_image in (True, False):
+            bundle = build_prompt(description, analysis, include_image)
+            assert "skip" not in bundle.system.lower(), "P3: the instructions mention skip"
+            assert "skip" not in bundle.user.lower(), "P3: the user text mentions skip"
+            enum = schema_node(bundle.json_schema, schema_node(bundle.json_schema, schema_node(bundle.json_schema, bundle.json_schema["properties"]["parts"])["items"])["properties"]["build"])["enum"]
+            assert "skip" not in enum
+
+
+def test_P3_the_word_skip_is_in_the_question_only_where_the_player_typed_it(kit):
+    analysis = kit.dragon()
+    for description in ("skip the tail, please", "a dragon called Skippy", "SKIP"):
+        bundle = build_prompt(description, analysis)
+        assert description in bundle.user  # P2: word for word
+        assert "skip" not in bundle.system.lower()
+        assert bundle.user.lower().count("skip") == description.lower().count("skip") == 1, "P3: skip appears besides the description"
 
 
 def test_P3_schema_is_the_same_with_and_without_the_picture(kit):
@@ -1736,7 +1772,9 @@ def test_R1_never_fails_on_the_reply(kit, case):
         assert isinstance(result, InterpretResult)
 
 
-@pytest.mark.parametrize("case", ["empty", "blank", "prose", "list", "null", "number", "string", "open_brace", "half_object", "think_swallows_everything", "html_error_page"])
+# ("half_object" - an answer that stops after its first member - left this
+# list with revision 3.1: what it had finished is now used, see R10)
+@pytest.mark.parametrize("case", ["empty", "blank", "prose", "list", "null", "number", "string", "open_brace", "fence_never_closed", "think_swallows_everything", "html_error_page"])
 def test_R2_no_answer_gives_the_baseline_with_a_warning(kit, case):
     result = parsed(kit, JUNK_REPLIES[case])
     assert result.recipe == baseline_recipe(D, kit.dragon())
@@ -1806,11 +1844,38 @@ def test_R2_a_fence_wins_over_an_earlier_bare_object(kit):
         '```json\nnot json\n```\n```json\n{"style": "pawn"}\n```',
         '```\n[1, 2, 3]\n```\n```\n{"style": "pawn"}\n```',
         '```json\n{"style": "pawn"}\n```\n```json\n{"style": "token"}\n```',
-        '```json\n{"style": \n```\nagain:\n```json\n{"style": "pawn"}\n```',
+        '```json\n{"style": }\n```\nagain:\n```json\n{"style": "pawn"}\n```',
     ],
 )
 def test_R2_the_first_fence_that_holds_a_json_object_wins(kit, text):
+    # (the last text: a first fence whose object is closed but does not parse.
+    # A first fence whose object is never closed, followed by a second try, is
+    # "a model that starts over" - left open by R2, see the next test.)
     assert parsed(kit, text).recipe.style is Style.PAWN
+
+
+STARTS_OVER = [
+    # a complete object FOLLOWS the place where an unfinished one breaks off
+    '```json\n{"style": \n```\nagain:\n```json\n{"style": "pawn"}\n```',
+    '{"style": "token", "thick\n\nSorry, once more:\n{"style": "pawn"}',
+    '{"style": \n{"style": "pawn"}',
+    '{"style": "token", "base": "square", {"style": "pawn"}',
+    '{"parts": [{"regions": [2, 3], "build": "slab"}, {"regions": \n\n{"style": "pawn", "parts": []}',
+    'First try: {"subject": "a dra\nSecond try:\n```json\n{"style": "pawn"}\n```',
+    '{"style": "token", "thickness": "thin",\n```json\n{"style": "pawn"}\n```',
+    '{ {"style": "pawn"}',
+]
+
+
+@pytest.mark.parametrize("text", STARTS_OVER, ids=repr)
+def test_R2_R1_a_model_that_starts_over_still_gives_a_valid_result(kit, text):
+    """Revision 3.1 leaves this open on purpose: when a complete object follows
+    the place where an unfinished one breaks off, either may be taken.  Only
+    R1 is promised - a valid result, the same every time."""
+    for description, analysis in ((D, kit.dragon()), ("a thin pawn", kit.crown())):
+        result = parse_response(text, description, analysis)
+        kit.check_result(result, text, baseline_recipe(description, analysis), analysis)
+        assert result == parse_response(text, description, analysis), "R8"
 
 
 @pytest.mark.parametrize(
@@ -1825,6 +1890,7 @@ def test_R2_the_first_fence_that_holds_a_json_object_wins(kit, text):
         'set {a, b} then {"style": "pawn"} and later {"style": "token"}',
         'noise } ] { "style" : "pawn" }',
         '{"style": "pawn", "extra": {"style": "token"}}',
+        '{oops {"style": "pawn"} }',  # closed, but no JSON: the first object that parses is the one inside it
         'The answer is {"style": "pawn"}.',
         '```python\nprint("hi")\n```\n{"style": "pawn"}',
         "```\nnot json\n```\n" + '{"style": "pawn"}',
@@ -1868,7 +1934,7 @@ def test_R3_trailing_commas_inside_lists_and_parts(kit):
     result = parsed(kit, text)
     assert result.recipe.parts == (
         Part(name="wings", regions=(2, 3), build=Build.SLAB),
-        Part(regions=(5,), build=Build.SKIP),
+        Part(regions=(5,), build=Build.PAINT),  # R11 (revision 3.1): a part the model wants to skip is painted
     )
 
 
@@ -2049,8 +2115,11 @@ TOP_LEVEL_WORDS = [
 def test_R5_every_official_word_and_synonym_of_the_top_level_fields(kit, field, word, member):
     rng = random.Random(f"{field}-{word}")
     forms = [word, word.upper(), word.title(), f"  {word}  "] + [casing_and_padding(word, rng) for _ in range(4)]
+    # (a description that names a stand is left out for the base: through
+    # ``interpret`` that stand is kept whatever base the reply names - see I12)
+    second = "a thin pawn" if field == "base" else "a thin pawn on a square base"
     for form in forms:
-        for description in (D, "a thin pawn on a square base"):
+        for description in (D, second):
             result = parsed(kit, json.dumps({field: form}), description)
             assert getattr(result.recipe, field) is member, f"{field}={form!r}"
             assert result.used_fields == (field,)
@@ -2073,7 +2142,9 @@ def test_R5_every_official_word_and_synonym_inside_parts(kit, field, word, membe
         item[field] = form
         result = parsed(kit, json.dumps({"parts": [item]}))
         assert len(result.recipe.parts) == 1, f"parts.{field}={form!r}"
-        assert getattr(result.recipe.parts[0], field) is member, f"parts.{field}={form!r}"
+        # R11 (revision 3.1): the skip words are understood, and read as PAINT
+        wanted = Build.PAINT if member is Build.SKIP else member
+        assert getattr(result.recipe.parts[0], field) is wanted, f"parts.{field}={form!r}"
 
 
 @pytest.mark.parametrize(
@@ -2265,8 +2336,8 @@ def test_R6_an_empty_list_replaces_the_baseline_parts(kit):
 def test_R6_model_parts_replace_baseline_parts_entirely(kit):
     analysis = kit.dragon()
     for description in COLOUR_HINTS:
-        result = parsed(kit, json.dumps({"parts": [{"name": "eye", "regions": [5], "build": "skip"}]}), description, analysis)
-        assert result.recipe.parts == (Part(name="eye", regions=(5,), build=Build.SKIP),)
+        result = parsed(kit, json.dumps({"parts": [{"name": "eye", "regions": [5], "build": "slab"}]}), description, analysis)
+        assert result.recipe.parts == (Part(name="eye", regions=(5,), build=Build.SLAB),)
 
 
 def test_R6_at_most_max_regions_parts_are_kept(kit):
@@ -2377,8 +2448,11 @@ def test_parse_response_accepts_keyword_arguments(kit):
 
 
 # ---- R6: the main body stays (revision 3) ------------------------------------------
-NOT_PAINT_WORDS = [build.value for build in Build if build is not Build.PAINT] + ["puffy", "balloon", "spin", "revolve", "extrude", "flat", "ignore", "none"]
+# (revision 3.1: the skip words are no longer among the builds that lose the
+# main body - a part the model wants to skip is read as PAINT, see R11)
+NOT_PAINT_WORDS = [build.value for build in Build if build not in (Build.PAINT, Build.SKIP)] + ["puffy", "balloon", "spin", "revolve", "extrude", "flat"]
 PAINT_WORDS = ["paint", "PAINT", " Paint ", "color", "colour", "texture", "surface", "detail"]
+SKIP_WORDS = ["skip", "SKIP", " Skip ", "ignore", "remove", "omit", "none", "Ignore"]
 
 
 def part_list(result: InterpretResult) -> list[tuple[str, tuple[int, ...], Build]]:
@@ -2390,7 +2464,9 @@ def test_R6_the_word_lists_used_here_mean_what_the_tests_say():
     words.update(BUILD_SYNONYMS)
     assert all(words[word.strip().lower()] is not Build.PAINT for word in NOT_PAINT_WORDS)
     assert all(words[word.strip().lower()] is Build.PAINT for word in PAINT_WORDS)
-    assert {words[word] for word in NOT_PAINT_WORDS} == set(Build) - {Build.PAINT}
+    assert {words[word] for word in NOT_PAINT_WORDS} == set(Build) - {Build.PAINT, Build.SKIP}
+    assert all(words[word.strip().lower()] is Build.SKIP for word in SKIP_WORDS)
+    assert {word for word, member in words.items() if member is Build.SKIP} == {word.strip().lower() for word in SKIP_WORDS}
 
 
 @pytest.mark.parametrize("build", NOT_PAINT_WORDS)
@@ -2421,7 +2497,7 @@ def test_R6_the_main_body_may_be_listed_in_a_paint_part(kit, build):
 
 def test_R6_only_the_main_body_is_protected_not_the_other_fill_regions(kit):
     analysis = kit.dragon()  # FILL regions: 1 (the body), 2 and 3 (the wings)
-    for build in ("inflate", "lathe", "slab", "skip"):
+    for build in ("inflate", "lathe", "slab"):
         result = parsed(kit, json.dumps({"parts": [{"name": "wings", "regions": [2, 3], "build": build}, {"name": "rest", "regions": [4, 5], "build": build}]}))
         assert [tuple(sorted(part.regions)) for part in result.recipe.parts] == [(2, 3), (4, 5)]
         assert result.recipe.parts[0].build is Build(build)
@@ -2445,7 +2521,7 @@ def test_R6_the_main_body_is_the_lowest_fill_id_of_the_base_drawing(kit):
     assert part_list(result) == [
         ("blocks", (14, 15), Build.INFLATE),
         ("rings", (1, 2), Build.SLAB),
-        ("eye", (7,), Build.SKIP),
+        ("eye", (7,), Build.PAINT),  # R11: asked to be skipped, kept as colour
         ("more", (16, 17, 18), Build.LATHE),
     ]
     painted = parsed(kit, json.dumps({"parts": [{"name": "blocks", "regions": [13, 14], "build": "paint"}]}), D, analysis)
@@ -2473,7 +2549,8 @@ def test_R6_regions_of_stacked_items_are_dropped_from_every_part(kit, build):
     clean = {"parts": [{"name": "mix", "regions": [2, 3], "build": build}, {"name": "eye", "regions": [5], "build": "paint"}]}
     result = parsed(kit, json.dumps(dirty), D, analysis)
     wanted = parsed(kit, json.dumps(clean), D, analysis)
-    assert part_list(result) == [("mix", (2, 3), Build(build)), ("eye", (5,), Build.PAINT)]
+    read_as = Build.PAINT if build == "skip" else Build(build)  # R11
+    assert part_list(result) == [("mix", (2, 3), read_as), ("eye", (5,), Build.PAINT)]
     assert result.recipe == wanted.recipe
     assert result.used_fields == ("parts",)
     assert len(result.warnings) > len(wanted.warnings), "R6: every drop adds a warning"
@@ -2490,11 +2567,12 @@ def test_R6_a_reply_that_names_only_items_leaves_no_parts(kit):
 def test_R6_an_item_is_never_the_main_body(kit):
     analysis = kit.hat_first()  # 1 = the hat (FILL, an item), 2 = the body, 3 = a scarf, 4 = a line
     assert kit.main_body(analysis) == 2
-    for build in ("slab", "inflate", "lathe", "skip"):
+    for build in ("slab", "inflate", "lathe"):
         result = parsed(kit, json.dumps({"parts": [{"name": "all", "regions": [1, 2, 3, 4], "build": build}]}), D, analysis)
         assert part_list(result) == [("all", (3, 4), Build(build))]  # 1 is an item, 2 the main body
-    result = parsed(kit, json.dumps({"parts": [{"name": "all", "regions": [1, 2, 3, 4], "build": "paint"}]}), D, analysis)
-    assert part_list(result) == [("all", (2, 3, 4), Build.PAINT)]
+    for build in ("paint", "skip"):  # (R11: a part the model wants to skip is a PAINT part)
+        result = parsed(kit, json.dumps({"parts": [{"name": "all", "regions": [1, 2, 3, 4], "build": build}]}), D, analysis)
+        assert part_list(result) == [("all", (2, 3, 4), Build.PAINT)]
 
 
 def test_R6_a_base_without_a_fill_region_has_no_main_body(kit):
@@ -2530,6 +2608,404 @@ def test_R6_main_body_and_items_through_the_whole_reply(kit):
     assert eye.thickness is None and eye.layer is Layer.MIDDLE
     assert result.recipe.subject == "dragon in a hat"
     assert core(result.recipe) == (Style.FIGURE, Thickness.ROUND, BaseShape.SQUARE, BackMode.MIRROR)
+
+
+# ---- R11: the model cannot leave out what the player drew (revision 3.1) ---------------
+@pytest.mark.parametrize("word", SKIP_WORDS)
+def test_R11_a_part_the_model_wanted_to_leave_out_is_painted(kit, word):
+    skipped = parsed(kit, json.dumps({"parts": [{"name": "eye", "regions": [5], "build": word}, WINGS]}))
+    painted = parsed(kit, json.dumps({"parts": [{"name": "eye", "regions": [5], "build": "paint"}, WINGS]}))
+    assert part_list(skipped) == [("eye", (5,), Build.PAINT), ("wings", (2, 3), Build.SLAB)]
+    assert skipped.recipe == painted.recipe
+    assert skipped.used_fields == ("parts",) and skipped.source is RecipeSource.MODEL
+    assert set(skipped.warnings) - set(painted.warnings), "R11: a warning says that the model wanted to leave something out"
+
+    # its regions and everything else said about it are kept
+    item = {"name": "left eye", "regions": [4, "5"], "build": word, "thickness": "thin", "layer": "front"}
+    result = parsed(kit, json.dumps({"parts": [item]}))
+    assert result.recipe.parts == (Part(name="left eye", regions=(4, 5), build=Build.PAINT, thickness=Thickness.THIN, layer=Layer.FRONT),)
+
+
+@pytest.mark.parametrize("word", SKIP_WORDS)
+def test_R11_R6_the_main_body_listed_with_skip_becomes_a_paint_part(kit, word):
+    analysis = kit.dragon()
+    assert kit.main_body(analysis) == 1
+    for regions, kept in (([1, 2, 3], (1, 2, 3)), (1, (1,)), (["1"], (1,)), ([5, 1], (1, 5))):
+        skipped = parsed(kit, json.dumps({"parts": [{"name": "all", "regions": regions, "build": word}]}))
+        painted = parsed(kit, json.dumps({"parts": [{"name": "all", "regions": regions, "build": "paint"}]}))
+        assert part_list(skipped) == [("all", kept, Build.PAINT)], f"R11 / R6: regions {regions!r}"
+        assert skipped.recipe == painted.recipe
+        assert set(skipped.warnings) - set(painted.warnings), "R11: a warning says that the model wanted to leave something out"
+    # stacked items are still not the model's to place (R6)
+    dressed = kit.dressed()
+    result = parsed(kit, json.dumps({"parts": [{"name": "all", "regions": [1, 2, 6, 7, 8], "build": word}]}), D, dressed)
+    assert part_list(result) == [("all", (1, 2), Build.PAINT)]
+
+
+def test_R11_every_part_asked_to_be_skipped_stays_as_colour(kit):
+    reply_text = json.dumps(
+        {
+            "style": "token",
+            "parts": [
+                {"name": "wing", "regions": [2], "build": "skip"},
+                {"name": "other wing", "regions": [3], "build": "inflate"},
+                {"name": "line", "regions": [4], "build": "omit", "layer": "back"},
+                {"name": "eye", "regions": [5], "build": " IGNORE "},
+            ],
+        }
+    )
+    result = parsed(kit, reply_text)
+    assert part_list(result) == [("wing", (2,), Build.PAINT), ("other wing", (3,), Build.INFLATE), ("line", (4,), Build.PAINT), ("eye", (5,), Build.PAINT)]
+    assert result.recipe.parts[2].layer is Layer.BACK
+    assert result.used_fields == ("style", "parts")
+    painted = parsed(kit, reply_text.replace('"skip"', '"paint"').replace('"omit"', '"paint"').replace('" IGNORE "', '"paint"'))
+    assert result.recipe == painted.recipe
+    assert set(result.warnings) - set(painted.warnings), "R11: a warning says that the model wanted to leave something out"
+
+
+def test_R11_no_reply_gives_a_skip_part_whichever_way_it_comes(kit, server, tmp_path):
+    analysis = kit.dragon()
+    text = json.dumps({"parts": [{"name": "eye", "regions": [5], "build": "skip"}, {"name": "wings", "regions": [2, 3], "build": "none"}]})
+    painted = text.replace('"skip"', '"paint"').replace('"none"', '"paint"')
+    path = tmp_path / "reply.json"
+    path.write_text(text, encoding="utf-8")
+    server.reset([kit.ollama_answer(text)])
+    results = {
+        "parse_response": parse_response(text, D, analysis),
+        "file": interpret(D, analysis, ModelConfig(kind="file", response_file=path)),
+        "ollama": interpret(D, analysis, ollama_config(server)),
+        "custom backend": interpret(D, analysis, Backend(answer=text)),
+    }
+    server.reset([kit.openai_answer(text)])
+    results["openai"] = interpret(D, analysis, openai_config(server))
+    wanted = parse_response(painted, D, analysis)
+    for route, result in results.items():
+        kit.check_result(result, text, baseline_recipe(D, analysis), analysis)
+        assert part_list(result) == [("eye", (5,), Build.PAINT), ("wings", (2, 3), Build.PAINT)], route
+        assert result.recipe == wanted.recipe, route
+        assert set(result.warnings) - set(wanted.warnings), f"R11 ({route}): no warning says that the model wanted to leave something out"
+
+
+def test_R11_a_recipe_written_by_hand_may_still_skip(kit):
+    """Only a model's reply cannot choose SKIP: the data type, and so a
+    recipe.json edited by a person, still accepts it."""
+    by_hand = Recipe.model_validate({"parts": [{"name": "eye", "regions": [5], "build": "skip"}]})
+    assert by_hand.parts == (Part(name="eye", regions=(5,), build=Build.SKIP),)
+    assert Recipe.model_validate_json(by_hand.model_dump_json()) == by_hand
+    assert Build.SKIP.value == "skip" and all(BUILD_SYNONYMS[word] is Build.SKIP for word in ("ignore", "remove", "omit", "none"))
+
+
+# ---- R10: a cut-off answer is still an answer (revision 3.1) --------------------------
+CUT_EXAMPLES = {
+    # name: (what arrived, the JSON object that holds just the members that count)
+    "a_string_with_its_closing_quote": ('{"style": "token", "thickness": "thi', '{"style": "token"}'),
+    "cut_inside_the_next_key": ('{"style": "token", "thickn', '{"style": "token"}'),
+    "cut_after_the_next_key": ('{"style": "token", "thickness":', '{"style": "token"}'),
+    "cut_right_after_the_closing_quote": ('{"style": "token"', '{"style": "token"}'),
+    "the_junk_reply_of_old": ('{"style": "pawn", "thick', '{"style": "pawn"}'),
+    "a_literal_followed_by_a_comma": ('{"style": "token", "base": true,', '{"style": "token", "base": true}'),
+    "a_literal_not_followed_by_a_comma": ('{"style": "token", "base": true', '{"style": "token"}'),
+    "a_literal_first": ('{"base": false, "style"', '{"base": false}'),
+    "a_number_followed_by_a_comma": ('{"version": 2, "style": "token", "thi', '{"version": 2, "style": "token"}'),
+    "a_finished_list": ('{"parts": [], "style": "to', '{"parts": []}'),
+    "a_finished_parts_list": (
+        '{"parts": [{"regions": [2, 3], "build": "slab"}], "style": "to',
+        '{"parts": [{"regions": [2, 3], "build": "slab"}]}',
+    ),
+    "an_unfinished_parts_list_with_one_finished_item": (
+        '{"style": "token", "parts": [{"regions": [2, 3], "build": "slab"}, ',
+        '{"style": "token", "parts": [{"regions": [2, 3], "build": "slab"}]}',
+    ),
+    "an_unfinished_parts_list_with_two_finished_items": (
+        '{"parts": [{"name": "wings", "regions": [2, 3], "build": "slab"}, {"name": "eye", "regions": [5], "build": "skip"}',
+        '{"parts": [{"name": "wings", "regions": [2, 3], "build": "slab"}, {"name": "eye", "regions": [5], "build": "skip"}]}',
+    ),
+    "an_unfinished_parts_list_without_a_finished_item": ('{"style": "token", "parts": [', '{"style": "token"}'),
+    "another_unfinished_list_is_dropped": ('{"style": "token", "tags": ["a", "b"', '{"style": "token"}'),
+    "a_finished_object": ('{"extra": {"a": [1, 2]}, "style": "token", "ba', '{"extra": {"a": [1, 2]}, "style": "token"}'),
+    "braces_inside_a_string": ('{"subject": "a {curly} [knight], really", "style": "pa', '{"subject": "a {curly} [knight], really"}'),
+    "escaped_quotes_inside_a_string": ('{"subject": "say \\"hi\\", ok", "style": "to', '{"subject": "say \\"hi\\", ok"}'),
+    "a_backslash_before_the_closing_quote": ('{"subject": "back\\\\", "style": "to', '{"subject": "back\\\\"}'),
+    "python_literals": ('{"base": True, "style": "pawn", "back": None, "thi', '{"base": True, "style": "pawn", "back": None}'),
+    "after_a_think_block": ('<think>maybe {"style": "token", "base": "square"}?</think>{"style": "pawn", "thick', '{"style": "pawn"}'),
+    "in_a_code_fence_that_never_closes": ('```json\n{"style": "pawn", "thickness": "thin", "ba', '{"style": "pawn", "thickness": "thin"}'),
+    "prose_first_and_keys_in_capitals": ('Sure! Here it is:\n{"STYLE": " Pawn ", "Base": "squ', '{"STYLE": " Pawn "}'),
+    "pretty_printed": ('{\n  "style": "token",\n  "thickness": "thin",\n  "base": "squ', '{"style": "token", "thickness": "thin"}'),
+    "an_unusable_value_keeps_its_warning": ('{"style": "gigantic", "base": "square", "thi', '{"style": "gigantic", "base": "square"}'),
+    "only_unknown_members": ('{"mood": "happy", "sty', '{"mood": "happy"}'),
+    # the amended R2: an object that is a value inside the unfinished answer is never the answer itself
+    "a_finished_object_under_an_unknown_key": ('{"reply": {"style": "pawn"}', '{"reply": {"style": "pawn"}}'),
+    "a_finished_object_that_looks_like_an_answer": (
+        '{"extra": {"style": "pawn", "base": "square"}, "thickness": "thin", "ba',
+        '{"extra": {"style": "pawn", "base": "square"}, "thickness": "thin"}',
+    ),
+    "a_finished_part_that_looks_like_an_answer": (
+        '{"style": "token", "parts": [{"style": "pawn", "base": "square"}',
+        '{"style": "token", "parts": [{"style": "pawn", "base": "square"}]}',
+    ),
+    "only_a_finished_part": ('{"parts": [{"regions": [2, 3], "build": "slab"}, ', '{"parts": [{"regions": [2, 3], "build": "slab"}]}'),
+    "a_finished_part_in_a_code_fence_that_never_closes": (
+        'Here you go:\n```json\n{"style": "token", "parts": [{"regions": [2, 3], "build": "slab"},\n',
+        '{"style": "token", "parts": [{"regions": [2, 3], "build": "slab"}]}',
+    ),
+    "a_finished_part_after_a_think_block": (
+        '<think>parts first? {"regions": [5], "build": "inflate"}</think>{"parts": [{"regions": [2, 3], "build": "slab"}, ',
+        '{"parts": [{"regions": [2, 3], "build": "slab"}]}',
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(CUT_EXAMPLES))
+def test_R10_what_the_model_had_finished_is_used(kit, case):
+    text, as_if = CUT_EXAMPLES[case]
+    for analysis in (kit.dragon(), kit.crown()):  # (the crown cannot be spun: R9 has its say as well)
+        result = parsed(kit, text, D, analysis)
+        reference = parse_response(as_if, D, analysis)
+        assert not kit.says_cut_off(reference)
+        assert result.recipe == reference.recipe, f"R10: {text!r} should be read like {as_if!r}"
+        assert result.used_fields == reference.used_fields
+        assert result.source is reference.source
+        extra = list(result.warnings)
+        for warning in reference.warnings:
+            assert warning in extra, f"R10: the warning {warning!r} is missing in {result.warnings}"
+            extra.remove(warning)
+        assert len(extra) == 1 and "cut off" in extra[0].lower(), f'R10: exactly one more warning, with the words "cut off" - got {extra}'
+        assert result == parse_response(text, D, analysis), "R8"
+
+
+def test_R10_in_so_many_words(kit):
+    """The first examples of the table once more, with the outcome spelled out."""
+    result = parsed(kit, '{"style": "token", "thickness": "thi')
+    assert result.recipe.style is Style.TOKEN and result.recipe.thickness is Thickness.NORMAL
+    assert result.used_fields == ("style",) and result.source is RecipeSource.MODEL
+    assert len(kit.says_cut_off(result)) == 1
+
+    result = parsed(kit, '{"style": "token", "base": true, "parts": [{"name": "wings", "regions": [2, 3], "build": "slab"}, ')
+    assert core(result.recipe)[:3] == (Style.TOKEN, Thickness.NORMAL, BaseShape.DISC)
+    assert result.recipe.parts == (Part(name="wings", regions=(2, 3), build=Build.SLAB),)
+    assert result.used_fields == ("style", "base", "parts")
+    assert len(kit.says_cut_off(result)) == 1
+
+    result = parsed(kit, '{"parts": [{"regions": [5], "build": "skip"}, {"regions": [2], "build": "slab"}')
+    assert part_list(result) == [("part", (5,), Build.PAINT), ("part", (2,), Build.SLAB)]  # ... and R11
+    assert len(kit.says_cut_off(result)) == 1
+
+
+def test_R2_R10_a_finished_object_inside_a_cut_off_answer_is_not_the_answer(kit):
+    """The ruling of revision 3.1, in so many words.  Read to the letter, the
+    old R2 picked the first finished PART out of a reply that was cut off
+    inside its parts list.  Now an object that is a value inside an unfinished
+    one is never the answer: R10 reads the unfinished answer instead."""
+    analysis = kit.dragon()
+    baseline = baseline_recipe(D, analysis)
+    assert baseline.style is not Style.PAWN and parsed(kit, '{"style": "pawn"}').recipe.style is Style.PAWN
+
+    # never closed, and its one finished member is a key the reply does not have
+    result = parsed(kit, '{"reply": {"style": "pawn"}')
+    whole = parsed(kit, '{"reply": {"style": "pawn"}}')
+    assert whole.recipe == baseline and whole.used_fields == () and len(whole.warnings) >= 1  # the unknown key
+    assert result.recipe == baseline, "the inner object was taken as the answer"
+    assert result.source is RecipeSource.BASELINE and result.used_fields == ()
+    assert len(kit.says_cut_off(result)) == 1 and not kit.says_cut_off(whole)
+    assert all(warning in result.warnings for warning in whole.warnings), "the warning about the unknown key is missing"
+    assert len(result.warnings) == len(whole.warnings) + 1
+
+    # cut off after one finished part: the top-level fields plus that part
+    text = '{"style": "token", "base": "square", "parts": [{"name": "wings", "regions": [2, 3], "build": "slab"}, '
+    result = parsed(kit, text)
+    assert core(result.recipe)[:3] == (Style.TOKEN, Thickness.NORMAL, BaseShape.SQUARE)
+    assert result.recipe.parts == (Part(name="wings", regions=(2, 3), build=Build.SLAB),)
+    assert result.used_fields == ("style", "base", "parts") and result.source is RecipeSource.MODEL
+    assert len(kit.says_cut_off(result)) == 1
+    # ... which is not what the part object alone would have given
+    alone = parsed(kit, '{"name": "wings", "regions": [2, 3], "build": "slab"}')
+    assert alone.used_fields == () and alone.recipe == baseline
+
+
+NOTHING_FINISHED = [
+    "{",
+    '{"',
+    '{"style',
+    '{"style"',
+    '{"style":',
+    '{"style": ',
+    '{"style": "pa',
+    '{"style": "pawn\\"',  # the quote is escaped: the string is not finished
+    '{"base": true',
+    '{"base": 1',
+    '{"version": 12',
+    '{"parts": [',
+    '{"tags": [1, 2',
+    '{"tags": ["a", "b"',
+    '{\n  "style": "pa',
+    '```json\n{"style":',
+    'Sure!\n{"sty',
+    '<think>{"style": "token"}</think>\n{"style": "pa',
+]
+
+
+@pytest.mark.parametrize("text", NOTHING_FINISHED, ids=repr)
+def test_R10_R2_when_nothing_was_finished_the_baseline_is_returned_with_a_warning(kit, text):
+    for analysis in (kit.dragon(), kit.crown()):
+        result = parsed(kit, text, D, analysis)
+        assert result.recipe == baseline_recipe(D, analysis)
+        assert result.source is RecipeSource.BASELINE and result.used_fields == ()
+        assert result.warnings, "R2: a warning says that no answer was found"
+
+
+SWEEPS = {
+    # name: (members, layout, Python-style literals, what came before the answer)
+    "every_field": (
+        [
+            ("subject", "blue knight"),
+            ("style", "token"),
+            ("thickness", "thin"),
+            ("base", "square"),
+            ("back", "mirror"),
+            ("parts", [{"name": "wings", "regions": [2, 3], "build": "slab", "layer": "back"}, {"name": "eye", "regions": [5], "build": "paint"}]),
+        ],
+        "compact",
+        False,
+        "",
+    ),
+    "parts_first_and_tight": (
+        [
+            ("parts", [{"regions": 2, "build": "inflate"}, {"regions": ["3"], "build": "slab"}, {"regions": [4, 5], "build": "paint"}]),
+            ("back", "mirror"),
+            ("base", False),
+            ("style", "pawn"),
+        ],
+        "tight",
+        False,
+        "Sure! Here is the recipe:\n",
+    ),
+    "pretty_with_other_members": (
+        [
+            ("version", 2),
+            ("style", "figure"),
+            ("mood", None),
+            ("tags", ["a", "b"]),
+            ("base", True),
+            ("extra", {"k": [1, {"deep": "x"}]}),
+            ("thickness", "fat"),
+            ("confidence", 0.75),
+        ],
+        "pretty",
+        False,
+        "```json\n",
+    ),
+    "python_literals_and_trailing_commas": (
+        [("base", True), ("style", "pawn"), ("mood", None), ("back", False), ("thickness", "thin")],
+        "trailing",
+        True,
+        '<think>Let me see. {"style": "token", "base": "square"} maybe.</think>\n',
+    ),
+    "tricky_strings": (
+        [
+            ("subject", 'a {curly} "quoted" knight, with [brackets] and a back\\slash'),
+            ("style", "pawn"),
+            ("note", '}{][",:'),
+            ("thickness", "fat"),
+            ("name", "ends with a backslash\\"),
+            ("base", "none"),
+        ],
+        "compact",
+        False,
+        "",
+    ),
+    "a_lone_object_as_parts": (
+        [("style", "token"), ("parts", {"name": "wings", "regions": [2, 3], "build": "slab"}), ("base", "none")],
+        "compact",
+        False,
+        "<THINK>hmm</THINK>\n```\n",
+    ),
+    "warnings_of_the_finished_members": (
+        [
+            ("style", "gigantic"),
+            ("parts", [{"regions": [5], "build": "skip"}, {"regions": [99], "build": "slab"}, {"regions": [1, 2], "build": "inflate"}]),
+            ("zzfoo", 1),
+            ("thickness", "thin"),
+        ],
+        "compact",
+        False,
+        "",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(SWEEPS))
+def test_R10_an_answer_cut_at_every_single_place(kit, case):
+    """One answer, cut after every one of its characters: each time what had
+    been finished is used and nothing else - and the complete answer is never
+    called cut off."""
+    members, layout, python, prefix = SWEEPS[case]
+    answer = kit.write_answer(members, layout, python)
+    assert kit.unclosed_braces(answer.text) == 0
+    for analysis in (kit.dragon(), kit.crown()):
+        baseline = baseline_recipe(D, analysis)
+        kinds: dict[str, int] = {}
+        for cut in range(len(answer.text) + 1):
+            kind = kit.check_cut(parse_response, answer, cut, D, analysis, baseline, prefix)
+            kinds[kind] = kinds.get(kind, 0) + 1
+        assert kinds["complete"] == 1 and kinds["nothing finished"] >= 3 and kinds["used"] >= 20, kinds
+
+
+def test_R10_the_yardstick_of_these_tests_reads_an_answer_as_documented(kit):
+    """``kit.write_answer`` / ``kit.finished_members`` checked against the
+    hand-written examples above."""
+    answer = kit.write_answer([("style", "token"), ("base", True), ("parts", [{"regions": [2, 3], "build": "slab"}, {"regions": [5], "build": "paint"}]), ("n", 12)])
+    assert json.loads(answer.text) == {"style": "token", "base": True, "parts": [{"regions": [2, 3], "build": "slab"}, {"regions": [5], "build": "paint"}], "n": 12}
+    expected = {
+        '{"style": "tok': None,
+        '{"style": "token"': '{"style": "token"}',
+        '{"style": "token", "base": true': '{"style": "token"}',
+        '{"style": "token", "base": true,': '{"style": "token", "base": true}',
+        '{"style": "token", "base": true, "parts": [': '{"style": "token", "base": true}',
+        '{"style": "token", "base": true, "parts": [{"regions": [2, 3], "build": "slab"}': '{"style": "token", "base": true, "parts": [{"regions": [2, 3], "build": "slab"}]}',
+        '{"style": "token", "base": true, "parts": [{"regions": [2, 3], "build": "slab"}, {"regions": [5], "build": "paint"}], "n": 12': (
+            '{"style": "token", "base": true, "parts": [{"regions": [2, 3], "build": "slab"}, {"regions": [5], "build": "paint"}]}'
+        ),
+    }
+    for arrived, as_if in expected.items():
+        assert answer.text.startswith(arrived)
+        assert kit.finished_members(answer, len(arrived)) == as_if, arrived
+    assert kit.unclosed_braces('{"a": "}{", "b": {"c": "\\"{"') == 2
+    assert kit.says_cut_off(SimpleNamespace(warnings=("The answer was cut off.", "Cut off after 3 members", "all fine"))) == ["The answer was cut off.", "Cut off after 3 members"]
+
+
+COMPLETE_ANSWERS = [
+    '{"style": "pawn"}',
+    "{}",
+    '{"style": "pawn", "base": "square",}',
+    '```json\n{"style": "pawn"}\n```',
+    '```json\n{"style": "pawn"}',  # the fence never closes, the answer does
+    'Sure! {"style": "pawn"} Hope this hel',
+    '<think>cut off? {"style": "token"</think>{"style": "pawn"}',
+    '{not json at all} {"style": "pawn"}',
+    '{"subject": "the answer was {cut", "style": "pawn"}',
+    '{"style": "pawn", "parts": [{"regions": [2, 3], "build": "slab"}]}',
+]
+
+
+@pytest.mark.parametrize("text", COMPLETE_ANSWERS + ["REPLY", "FULL_REPLY", "BASIC_REPLY"], ids=repr)
+def test_R10_a_complete_answer_is_never_called_cut_off(kit, text):
+    text = {"REPLY": REPLY, "FULL_REPLY": json.dumps(FULL_REPLY), "BASIC_REPLY": BASIC_REPLY}.get(text, text)
+    for analysis in (kit.dragon(), kit.crown()):
+        result = parsed(kit, text, D, analysis)
+        assert not kit.says_cut_off(result), f"R10: a complete answer was called cut off: {result.warnings}"
+    assert parsed(kit, text).used_fields or text == "{}"  # (the answers of this list are really read)
+
+
+def test_R10_a_cut_off_answer_comes_through_every_model_route(kit, server, tmp_path):
+    """What a small model that ran out of words looks like in real life."""
+    analysis = kit.dragon()
+    text = '{"style": "token", "thickness": "thin", "base": "squ'
+    for route, result in every_route(kit, server, tmp_path / "reply.json", D, analysis, text).items():
+        kit.check_result(result, text, baseline_recipe(D, analysis), analysis)
+        kit.check_like_parse(result, parse_response(text, D, analysis), baseline_recipe(D, analysis), D, analysis)
+        assert core(result.recipe)[:3] == (Style.TOKEN, Thickness.THIN, BaseShape.DISC), route
+        assert result.used_fields == ("style", "thickness"), route
+        assert len(kit.says_cut_off(result)) == 1, f"R10 ({route}): {result.warnings}"
 
 
 # ---- R9: not everything can be spun (revision 3) -------------------------------------
@@ -2646,7 +3122,14 @@ def server(kit):
 
 def assert_like_parse(result: InterpretResult, text: str, analysis: SketchAnalysis, description: str = D) -> None:
     """The result is what ``parse_response`` makes of ``text``.  (interpret may
-    add warnings of its own, so warnings are only required to be included.)"""
+    add warnings of its own, so warnings are only required to be included.)
+
+    For descriptions that name no stand: where the player typed one,
+    ``interpret`` keeps it whatever the reply says (I12) and the result is NOT
+    simply what ``parse_response`` returns - ``kit.check_like_parse`` is the
+    check for those."""
+    letters = description.casefold()
+    assert "base" not in letters and "stand" not in letters, "a description that may name a stand: use kit.check_like_parse"
     expected = parse_response(text, description, analysis)
     assert isinstance(result, InterpretResult)
     assert result.recipe == expected.recipe
@@ -3674,6 +4157,408 @@ def test_R9_R6_hold_through_every_model_route(kit, server, tmp_path):
     for result in routes:
         kit.check_result(result, grab, baseline_recipe(D, dressed), dressed)
         assert [tuple(sorted(part.regions)) for part in result.recipe.parts] == [(2, 3)]
+
+
+# ---- I11: a word that could not be followed is reported (revision 3.1) ----------------
+def test_I11_I12_the_yardsticks_of_these_tests_read_the_words_as_documented(kit):
+    """The helpers that say what a description asks for, checked themselves."""
+    said = SimpleNamespace(warnings=("It cannot be spun.", "Spun pieces need symmetry", "all fine", "unspun wool", "a spunky dragon"))
+    assert kit.spun_warnings(said) == ["It cannot be spun.", "Spun pieces need symmetry"]
+    for word in PAWN_WORDS:
+        for form in word_forms(word):
+            assert kit.says_pawn(form) and kit.says_pawn(f"my {form}, please"), form
+    for text in LOOKALIKES + [D, "", "a cardboard dragon", "thin token on a square stand"]:
+        assert not kit.says_pawn(text), text
+    for phrase, stand in STANDS:
+        for form in phrase_forms(phrase):
+            assert kit.stand_asked_for(form) is stand and kit.stand_asked_for(f"a dragon, {form}!") is stand, form
+    for text in NOT_A_STAND:
+        assert kit.stand_asked_for(text) is None, text
+    assert kit.stand_asked_for("round base, no base") is BaseShape.NONE
+    assert kit.stand_asked_for("a round stand or a square stand") is BaseShape.SQUARE
+
+
+def no_model_results(description: str, analysis: SketchAnalysis) -> list[InterpretResult]:
+    """The four ways of asking nobody (I1)."""
+    return [
+        interpret(description, analysis),
+        interpret(description, analysis, None),
+        interpret(description, analysis, ModelConfig()),
+        interpret(description, analysis, ModelConfig(kind="none", questions="basic")),
+    ]
+
+
+@pytest.mark.parametrize("name", CANNOT_SPIN)
+def test_I11_a_pawn_word_that_could_not_be_followed_is_reported_without_a_model(kit, name):
+    analysis = spin_case(kit, name)
+    fake = seeded_fake("I11-none", name)
+    for word in PAWN_WORDS:
+        for index, description in enumerate((word, word.upper(), word.capitalize() + "s", around(fake, kit, word))):
+            baseline = baseline_recipe(description, analysis)
+            assert baseline.style is not Style.PAWN  # B9
+            for result in no_model_results(description, analysis) if index == 0 else [interpret(description, analysis)]:
+                kit.check_result(result, None, baseline, analysis)
+                assert result.recipe == baseline and result.source is RecipeSource.BASELINE and result.used_fields == ()
+                assert kit.spun_warnings(result), f'I11: {description!r} - no warning has the word "spun": {result.warnings}'
+
+
+@pytest.mark.parametrize("name", CAN_SPIN)
+def test_I11_a_drawing_that_can_be_spun_gives_no_such_warning(kit, name):
+    analysis = spin_case(kit, name)
+    fake = seeded_fake("I11-spins", name)
+    for word in PAWN_WORDS:
+        for description in (word, word.upper() + "S", around(fake, kit, word)):
+            for result in no_model_results(description, analysis):
+                assert result.recipe.style is Style.PAWN, description
+                assert not kit.spun_warnings(result), f"I11: {description!r} was followed, yet: {result.warnings}"
+    # nor when a model is asked - whatever it says about the style
+    replies = ['{"style": "token"}', '{"style": "figure"}', '{"style": "pawn"}', '{"style": "lathe", "base": "square"}', '{"thickness": "thin"}', "I am a teapot.", ""]
+    for description in ("a chess pawn", "Tower", "a cardboard rook"):
+        for text in replies:
+            result = interpret(description, analysis, Backend(answer=text))
+            assert not kit.spun_warnings(result), f"I11: {description!r}, reply {text!r}: {result.warnings}"
+
+
+SOMETHING_ELSE = {
+    "token": ('{"style": "token"}', ("style",)),
+    "figure_and_fat": ('{"style": "statue", "thickness": "fat"}', ("style", "thickness")),
+    "no_style_at_all": ('{"thickness": "thin", "base": "square"}', ("thickness", "base")),
+    "subject_only": ('{"subject": "the white king"}', ("subject",)),
+    "sloppy": ('<think>a tower?</think>Sure!\n```json\n{"STYLE": " Standee ", "back": "mirror",}\n```', ("style", "back")),
+    "unusable_style": ('{"style": "gigantic"}', ()),
+    "empty_object": ("{}", ()),
+    "nonsense": ("I am a teapot.", ()),
+    "empty": ("", ()),
+}
+
+
+@pytest.mark.parametrize("case", sorted(SOMETHING_ELSE))
+def test_I11_is_reported_as_well_when_a_model_says_something_else(kit, case):
+    text, used = SOMETHING_ELSE[case]
+    for name in CANNOT_SPIN:
+        analysis = spin_case(kit, name)
+        for description in ("a chess pawn", "Tower", "three ROCKETS on a hill", "a cardboard rook"):
+            backend = Backend(answer=text)
+            result = interpret(description, analysis, backend)
+            assert len(backend.prompts) == 1
+            baseline = baseline_recipe(description, analysis)
+            kit.check_result(result, text, baseline, analysis)
+            kit.check_like_parse(result, parse_response(text, description, analysis), baseline, description, analysis)
+            assert result.used_fields == used, f"{description!r}: the reply is still used"
+            assert result.recipe.style is not Style.PAWN
+            assert kit.spun_warnings(result), f'I11: {description!r}, reply {text!r} - no warning has the word "spun": {result.warnings}'
+
+
+def every_route(kit, server, path: Path, description: str, analysis: SketchAnalysis, text: str) -> dict[str, InterpretResult]:
+    """The same reply from a file and from both kinds of server - each asked
+    the full and the short question - and from a custom backend."""
+    path.write_text(text, encoding="utf-8")
+    out = {}
+    for questions in ("full", "basic"):
+        out[f"file, {questions}"] = interpret(description, analysis, ModelConfig(kind="file", response_file=path, questions=questions))
+        server.reset([kit.ollama_answer(text)])
+        config = ollama_config(server, questions=questions)
+        out[f"ollama, {questions}"] = interpret(description, analysis, config)
+        assert posts(server) == [("POST", "/api/chat")]
+        check_ollama_request(server.requests[0], config, analysis, simple=False, description=description)
+        server.reset([kit.openai_answer(text)])
+        config = openai_config(server, questions=questions)
+        out[f"openai, {questions}"] = interpret(description, analysis, config)
+        assert posts(server) == [("POST", "/v1/chat/completions")]
+        check_openai_request(server.requests[0], config, analysis, simple=False, description=description)
+    backend = Backend(answer=text)
+    out["custom backend"] = interpret(description, analysis, backend)
+    assert len(backend.prompts) == 1
+    assert len(out) == 7
+    return out
+
+
+def test_I11_is_reported_through_every_model_route_and_for_both_questions(kit, server, tmp_path):
+    crown = kit.crown()
+    description = "a chess pawn"
+    baseline = baseline_recipe(description, crown)
+    assert core(baseline) == FIGURE_CORE
+    # a model that says something else than the pawn the player typed
+    for result in every_route(kit, server, tmp_path / "reply.json", description, crown, BASIC_REPLY).values():
+        kit.check_result(result, BASIC_REPLY, baseline, crown)
+        assert core(result.recipe)[:3] == (Style.TOKEN, Thickness.THIN, BaseShape.SQUARE)
+        assert result.used_fields == ("style", "thickness", "base")
+        assert kit.spun_warnings(result), f'I11: no warning has the word "spun": {result.warnings}'
+    # a model that says "pawn" as well: R9 refuses it, and one such warning is enough
+    echo = json.dumps({"style": "pawn", "thickness": "thin", "base": "square"})
+    for route, result in every_route(kit, server, tmp_path / "reply.json", description, crown, echo).items():
+        kit.check_result(result, echo, baseline, crown)
+        assert core(result.recipe)[:3] == (Style.FIGURE, Thickness.THIN, BaseShape.SQUARE), route
+        assert result.used_fields == ("thickness", "base"), route
+        assert kit.spun_warnings(result), f'I11 / R9 ({route}): no warning has the word "spun": {result.warnings}'
+    # the same two replies for a drawing that can be spun: nothing to report
+    bottle = kit.block(10)
+    for text in (BASIC_REPLY, echo):
+        for route, result in every_route(kit, server, tmp_path / "reply.json", description, bottle, text).items():
+            assert not kit.spun_warnings(result), f"I11 ({route}): {result.warnings}"
+            assert result.used_fields == ("style", "thickness", "base"), route
+
+
+def test_I11_I7_is_reported_as_well_when_the_model_cannot_be_used(kit, server, tmp_path):
+    crown = kit.crown()
+    description = "a tall tower"
+    boom = [{"status": 500, "body": {"error": "boom"}}]
+    failing = [
+        lambda **extra: ModelConfig(kind="file", response_file=tmp_path / "missing.txt", **extra),
+        lambda **extra: ollama_config(server, **extra),
+        lambda **extra: openai_config(server, questions="basic", **extra),
+    ]
+    for make_config in failing:
+        server.reset(boom)
+        result = interpret(description, crown, make_config())
+        assert_fell_back(kit, result, crown, description)
+        assert kit.spun_warnings(result), f'I11: the model could not be used, and no warning has the word "spun": {result.warnings}'
+        server.reset(boom)
+        with pytest.raises(ModelUnavailableError):
+            interpret(description, crown, make_config(on_failure="raise"))
+    for backend in (Backend(error=RuntimeError("model crashed")), Backend(answer=None)):
+        result = interpret(description, crown, backend)
+        assert_fell_back(kit, result, crown, description)
+        assert kit.spun_warnings(result), f'I11: no warning has the word "spun": {result.warnings}'
+    # a drawing that can be spun: the fallback has nothing to report about the word
+    server.reset(boom)
+    spinning = interpret(description, kit.block(10), ollama_config(server))
+    assert_fell_back(kit, spinning, kit.block(10), description)
+    assert spinning.recipe.style is Style.PAWN and not kit.spun_warnings(spinning)
+
+
+@pytest.mark.parametrize("name", CANNOT_SPIN)
+def test_I11_R9_when_the_reply_says_pawn_too_one_warning_is_enough(kit, name):
+    """At least one warning with the word "spun" - the contract does not ask
+    for two, and neither does this test."""
+    analysis = spin_case(kit, name)
+    for description in ("a chess pawn", "Tower", "a cardboard rook"):
+        baseline = baseline_recipe(description, analysis)
+        for word in ("pawn", " Pawn ", "lathe", "CHESS"):
+            for text, used in ((reply(style=word), ()), (reply(style=word, thickness="thin"), ("thickness",))):
+                result = interpret(description, analysis, Backend(answer=text))
+                kit.check_result(result, text, baseline, analysis)
+                assert result.recipe.style is baseline.style is not Style.PAWN
+                assert result.used_fields == used
+                assert kit.spun_warnings(result), f'I11 / R9: {description!r}, reply {text!r} - no warning has the word "spun": {result.warnings}'
+
+
+# ---- I12: an explicit stand comes first (revision 3.1) --------------------------------
+STANDS = (
+    [(phrase, BaseShape.NONE) for phrase in NO_BASE_PHRASES]
+    + [(phrase, BaseShape.SQUARE) for phrase in SQUARE_BASE_PHRASES]
+    + [(phrase, BaseShape.DISC) for phrase in DISC_BASE_PHRASES]
+)
+NOT_A_STAND = [
+    D,
+    "",
+    "a coin",  # B2 gives it no base - but nobody typed that
+    "a pawn",  # B1 likewise
+    "a round dragon",
+    "a square shield",
+    "a dragon standing on its base",
+    "a wizard at a piano stand",
+    "a wizard in a square basement",
+    "base no wizard",
+]
+# every way a reply can name a base (R5): (the JSON value as written, what it means)
+BASE_ANSWERS = (
+    [(json.dumps(member.value), member) for member in BaseShape]
+    + [(json.dumps(word), member) for word, member in sorted(BASE_SYNONYMS.items())]
+    + [("true", BaseShape.DISC), ("false", BaseShape.NONE), ("null", BaseShape.NONE)]
+    + [('" Square "', BaseShape.SQUARE), ('"DISC"', BaseShape.DISC), ('"NONE"', BaseShape.NONE)]
+)
+WITHOUT_BASE = '{"subject": "blue knight", "thickness": "thin"}'
+
+
+def with_base(literal: str) -> str:
+    return '{"subject": "blue knight", "base": %s, "thickness": "thin"}' % literal
+
+
+def test_I12_the_answers_used_here_name_every_base_in_every_way():
+    assert {member for _, member in BASE_ANSWERS} == set(BaseShape)
+    words = {json.loads(literal).strip().lower() for literal, _ in BASE_ANSWERS if literal.startswith('"')}
+    assert words == set(BASE_SYNONYMS) | {member.value for member in BaseShape}
+    assert len(STANDS) == 13 and {stand for _, stand in STANDS} == set(BaseShape)
+
+
+@pytest.mark.parametrize("phrase,stand", STANDS, ids=[phrase for phrase, _ in STANDS])
+def test_I12_the_stand_the_player_typed_is_kept_whatever_the_model_answers(kit, phrase, stand):
+    fake = seeded_fake("I12", phrase)
+    analysis = kit.dragon()
+    different = same = 0
+    official = BASE_ANSWERS[: len(BaseShape)]
+    descriptions = [
+        (f"a dragon, {phrase}", BASE_ANSWERS),
+        (around(fake, kit, phrase.upper()), BASE_ANSWERS),
+        (phrase.title(), official),
+    ]
+    for description, answers in descriptions:
+        baseline = baseline_recipe(description, analysis)
+        assert baseline.base is stand, description  # B5
+        plain = interpret(description, analysis, Backend(answer=WITHOUT_BASE))
+        assert plain.used_fields == ("subject", "thickness") and plain.recipe.base is stand
+        for literal, answer in answers:
+            text = with_base(literal)
+            result = interpret(description, analysis, Backend(answer=text))
+            where = f"{description!r}, reply base {literal}"
+            kit.check_result(result, text, baseline, analysis)
+            assert result.recipe.base is stand, f"I12: {where}"
+            assert result.recipe == plain.recipe, f"I12: the rest of the reply is still used - {where}"
+            if answer is stand:
+                # the same stand: nothing changes and no warning is earned
+                # (whether "base" is then listed the contract leaves open)
+                assert [f for f in result.used_fields if f != "base"] == ["subject", "thickness"], where
+                assert sorted(result.warnings) == sorted(plain.warnings), f"I12: the same base earns no warning - {where}"
+                same += 1
+            else:
+                assert result.used_fields == ("subject", "thickness"), f"I12: a different base is not listed - {where}"
+                assert set(result.warnings) - set(plain.warnings), f"I12: no warning says that the description's own words were kept - {where}"
+                assert result.source is RecipeSource.MODEL
+                different += 1
+    assert different >= 20 and same >= 8
+
+
+def test_I12_only_the_base_is_held_back_the_rest_of_the_reply_is_used(kit):
+    analysis = kit.dragon()
+    description = "a happy dragon, no base"
+    baseline = baseline_recipe(description, analysis)
+    assert baseline.base is BaseShape.NONE
+    text = json.dumps(FULL_REPLY)  # every field, with "base": "square"
+    result = interpret(description, analysis, Backend(answer=text))
+    kit.check_result(result, text, baseline, analysis)
+    for field, value in FULL_RECIPE_FIELDS.items():
+        if field != "base":
+            assert getattr(result.recipe, field) == value, field
+    assert result.recipe.base is BaseShape.NONE
+    assert result.used_fields == ("subject", "style", "thickness", "back", "parts")
+    assert result.source is RecipeSource.MODEL and result.raw_response == text
+    assert result.warnings, "I12: a warning says that the description's own words were kept"
+
+    # a reply that names nothing but another base: nothing of it is used
+    only = '{"base": "square"}'
+    result = interpret(description, analysis, Backend(answer=only))
+    kit.check_result(result, only, baseline, analysis)
+    assert result.recipe == baseline
+    assert result.used_fields == () and result.source is RecipeSource.BASELINE
+    assert result.raw_response == only  # the model was heard
+    assert result.warnings, "I12: a warning says that the description's own words were kept"
+
+
+@pytest.mark.parametrize("description", NOT_A_STAND, ids=repr)
+def test_I12_without_a_base_phrase_the_models_base_goes_through_as_before(kit, description):
+    analysis = kit.dragon()
+    baseline = baseline_recipe(description, analysis)
+    harmless = interpret(description, analysis, Backend(answer=WITHOUT_BASE))
+    assert harmless.recipe.base is baseline.base
+    for literal, answer in BASE_ANSWERS:
+        text = with_base(literal)
+        result = interpret(description, analysis, Backend(answer=text))
+        kit.check_result(result, text, baseline, analysis)
+        assert result.recipe.base is answer, f"{description!r} names no stand, reply base {literal}"
+        assert result.used_fields == ("subject", "thickness", "base")
+        assert sorted(result.warnings) == sorted(harmless.warnings), f"{description!r} names no stand: nothing to warn about"
+
+
+def test_I12_the_stand_is_the_one_B5_takes_from_the_description(kit):
+    analysis = kit.dragon()
+    cases = {
+        "dragon, no base and a square base": BaseShape.NONE,  # NONE before SQUARE before DISC
+        "dragon on a round stand, without a stand": BaseShape.NONE,
+        "pawn, square base and round base": BaseShape.SQUARE,
+        "coin on a disc base or a square stand": BaseShape.SQUARE,
+        "a round dragon on a round base": BaseShape.DISC,  # the everyday stand, typed out
+        "a coin on a disk base": BaseShape.DISC,  # a token has none unless asked
+        "a chess pawn, circular base": BaseShape.DISC,  # nor has a pawn
+        "a baseless coin": BaseShape.NONE,
+        "A WIZARD WITHOUT A BASE!": BaseShape.NONE,
+    }
+    for description, stand in cases.items():
+        baseline = baseline_recipe(description, analysis)
+        assert baseline.base is stand, description
+        plain = interpret(description, analysis, Backend(answer='{"style": "figure"}'))
+        for member in BaseShape:
+            text = json.dumps({"style": "figure", "base": member.value})
+            result = interpret(description, analysis, Backend(answer=text))
+            kit.check_result(result, text, baseline, analysis)
+            assert result.recipe.base is stand, f"I12: {description!r}, reply base {member.value!r}"
+            assert result.recipe.style is Style.FIGURE and "style" in result.used_fields
+            if member is stand:
+                assert sorted(result.warnings) == sorted(plain.warnings), f"I12: the same base earns no warning - {description!r}"
+            else:
+                assert result.used_fields == ("style",), description
+                assert set(result.warnings) - set(plain.warnings), f"I12: no warning for {description!r}, reply base {member.value!r}"
+
+
+@pytest.mark.parametrize("value", ["triangle", 3, [], "mirror", {"shape": "disc"}], ids=repr)
+def test_I12_R4_an_unusable_base_is_still_refused_by_name(kit, value):
+    analysis = kit.dragon()
+    for description, stand in (("a dragon, square base", BaseShape.SQUARE), ("a dragon without a stand", BaseShape.NONE)):
+        baseline = baseline_recipe(description, analysis)
+        text = json.dumps({"base": value, "thickness": "thin"})
+        result = interpret(description, analysis, Backend(answer=text))
+        kit.check_result(result, text, baseline, analysis)
+        assert result.recipe.base is stand
+        assert result.used_fields == ("thickness",)
+        assert names_field(result, "base"), f"R4: no warning names the field: {result.warnings}"
+
+
+def test_I12_holds_through_every_model_route_and_for_both_questions(kit, server, tmp_path):
+    """The contract's own case: asked the short question, a small model has
+    to answer something for the stand and gives the everyday one - "no base"
+    typed by the player must not be lost that way."""
+    analysis = kit.dragon()
+    path = tmp_path / "reply.json"
+    description = "a happy dragon, no base"
+    baseline = baseline_recipe(description, analysis)
+    assert baseline.base is BaseShape.NONE
+    everyday = json.dumps({"style": "token", "thickness": "thin", "base": "disc"})
+    silent = json.dumps({"style": "token", "thickness": "thin"})
+    agreeing = json.dumps({"style": "token", "thickness": "thin", "base": "none"})
+
+    plain = every_route(kit, server, path, description, analysis, silent)
+    for route, result in every_route(kit, server, path, description, analysis, everyday).items():
+        kit.check_result(result, everyday, baseline, analysis)
+        assert core(result.recipe)[:3] == (Style.TOKEN, Thickness.THIN, BaseShape.NONE), f"I12 ({route})"
+        assert result.used_fields == ("style", "thickness"), f"I12 ({route}): a different base is not listed"
+        assert result.recipe == plain[route].recipe
+        assert set(result.warnings) - set(plain[route].warnings), f"I12 ({route}): no warning says that the description's own words were kept"
+    for route, result in every_route(kit, server, path, description, analysis, agreeing).items():
+        kit.check_result(result, agreeing, baseline, analysis)
+        assert result.recipe == plain[route].recipe, route
+        assert sorted(result.warnings) == sorted(plain[route].warnings), f"I12 ({route}): the same base earns no warning"
+
+    # a description that names no stand lets the model's base through, as before
+    for route, result in every_route(kit, server, path, D, analysis, BASIC_REPLY).items():
+        assert result.recipe.base is BaseShape.SQUARE and result.used_fields == ("style", "thickness", "base"), route
+
+
+def test_I11_I12_R9_together(kit):
+    description = "a chess pawn without a stand"
+    text = '{"style": "pawn", "thickness": "thin", "base": "disc"}'
+    silent = '{"style": "pawn", "thickness": "thin"}'
+
+    crown = kit.crown()  # cannot be spun
+    baseline = baseline_recipe(description, crown)
+    assert core(baseline) == (Style.FIGURE, Thickness.NORMAL, BaseShape.NONE, BackMode.PLAIN)
+    nobody = interpret(description, crown)
+    assert nobody.recipe == baseline and kit.spun_warnings(nobody)
+    result = interpret(description, crown, Backend(answer=text))
+    kit.check_result(result, text, baseline, crown)
+    assert core(result.recipe) == (Style.FIGURE, Thickness.THIN, BaseShape.NONE, BackMode.PLAIN)
+    assert result.used_fields == ("thickness",)
+    assert kit.spun_warnings(result)
+    assert set(result.warnings) - set(interpret(description, crown, Backend(answer=silent)).warnings), "I12: no warning about the stand"
+
+    bottle = kit.block(10)  # can be spun
+    baseline = baseline_recipe(description, bottle)
+    assert core(baseline) == PAWN_CORE
+    result = interpret(description, bottle, Backend(answer=text))
+    kit.check_result(result, text, baseline, bottle)
+    assert core(result.recipe) == (Style.PAWN, Thickness.THIN, BaseShape.NONE, BackMode.MIRROR)
+    assert result.used_fields == ("style", "thickness")
+    assert not kit.spun_warnings(result)
+    assert set(result.warnings) - set(interpret(description, bottle, Backend(answer=silent)).warnings), "I12: no warning about the stand"
 
 
 # ---- input errors ------------------------------------------------------------

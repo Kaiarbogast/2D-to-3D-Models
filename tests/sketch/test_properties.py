@@ -7,6 +7,12 @@ escape - no raw ValueError, TypeError, IndexError, OSError, MemoryError.
 
 The second half checks the contract's own data types the same way.
 
+Stacks of drawings (``analyze_layers``) are checked likewise; for revision 3.1
+that includes rule A8 (a piece keeps its size while it wears items, or the
+whole stack is scaled to the limit) and rule A9 (paper between a piece and an
+item beside it is never enclosed; sliding an item past the piece, nothing
+jumps).
+
 All runs are derandomised (same examples every time) and keep no database.
 """
 
@@ -38,6 +44,7 @@ from contracts.sketch import (
     SketchInputError,
     SketchLayer,
     SketchOptions,
+    STACK_GROW,
     derive_regions,
 )
 from sketch2piece.sketch import analyze
@@ -1131,13 +1138,45 @@ def test_layers_an_item_on_top_lands_where_the_layer_says(kit, x, y, scale, rota
 
 
 _BODY_ALONE: dict = {}
+_STACK_WORDS: dict = {}
 
 
-def warnings_of_the_body_alone(kit, options) -> tuple:
-    """The warnings of the standard body read without items (worked out once)."""
+def body_alone(kit, options):
+    """The standard body read without items (worked out once per working size)."""
     if options.work_size not in _BODY_ALONE:
-        _BODY_ALONE[options.work_size] = analyze(kit.body_picture(), options).warnings
+        _BODY_ALONE[options.work_size] = analyze(kit.body_picture(), options)
     return _BODY_ALONE[options.work_size]
+
+
+def stack_words(kit) -> tuple[set, set]:
+    """How this module words two warnings about a stack, numbers taken out
+    (worked out once, from the standard body with a block of 30 x 30):
+
+    * "the piece is read coarser" (rule A8) - what a stack that clearly does
+      not fit the limit says and the same block worn close to the piece does
+      not;
+    * "this extra has nothing to show" (A6) - what a blank page, a block hidden
+      behind the body and a block that is completely rubbed out bring."""
+    if not _STACK_WORDS:
+        options = SketchOptions(work_size=96)
+        base, block = kit.body_picture(), (85, 85, 115, 115)
+        alone = body_alone(kit, options)
+        # (worn close: beside the body, apart from it, and the two together no longer than the body alone)
+        near = analyze_layers(base, [SketchLayer(source=kit.item_picture(block), x=0.8)], options)
+        coarser: set = set()
+        for place in ({"x": 2.0}, {"y": -1.0}, {"x": -1.0, "y": 2.0}):
+            far = analyze_layers(base, [SketchLayer(source=kit.item_picture(block), **place)], options)
+            coarser.update(kit.plain_warning(text) for text in kit.said_beyond(far, alone, near))
+        nothing: set = set()
+        rubber = SketchLayer(source=kit.item_picture((70, 75, 130, 125), kit.BLACK), x=0.85, erase=True)
+        for extras in (
+            [SketchLayer(source=kit.canvas(50, 50))],
+            [SketchLayer(source=kit.item_picture(block), under=True)],
+            [SketchLayer(source=kit.item_picture(block), x=0.85), rubber],
+        ):
+            nothing.update(kit.plain_warning(text) for text in kit.said_beyond(analyze_layers(base, extras, options), alone, near))
+        _STACK_WORDS["coarser"], _STACK_WORDS["nothing"] = coarser, nothing
+    return _STACK_WORDS["coarser"], _STACK_WORDS["nothing"]
 
 
 @FEW
@@ -1165,6 +1204,10 @@ def test_layers_an_item_placed_outside_the_canvas_is_kept_and_shown(kit, side, a
     options = SketchOptions(work_size=128)
     result = analyze_layers(kit.body_picture(), [layer], options)
     kit.check_guarantees(result, options, extras=[layer])
+    # A8: the piece keeps the size it has on its own when all of this fits the
+    # limit of a stack's raster; if not, the stack is scaled down to that limit
+    alone = body_alone(kit, options)
+    fits = kit.check_a8(result, alone, kit.BODY_BOX, whole, options)
 
     # the item is in the result, as its own drawing, where the placement puts it
     items = [r for r in result.regions if r.layer == 1]
@@ -1188,9 +1231,213 @@ def test_layers_an_item_placed_outside_the_canvas_is_kept_and_shown(kit, side, a
     assert abs(body.centroid[0] + 0.5 - (body_box[0] + body_box[2]) / 2) <= 2.5
     assert abs(body.centroid[1] + 0.5 - (body_box[1] + body_box[3]) / 2) <= 2.5
 
-    # and nothing is said about extra 1 having nothing to show (A6 does not apply)
-    told = [text for text in result.warnings if text not in warnings_of_the_body_alone(kit, options)]
-    assert not any(re.search(r"(?<!\d)1(?!\d)", text) or "first" in text.lower() for text in told), told
+    # nothing is said about extra 1 having nothing to show (A6 does not apply) ...
+    told = kit.said_beyond(result, alone)
+    coarser, nothing = stack_words(kit)
+    assert not [text for text in told if kit.plain_warning(text) in nothing], told
+    # ... and the warning of A8 comes exactly when the stack does not fit
+    if fits is True:
+        assert not [text for text in told if kit.plain_warning(text) in coarser], told
+        assert not any(re.search(r"(?<!\d)1(?!\d)", text) or "first" in text.lower() for text in told), told
+    elif fits is False:
+        assert told, "A8: no warning says that the piece is read coarser"
+    kit.check_stack_scale(result, kit.BODY_BOX)  # G12: counted in the base picture's pixels
+
+
+placements = st.tuples(
+    st.floats(-1.0, 2.0),  # x
+    st.floats(-1.0, 2.0),  # y
+    st.floats(0.6, 2.0),  # scale
+    st.sampled_from([0.0, 90.0, 180.0, 270.0]) | st.floats(-180.0, 180.0),  # rotate_deg
+    st.booleans(),  # flip
+    st.booleans(),  # under
+)
+
+
+@SOME
+@given(work_size=st.sampled_from([64, 80, 96, 128, 160]), items=st.lists(placements, min_size=1, max_size=2))
+@example(work_size=64, items=[(0.5, 0.5, 1.0, 0.0, False, False)])  # on the piece
+@example(work_size=96, items=[(0.95, 0.5, 1.0, 0.0, False, False)])  # across the edge of the canvas: fits
+@example(work_size=96, items=[(2.0, 0.5, 1.0, 0.0, False, False)])  # far to the right: does not fit
+@example(work_size=128, items=[(0.5, -1.0, 2.0, 90.0, True, True), (0.5, 0.1, 0.6, 0.0, False, False)])
+@example(work_size=160, items=[(-0.1, 0.5, 1.0, 0.0, False, True), (1.1, 0.5, 1.0, 0.0, False, False)])  # on both sides: fits
+def test_A8_a_piece_keeps_its_size_or_the_whole_stack_is_scaled_to_the_limit(kit, work_size, items):
+    """Rule A8 for one or two items put anywhere the limits of ``x`` and ``y``
+    allow, at any size and angle, on top or behind.  When everything drawn
+    clearly fits the limit of a stack's raster at the base's own resolution,
+    the piece is as large as on its own and nothing says it is read coarser;
+    when it clearly does not fit, the raster is as large as the limit allows
+    and a warning says so.  (Close to the limit nothing is asserted but the
+    limit itself and the margin.)"""
+    box = (80, 85, 120, 115)  # a 40 x 30 block in the middle of its 200 x 200 page
+    colours = (kit.RED, kit.PURPLE)
+    layers = [
+        SketchLayer(source=kit.item_picture(box, colours[k]), x=x, y=y, scale=scale, rotate_deg=rotate_deg, flip=flip, under=under)
+        for k, (x, y, scale, rotate_deg, flip, under) in enumerate(items)
+    ]
+    whole = kit.whole_box(kit.BODY_BOX, *[kit.placed_box(box, (200, 200), (200, 200), layer) for layer in layers])
+    options = SketchOptions(work_size=work_size)
+    alone = body_alone(kit, options)
+    result = analyze_layers(kit.body_picture(), layers, options)
+    kit.check_guarantees(result, options, extras=layers)
+    assert max(result.width, result.height) <= min(MAX_RASTER, STACK_GROW * work_size)
+
+    fits = kit.check_a8(result, alone, kit.BODY_BOX, whole, options)
+    coarser, nothing = stack_words(kit)
+    told = kit.said_beyond(result, alone)
+    if fits is True:
+        assert not [text for text in told if kit.plain_warning(text) in coarser], f"A8: the stack fits, yet: {told}"
+    elif fits is False:
+        # (a block hidden behind the body or under the other block has "nothing to show": that is A6, not this)
+        assert [text for text in told if kit.plain_warning(text) not in nothing], (
+            f"A8: no warning says that the piece is read coarser: {result.warnings}"
+        )
+    kit.check_stack_scale(result, kit.BODY_BOX)  # G12: the reduction is counted in the base picture's pixels
+
+
+# ---- revision 3.1, rule A9: paper between pictures stays paper -------------------------------------
+_PIECES_ALONE: dict = {}
+
+
+def piece_alone(base, block, options):
+    """A block analysed on its own (worked out once per block and working size)."""
+    key = (base.shape, tuple(block), options.work_size)
+    if key not in _PIECES_ALONE:
+        _PIECES_ALONE[key] = analyze(base, options)
+    return _PIECES_ALONE[key]
+
+
+@st.composite
+def bracket_scenes(draw):
+    """What ``kit.bracket_scene`` needs for a block with a bracket on one of
+    its four sides - on a 200 x 200 canvas, everything in even numbers (so
+    that the item can also be drawn half or twice the size on its own page)."""
+    side = draw(st.sampled_from(["right", "left", "above", "below"]))
+    across = 2 * draw(st.integers(20, 35))  # the block: 40..70 across,
+    along = 2 * draw(st.integers(60, 75))  # 120..150 long
+    near = 2 * draw(st.integers(8, 15))  # its distance from the canvas edge behind it,
+    start = 2 * draw(st.integers(5, 12))  # and from the edge at its end
+    thick = draw(st.sampled_from([10, 12, 16]))
+    deep = 2 * draw(st.integers(25, min(42, (200 - near - across) // 2)))
+    inset = 2 * draw(st.integers(1, 8))
+    size_of_paper = min(deep - thick, along - 2 * inset - 2 * thick)  # the D of rule G13
+    # the way out: no wider than a fifth of D, which is what G13 closes in one drawing
+    way_out = draw(st.sampled_from([gap for gap in (-8, -4, 0, 0, 2, 4, 6, 8) if gap <= 0.2 * size_of_paper]))
+    block = {
+        "right": (near, start, near + across, start + along),
+        "left": (200 - near - across, start, 200 - near, start + along),
+        "below": (start, near, start + along, near + across),
+        "above": (start, 200 - near - across, start + along, 200 - near),
+    }[side]
+    return dict(
+        block=block,
+        side=side,
+        deep=deep,
+        thick=thick,
+        gap=way_out,
+        inset=inset,
+        under=draw(st.booleans()),
+        flip=draw(st.booleans()) if side in ("left", "right") else False,
+        times=draw(st.sampled_from([1, 1, 2, 0.5])),
+    ), size_of_paper
+
+
+@FEW
+@given(scene=bracket_scenes(), work_size=st.sampled_from([48, 64, 96, 128]))
+@example(scene=(dict(block=(40, 30, 100, 170), side="right", deep=75, thick=15, gap=6, inset=10), 60), work_size=64)
+@example(scene=(dict(block=(100, 30, 160, 170), side="left", deep=74, thick=16, gap=-8, inset=10, under=True, times=0.5), 58), work_size=96)
+@example(scene=(dict(block=(30, 120, 170, 180), side="above", deep=70, thick=10, gap=0, inset=4, times=2), 60), work_size=128)
+def test_A9_paper_between_a_piece_and_an_item_beside_it_is_never_enclosed(kit, scene, work_size):
+    """Rule A9 for a block with a bracket on any of its four sides - in front
+    of it or behind it, its arms short of the block, touching it or reaching
+    into it, drawn at the canvas's own size, half of it or twice.  The two only
+    TOGETHER surround the paper between them, and the way out is narrow enough
+    that G13 would enclose it in one drawing; in a stack it stays paper: no
+    region there, none of a paper's colour, every region inside its own
+    picture's box, no picture larger than it is on its own, and no warning
+    about an opening."""
+    how, size_of_paper = scene
+    built = kit.bracket_scene(**how)
+    assert how["gap"] <= 0.8 * 0.25 * size_of_paper and built.inner == size_of_paper
+    options = SketchOptions(work_size=work_size)
+    alone = piece_alone(built.base, built.base_box, options)
+    result = analyze_layers(built.base, built.layers, options)
+    kit.check_guarantees(result, options, extras=built.layers)
+    kit.check_paper_between(result, built, alone, kit.opening_words(analyze, analyze_layers))
+
+
+SLIDES = settings(max_examples=8, **COMMON)
+
+
+@SLIDES
+@given(
+    work_size=st.sampled_from([48, 64, 96]),
+    opens=st.sampled_from(["left", "right"]),
+    under=st.booleans(),
+    step=st.integers(12, 17),
+    start=st.integers(0, 9),
+    half_deep=st.integers(22, 30),
+    half_high=st.integers(28, 48),
+    middle=st.integers(85, 115),
+)
+@example(work_size=64, opens="left", under=False, step=12, start=0, half_deep=30, half_high=40, middle=100)
+@example(work_size=96, opens="right", under=True, step=13, start=5, half_deep=26, half_high=46, middle=90)
+def test_A9_sliding_an_item_sideways_past_the_piece_nothing_jumps(kit, work_size, opens, under, step, start, half_deep, half_high, middle):
+    """A bracket slides sideways across a tall block in small steps, in front
+    of the block or behind it.  On the way its hollow comes to lie across the
+    block's edge, so that bracket and block TOGETHER close a ring around a
+    patch of paper.  At every step (rule A9): the block and the bracket each
+    take as many pixels as is still to be seen of them - worked out from the
+    pictures themselves - and never more; the paper in the hollow is paper;
+    the block stays the piece's main region, of its colour and kind; and
+    nothing is said about an opening.  So neither the piece's regions nor the
+    count of drawn pixels can jump when the ring closes."""
+    thick = 12
+    block = (70, 30, 130, 170)  # (60 by 140: a solid shape, not a stroke - so it is FILL whatever lies across it, G7)
+    base = kit.body_picture(box=block)
+    options = SketchOptions(work_size=work_size)
+    alone = piece_alone(base, block, options)
+    assert alone.regions[0].kind is RegionKind.FILL
+    page = kit.bracket_picture((100 - half_deep, 100 - half_high, 100 + half_deep, 100 + half_high), thick, opens)
+    on_page = (page != 255).any(axis=2)
+    solid = np.zeros((200, 200), dtype=bool)
+    solid[block[1] : block[3], block[0] : block[2]] = True
+    opening = kit.opening_words(analyze, analyze_layers)
+    closed_rings = 0
+    for centre in range(block[0] - half_deep - 8 + start, block[2] + half_deep + 9, step):
+        layer = SketchLayer(source=page, x=centre / 200, y=middle / 200, under=under)
+        result = analyze_layers(base, [layer], options)
+        kit.check_guarantees(result, options, extras=[layer])
+        kit.check_regions_in_their_boxes(result)
+        # what is to be seen of each picture, on the canvas itself (the bracket never leaves the canvas)
+        assert half_deep <= centre <= 200 - half_deep, "the test's own arithmetic"
+        item = np.roll(on_page, (middle - 100, centre - 100), axis=(0, 1))
+        seen = (solid, item & ~solid) if under else (solid & ~item, item)
+        for number, mask in enumerate(seen):
+            least, most = kit.drawn_in_stack(result, block, *kit.drawn_facts(mask))
+            area = kit.layer_area(result, number)
+            assert least <= area <= most, (
+                f"A9: with the bracket at {centre}, {'the block' if number == 0 else 'the bracket'} shows {int(mask.sum())} canvas pixels "
+                f"- {least:.0f} to {most:.0f} working pixels - yet its regions take {area}"
+            )
+            assert len([r for r in result.regions if r.layer == number]) <= kit.count_blobs(mask)
+        # the paper in the bracket's hollow, on either side of the block
+        hollow_left = centre - half_deep if opens == "left" else centre - half_deep + thick
+        hollow_right = centre + half_deep - thick if opens == "left" else centre + half_deep
+        rows = (middle - half_high + thick, middle + half_high - thick)
+        for left, right in ((hollow_left, min(hollow_right, block[0])), (max(hollow_left, block[2]), hollow_right)):
+            if right - left < 8:
+                continue
+            patch = kit.paper_in(result, block, (left, rows[0], right, rows[1]))
+            assert not patch.any(), f"A9: with the bracket at {centre}, the paper in its hollow beside the block became part of the model"
+            ringed = (left >= block[2] and opens == "left") or (right <= block[0] and opens == "right")
+            closed_rings += bool(ringed and patch.size)
+        # the piece: its main region is the block, as on its own
+        body = max((r for r in result.regions if r.layer == 0), key=lambda r: r.area_px)
+        assert kit.nearest(body.color) == "green" and body.kind is RegionKind.FILL
+        assert result.base_ids == (body.id,)
+        assert not [text for text in result.warnings if kit.plain_warning(text) in opening], result.warnings
+    assert closed_rings >= 1, "the test's own arithmetic: the slide never closed a ring"
 
 
 @SOME

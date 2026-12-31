@@ -62,13 +62,19 @@ class Reader:
                 picture pixels per view pixel (1.0 = as closely as it allows).
                 ``analyze_layers`` uses it for a drawing that is going to be
                 shown smaller than it was drawn.
+        like    optional: a Reader of the SAME picture made earlier.  The
+                paper colour (and the uneven light) it decided on are taken
+                over instead of being worked out again, so that a second,
+                coarser look at a picture agrees with the first about what
+                paper is.
 
     Errors
         SketchEmptyError when the picture is one flat colour or completely
         see-through (nothing else is raised here).
     """
 
-    def __init__(self, image: Image.Image, opts: SketchOptions, finest: float = 1.0) -> None:
+    def __init__(self, image: Image.Image, opts: SketchOptions, finest: float = 1.0,
+                 like: "Reader | None" = None) -> None:
         self.image = image
         self.opts = opts
         self.finest = max(1.0, float(finest))
@@ -84,11 +90,14 @@ class Reader:
             raise SketchEmptyError("the picture is one flat colour: nothing is drawn on it")
 
         whole = self._plain_view((0, 0, self.width, self.height))
-        self.background, self.clear_only = choose_background(whole.rgb, whole.clear, opts.background)
-        self.light = None
-        if opts.background is None and not self.clear_only:
-            # a photo lit unevenly: measure it on the border and undo it
-            self.light = fit_lighting(whole.rgb, whole.clear, self.background, opts.background_tolerance)
+        if like is not None:
+            self.background, self.clear_only, self.light = like.background, like.clear_only, like.light
+        else:
+            self.background, self.clear_only = choose_background(whole.rgb, whole.clear, opts.background)
+            self.light = None
+            if opts.background is None and not self.clear_only:
+                # a photo lit unevenly: measure it on the border and undo it
+                self.light = fit_lighting(whole.rgb, whole.clear, self.background, opts.background_tolerance)
         self._whole = self._relit(whole)
 
     # ---- looking --------------------------------------------------------
@@ -112,6 +121,11 @@ class Reader:
 
     def _is_paper(self, rgb: np.ndarray, clear: np.ndarray | None) -> np.ndarray:
         return paper_map(rgb, clear, self.background, self.opts.background_tolerance, self.clear_only)
+
+    def paper(self, view: View) -> np.ndarray:
+        """Yes/no map over a view (as ``look`` returns it): the pixels that
+        look like paper - see-through, or of the paper colour."""
+        return self._is_paper(view.rgb, view.clear)
 
     def _strip_is_paper(
         self, rgb: np.ndarray, clear: np.ndarray | None, box: tuple[int, int, int, int]

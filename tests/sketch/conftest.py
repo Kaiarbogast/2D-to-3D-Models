@@ -18,12 +18,27 @@ The helpers fall into three groups:
 * revision 3.1: ``picture_scale_for`` (the sum of rule G12 for the picture
   scale) and the arithmetic for items placed outside the canvas
   (``placed_box``, ``whole_box``, ``spread_box``)
+* revision 3.1, rule A8 (a piece keeps its detail while it wears items): the
+  limit of a stack's raster (``stack_limit``), whether a stack clearly fits it
+  at the base's own resolution (``stack_need``, ``stack_fits``), the rule
+  itself (``check_a8``), the picture scale of a stack (``check_stack_scale``)
+  and a wording-free way to tell which warnings are new (``said_beyond``);
+  an item put exactly where a test wants it (``block_at``) and A4 for a piece
+  that nothing covers (``check_regions_kept``)
+* revision 3.1, rule A9 (paper between pictures stays paper): pictures that
+  only TOGETHER surround an area of paper (``bracket_picture``,
+  ``bracket_scene``, ``paper_between``), the rule itself for such a stack
+  (``check_paper_between``), "every region lies inside the box of its own
+  picture" (``check_regions_in_their_boxes``), how much a flat-coloured
+  picture draws (``drawn_facts``, ``drawn_in_stack``) and the module's words
+  for "an opening was treated as closed" (``opening_words``)
 """
 
 from __future__ import annotations
 
 import io
 import math
+import re
 from types import SimpleNamespace
 
 import numpy as np
@@ -36,8 +51,10 @@ from contracts.sketch import (
     MAX_RASTER,
     MAX_REGIONS,
     MIN_RASTER,
+    STACK_GROW,
     RegionKind,
     SketchAnalysis,
+    SketchLayer,
     SketchOptions,
 )
 
@@ -181,7 +198,18 @@ def edge_share(labels, region_id: int) -> float:
 def check_guarantees(result, options: SketchOptions | None = None, extras=None) -> None:
     """Assert everything the contract promises for ANY result of analyze() -
     or, when ``extras`` (the list of SketchLayer objects) is given, for any
-    result of analyze_layers()."""
+    result of analyze_layers().
+
+    Revision 3.1, rule A8: for a stack WITH extras G1 becomes "no longer than
+    ``min(MAX_RASTER, STACK_GROW * work_size)``" and G2's "fills the raster"
+    does not apply (it speaks of a single drawing); the background margin
+    stays.  With no extras (A1) the result is that of ``analyze`` and G1 and G2
+    hold as they stand.
+
+    Revision 3.1, rule A9: every region lies inside the box of its own picture
+    (``layer_boxes[k]`` contains every pixel of every region with layer k) -
+    the regions of the paper's colour too, which before A9 nothing spoke of:
+    paper is enclosed by ONE picture and belongs to it."""
     opts = SketchOptions() if options is None else options
     assert isinstance(result, SketchAnalysis)
 
@@ -239,23 +267,25 @@ def check_guarantees(result, options: SketchOptions | None = None, extras=None) 
         drawings = sum(1 for entry in result.layer_boxes if entry is not None)
         for position, box in enumerate(result.layer_boxes):
             for r in result.regions:
-                # A2 + A3: a region lies within the box of the drawing it came
-                # from (one pixel of slack).  Paper-coloured regions - enclosed
-                # paper - are left out: the contract does not say whose they are.
-                # And a leftover of another drawing that is too small to be a
-                # region of its own (G5) may have been merged into this one: the
-                # contract does not say what else should happen to it.  So a
-                # piece outside the box is allowed as long as it is smaller than
-                # one such leftover from each of the other drawings.
-                if r.layer == position and color_distance(r.color, result.background_color) >= 30:
+                # A2 + A3 + A9: a region lies within the box of the drawing it
+                # came from - every pixel of it, and whatever its colour (paper
+                # that a picture encloses belongs to that picture, and paper
+                # between two pictures is no region at all).
+                # One allowance is left from before A9: a leftover of another
+                # drawing that is too small to be a region of its own (G5) may
+                # have been merged into this one - the contract does not say
+                # what else should happen to it.  So a piece outside the box is
+                # allowed as long as it is smaller than one such leftover from
+                # each of the other drawings.
+                if r.layer == position:
                     assert box is not None, f"A3: layer {position} has regions but no box"
-                    if box[0] - 1 <= r.bbox[0] and box[1] - 1 <= r.bbox[1] and r.bbox[2] <= box[2] + 1 and r.bbox[3] <= box[3] + 1:
+                    if box[0] <= r.bbox[0] and box[1] <= r.bbox[1] and r.bbox[2] <= box[2] and r.bbox[3] <= box[3]:
                         continue
                     stray = lab == r.id
-                    stray[max(0, box[1] - 1) : box[3] + 2, max(0, box[0] - 1) : box[2] + 2] = False
+                    stray[box[1] : box[3] + 1, box[0] : box[2] + 1] = False
                     sizes = blob_sizes(stray)
                     assert max(sizes) < speck * max(1, drawings - 1), (
-                        f"A2/A3: region {r.id} {r.bbox} of drawing {position} has {max(sizes)} pixels in one piece "
+                        f"A2/A3/A9: region {r.id} {r.bbox} of drawing {position} has {max(sizes)} pixels in one piece "
                         f"outside that drawing's box {box}"
                     )
         assert len(result.base_ids) >= 1, "A4: the base drawing had at least one region"
@@ -267,15 +297,20 @@ def check_guarantees(result, options: SketchOptions | None = None, extras=None) 
     assert isinstance(bg, tuple) and len(bg) == 3
     assert all(isinstance(ch, int) and 0 <= ch <= 255 for ch in bg)
 
-    # ---- G1 ----------------------------------------------------------------
-    assert max(result.width, result.height) <= opts.work_size, "G1"
-
-    # ---- G2 ----------------------------------------------------------------
+    # ---- G1 and G2 - for a stack in the form rule A8 gives them ---------------
     c0, r0, c1, r1 = result.silhouette_bbox
     longer = max(c1 - c0 + 1, r1 - r0 + 1)
-    assert longer >= opts.work_size - 6, f"G2: drawing spans {longer} px of work_size {opts.work_size}"
-    assert not lab[0, :].any() and not lab[-1, :].any(), "G2: drawing on outermost row"
-    assert not lab[:, 0].any() and not lab[:, -1].any(), "G2: drawing on outermost column"
+    if extras:
+        limit = stack_limit(opts)
+        assert max(result.width, result.height) <= limit, (
+            f"A8: the raster of a stack is {result.width} x {result.height}, the limit is {limit} "
+            f"(work_size {opts.work_size})"
+        )
+    else:
+        assert max(result.width, result.height) <= opts.work_size, "G1"
+        assert longer >= opts.work_size - 6, f"G2: drawing spans {longer} px of work_size {opts.work_size}"
+    assert not lab[0, :].any() and not lab[-1, :].any(), "G2 / A8: drawing on outermost row"
+    assert not lab[:, 0].any() and not lab[:, -1].any(), "G2 / A8: drawing on outermost column"
 
     # ---- G3 ----------------------------------------------------------------
     areas = [r.area_px for r in result.regions]
@@ -881,6 +916,220 @@ def stack_scale(result, base_box) -> float:
     return ((c1 - c0 + 1) / (base_box[2] - base_box[0]) + (r1 - r0 + 1) / (base_box[3] - base_box[1])) / 2
 
 
+# --------------------------------------------------------------------------
+# Revision 3.1: a piece keeps its detail while it wears items (rule A8)
+# --------------------------------------------------------------------------
+def stack_limit(options: SketchOptions | None = None) -> int:
+    """Rule A8: the longest side the raster of a stack may have - the limit
+    that replaces G1 for a stack."""
+    opts = SketchOptions() if options is None else options
+    return min(MAX_RASTER, STACK_GROW * opts.work_size)
+
+
+def stack_need(alone, base_box, whole) -> tuple[float, float]:
+    """Rule A8: how many working pixels the longer side of everything drawn
+    takes AT THE BASE'S OWN RESOLUTION, as (at least, at most).
+
+    ``alone`` is ``analyze(base, options)``; ``base_box`` is the box of what
+    the base picture shows and ``whole`` the box of everything drawn in the
+    stack, both (left, top, right, bottom) in pixels of the base picture (the
+    canvas; ``whole`` may reach outside it).  The base's own resolution is read
+    off ``alone``: the drawing, ``base_box`` long in the picture, is
+    ``silhouette_bbox`` long on the region map - give or take a pixel and a
+    half, because where exactly its two ends fall inside their pixels cannot
+    be seen from outside."""
+    c0, r0, c1, r1 = alone.silhouette_bbox
+    wide, high = base_box[2] - base_box[0], base_box[3] - base_box[1]
+    on_map, drawn = (c1 - c0 + 1, wide) if wide >= high else (r1 - r0 + 1, high)
+    longest = max(whole[2] - whole[0], whole[3] - whole[1])
+    return longest * max(0.5, on_map - 1.5) / drawn, longest * (on_map + 1.5) / drawn
+
+
+def stack_fits(alone, base_box, whole, options: SketchOptions | None = None) -> bool | None:
+    """Rule A8: does everything drawn, at the base's own resolution, fit the
+    limit?  True or False only when it is CLEARLY so - a tenth of the limit
+    and a margin to spare; None close to the limit, where the tests assert
+    nothing (the contract does not say how wide the margin is, and the base's
+    own resolution is known from outside only roughly)."""
+    least, most = stack_need(alone, base_box, whole)
+    limit = stack_limit(options)
+    if most + 6 <= 0.9 * limit:
+        return True
+    if least + 2 >= 1.1 * limit:
+        return False
+    return None
+
+
+def check_a8(result, alone, base_box, whole, options: SketchOptions | None = None) -> bool | None:
+    """Rule A8 for one stack.  Returns ``stack_fits`` (True / False / None), so
+    that the caller can check the warning that goes with it.
+
+    * always: the raster is no longer than the limit and its outermost rows
+      and columns are paper;
+    * when everything clearly fits at the base's own resolution: the base's
+      box ``layer_boxes[0]`` is as wide and as high - each within 2 working
+      pixels - as ``silhouette_bbox`` of ``alone``;
+    * when it clearly does not fit: the longer side of the raster is within 6
+      pixels of the limit, and the stack was scaled down "just enough": what
+      is drawn spans that raster but for a margin (a margin of up to four
+      pixels on either side is accepted - the contract gives no number).
+
+    Not for stacks with a rubber: the contract does not say whether a rubber,
+    or what it rubbed out, counts as "everything drawn"."""
+    limit = stack_limit(options)
+    longer = max(result.width, result.height)
+    assert longer <= limit, f"A8: the raster of the stack is {result.width} x {result.height}, the limit is {limit}"
+    lab = result.labels
+    assert not lab[0, :].any() and not lab[-1, :].any(), "A8: drawing on the outermost row of the raster"
+    assert not lab[:, 0].any() and not lab[:, -1].any(), "A8: drawing on the outermost column of the raster"
+    box = result.layer_boxes[0] if result.layer_boxes else None
+    assert box is not None, "A3: the base drawing has no box"
+    wide, high = box[2] - box[0] + 1, box[3] - box[1] + 1
+    c0, r0, c1, r1 = alone.silhouette_bbox
+    own_wide, own_high = c1 - c0 + 1, r1 - r0 + 1
+    fits = stack_fits(alone, base_box, whole, options)
+    if fits is True:
+        assert abs(wide - own_wide) <= 2 and abs(high - own_high) <= 2, (
+            f"A8: on its own the piece is {own_wide} x {own_high} working pixels, in this stack - which fits the "
+            f"limit of {limit} at that resolution - it is {wide} x {high}"
+        )
+    elif fits is False:
+        assert longer >= limit - 6, (
+            f"A8: the stack does not fit the limit of {limit} at the base's own resolution, yet the longer side "
+            f"of its raster is {longer}"
+        )
+        s0, t0, s1, t1 = result.silhouette_bbox
+        spans = max(s1 - s0 + 1, t1 - t0 + 1)
+        assert spans >= limit - 14, (
+            f"A8: the stack was scaled down more than 'just enough to fit': what is drawn spans {spans} of the "
+            f"{limit} working pixels allowed"
+        )
+    return fits
+
+
+def check_stack_scale(result, base_box) -> int | None:
+    """G12 in a stack: the reduction k is counted in the BASE picture's pixels
+    - how many pixels of the base picture one working pixel covers.  The base's
+    drawing, ``base_box`` in its picture, lies in ``layer_boxes[0]`` on the
+    region map, which gives k (see ``picture_scale_for``).  Asserts the picture
+    scale when it can be told from outside and returns it (None when not).
+
+    Not for stacks with a rubber or with an item that reaches the raster's
+    edge on the base's far side (``layer_boxes`` is "cut to the raster")."""
+    box = result.layer_boxes[0] if result.layer_boxes else None
+    assert box is not None, "A3: the base drawing has no box"
+    wide, high = base_box[2] - base_box[0], base_box[3] - base_box[1]
+    on_map, drawn = (box[2] - box[0] + 1, wide) if wide >= high else (box[3] - box[1] + 1, high)
+    expected = picture_scale_for(drawn, on_map)
+    if expected is not None and result.picture is not None:
+        assert result.picture_scale == expected, (
+            f"G12 in a stack: the base's drawing, {drawn} pixels long in its picture, is {on_map} working pixels long "
+            f"(reduced {drawn / on_map:.2f} times), yet the picture has {result.picture_scale} pixels per working pixel"
+        )
+    return expected
+
+
+def plain_warning(text: str) -> str:
+    """A warning with its numbers taken out, so that two warnings that say the
+    same thing about two different stacks read the same."""
+    return re.sub(r"\d+(?:[.,]\d+)*", "#", text)
+
+
+def said_beyond(result, *others) -> list[str]:
+    """The warnings of ``result`` that none of ``others`` has - numbers aside.
+    Each of ``others`` is an analysis or a collection of warning texts.  This
+    is how the tests find the warning of rule A8 ("the piece is read coarser")
+    without knowing its wording: it is what a stack that does not fit says
+    and the same pictures in a stack that fits do not."""
+    known: set[str] = set()
+    for other in others:
+        texts = other.warnings if isinstance(other, SketchAnalysis) else other
+        known.update(plain_warning(text) for text in texts)
+    return [text for text in result.warnings if plain_warning(text) not in known]
+
+
+def boxes_overlap(a, b) -> bool:
+    """Do two boxes (left, top, right, bottom) share any area?"""
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def block_at(target, color=None, canvas=(200, 200), scale: float = 1.0, page: float = 1.0, **flags):
+    """An item that ends up in the box ``target`` (left, top, right, bottom in
+    canvas pixels - on the canvas, across its edge or outside it): a block in
+    the middle of its own page, put down where it has to go.  The page is
+    ``page`` times as large as the canvas and the layer resizes it by
+    ``scale``.  Returns the layer and the box the block really ends up in
+    (``target`` itself unless the layer also turns or mirrors it)."""
+    width, height = canvas
+    frame = (int(round(width * page)), int(round(height * page)))
+    factor = scale * height / frame[1]  # canvas pixels per pixel of the item's page
+    wide, high = (target[2] - target[0]) / factor, (target[3] - target[1]) / factor
+    assert wide == int(wide) and high == int(high), "the test's own arithmetic: a whole number of page pixels"
+    left, top = (frame[0] - int(wide)) // 2, (frame[1] - int(high)) // 2
+    box = (left, top, left + int(wide), top + int(high))
+    assert left >= 1 and top >= 1 and box[2] < frame[0] and box[3] < frame[1], "the test's own arithmetic: the block fits its page"
+    layer = SketchLayer(
+        source=item_picture(box, RED if color is None else color, size=(frame[1], frame[0])),
+        x=(target[0] - (left - frame[0] / 2) * factor) / width,
+        y=(target[1] - (top - frame[1] / 2) * factor) / height,
+        scale=scale,
+        **flags,
+    )
+    there = placed_box(box, frame, canvas, layer)
+    if not layer.rotate_deg and not layer.flip:
+        assert max(abs(a - b) for a, b in zip(there, target)) < 1e-6, "the test's own arithmetic"
+    return layer, there
+
+
+def check_regions_kept(alone, result, base_box, *item_boxes, share: float = 0.05) -> int:
+    """A4 for a stack in which nothing covers the base: every region of the
+    base read alone has its own successor, of the same colour and the same
+    kind (G7) - and, unless an item touches it or comes near it, of the same
+    share of the base drawing.  Returns how many shares were compared.
+
+    Two allowances, both from the contract's own words: a region inside
+    another one is DETAIL only below 15 % of THE DRAWING, which is now the
+    whole stack, so the kind is not compared for a region close to that mark;
+    and for a thin region one pixel more or less along its edge is more than
+    "a few per cent", so its share gets that much more room (and its colour,
+    which is mixed with its neighbours' along that edge, twice the room)."""
+    assert len(result.base_ids) == len(alone.regions), "A4: one entry per region of the base read alone"
+    assert None not in result.base_ids, f"A4: a region of the base lost its successor: {result.base_ids}"
+    assert len(set(result.base_ids)) == len(result.base_ids), f"A4: two regions share one successor: {result.base_ids}"
+    base_area = sum(r.area_px for r in result.regions if r.layer == 0)
+    c0, r0, c1, r1 = alone.silhouette_bbox
+    per_col = (base_box[2] - base_box[0]) / (c1 - c0 + 1)  # canvas pixels per working pixel
+    per_row = (base_box[3] - base_box[1]) / (r1 - r0 + 1)
+    near = 0.05 * max(base_box[2] - base_box[0], base_box[3] - base_box[1])
+    compared = 0
+    for old in alone.regions:
+        new = result.region(result.base_ids[old.id - 1])
+        assert new.layer == 0, f"A4: the successor of region {old.id} is not a region of the base"
+        edge = (old.bbox[2] - old.bbox[0] + 1) + (old.bbox[3] - old.bbox[1] + 1)
+        thin = old.area_px < 20 * edge  # much of it is edge: its colour and its share move with one pixel more or less
+        assert color_distance(new.color, old.color) < (40 if thin else 20), f"A4: region {old.id} {old.color} became {new.color}"
+        before, after = old.area_px / alone.silhouette_area_px, new.area_px / result.silhouette_area_px
+        close_to_the_mark = (old.inside is not None or new.inside is not None) and not (
+            max(before, after) < 0.14 or min(before, after) > 0.16
+        )
+        if not close_to_the_mark:
+            assert new.kind is old.kind, f"A8 / G7: region {old.id} was {old.kind.value} on its own and is {new.kind.value} in the stack"
+        on_canvas = (
+            base_box[0] + (old.bbox[0] - c0) * per_col - near,
+            base_box[1] + (old.bbox[1] - r0) * per_row - near,
+            base_box[0] + (old.bbox[2] + 1 - c0) * per_col + near,
+            base_box[1] + (old.bbox[3] + 1 - r0) * per_row + near,
+        )
+        if any(boxes_overlap(on_canvas, item) for item in item_boxes):
+            continue  # an item touches it or comes near: A4 promises the share only for the others
+        room = share + edge / old.area_px if thin else share
+        assert new.area_px / base_area == pytest.approx(before, rel=room), (
+            f"A4: region {old.id} had {before:.1%} of the base drawing on its own and has {new.area_px / base_area:.1%} in the stack"
+        )
+        compared += 1
+    return compared
+
+
 def layer_mask(result, layer: int) -> np.ndarray:
     """The pixels of all regions that came from drawing ``layer``."""
     ids = [r.id for r in result.regions if r.layer == layer]
@@ -927,6 +1176,369 @@ def same_colour(found, wanted, within: int = 3) -> bool:
     """Every channel within ``within`` (the tolerance of G12)."""
     return all(abs(int(a) - int(b)) <= within for a, b in zip(found, wanted))
 
+
+
+# --------------------------------------------------------------------------
+# Revision 3.1: paper between pictures stays paper (rule A9)
+# --------------------------------------------------------------------------
+def bracket_picture(box, thick: int = 15, opens: str = "left", color=RED, paper=WHITE, size=(200, 200)) -> np.ndarray:
+    """A bracket that fills ``box`` = (left, top, right, bottom) of a page of
+    ``size`` = (height, width): a bar with an arm at each end, all ``thick``
+    pixels thick, open to the ``opens`` side - "left" gives a "]", "right" a
+    "[", "up" a cup and "down" a table."""
+    left, top, right, bottom = box
+    img = canvas(size[0], size[1], paper)
+    put_rect(img, top, left, bottom, right, color)
+    hollow = {
+        "left": (left, top + thick, right - thick, bottom - thick),
+        "right": (left + thick, top + thick, right, bottom - thick),
+        "up": (left + thick, top, right - thick, bottom - thick),
+        "down": (left + thick, top + thick, right - thick, bottom),
+    }[opens]
+    assert hollow[0] < hollow[2] and hollow[1] < hollow[3], "the test's own arithmetic: the bracket has no inside"
+    put_rect(img, hollow[1], hollow[0], hollow[3], hollow[2], paper)
+    return img
+
+
+def drawn_facts(picture: np.ndarray, paper=WHITE) -> tuple[int, int]:
+    """What a crisp, flat-coloured picture shows, counted on the picture
+    itself: (how many of its pixels are not paper, how many pixel sides lie
+    between drawing and paper - the length of its edge).  A yes/no map of the
+    drawn pixels may be given instead of a picture."""
+    if picture.ndim == 2:
+        ink = picture.astype(bool)
+    else:
+        ink = (picture[:, :, :3].astype(np.int32) != np.asarray(paper[:3], dtype=np.int32)).any(axis=2)
+    padded = np.pad(ink, 1)
+    edge = int((padded[1:, :] != padded[:-1, :]).sum() + (padded[:, 1:] != padded[:, :-1]).sum())
+    return int(ink.sum()), edge
+
+
+def drawn_in_stack(result, base_box, pixels: int, edge: int, factor: float = 1.0) -> tuple[float, float]:
+    """Rule A9, second point: how many working pixels a crisp picture may take
+    in this stack, as (at least, at most) - when it shows ``pixels`` pixels
+    with an edge ``edge`` pixel sides long (``drawn_facts``) and one of its
+    pixels is ``factor`` canvas pixels wide once the layer has placed it.
+
+    The stack's resolution is read off the base's box, a pixel more or less;
+    along its edge a picture may gain or lose up to a pixel (it depends on how
+    a half-covered pixel is counted, which the contract leaves free); and two
+    per cent are allowed on top."""
+    box = result.layer_boxes[0]
+    assert box is not None, "A3: the base drawing has no box"
+    wide, high = base_box[2] - base_box[0], base_box[3] - base_box[1]
+    on_map, drawn = (box[2] - box[0] + 1, wide) if wide >= high else (box[3] - box[1] + 1, high)
+    low, top = factor * max(0.5, on_map - 1) / drawn, factor * (on_map + 1) / drawn
+    return max(0.0, pixels * low * low * 0.98 - edge * low - 2), pixels * top * top * 1.02 + edge * top + 2
+
+
+def layer_area(result, layer: int) -> int:
+    """How many pixels of the region map belong to regions of drawing ``layer``."""
+    return sum(r.area_px for r in result.regions if r.layer == layer)
+
+
+def check_regions_in_their_boxes(result) -> None:
+    """Rule A9, first point, to the letter: ``layer_boxes[k]`` contains every
+    pixel of every region with layer k.  (For stacks of crisp pictures in
+    which nothing is left over as a speck - see ``check_guarantees``.)"""
+    for position, box in enumerate(result.layer_boxes):
+        own = mask_box(layer_mask(result, position))
+        if own is None:
+            continue
+        assert box is not None, f"A3 / A9: drawing {position} has regions but no box"
+        assert box[0] <= own[0] and box[1] <= own[1] and own[2] <= box[2] and own[3] <= box[3], (
+            f"A9: the regions of drawing {position} take up {own} of the region map, which is not inside "
+            f"that drawing's own box layer_boxes[{position}] = {box}"
+        )
+
+
+def paper_in(result, base_box, box, margin: int = 2) -> np.ndarray:
+    """The part of the region map that shows the box ``box`` (left, top, right,
+    bottom in canvas pixels) of a stack, ``margin`` working pixels in from its
+    sides - looked up through the base's box.  Paper there is all zeros."""
+    left, top = stack_spot(result, base_box, box[0], box[1])
+    right, bottom = stack_spot(result, base_box, box[2], box[3])
+    rows = slice(max(0, int(math.ceil(top)) + margin), max(0, int(math.floor(bottom)) - margin))
+    cols = slice(max(0, int(math.ceil(left)) + margin), max(0, int(math.floor(right)) - margin))
+    return result.labels[rows, cols]
+
+
+def bracket_scene(
+    size=(200, 200),
+    block=(40, 30, 100, 170),
+    side: str = "right",
+    deep: int = 75,
+    thick: int = 15,
+    gap: int = 6,
+    inset: int = 10,
+    under: bool = False,
+    flip: bool = False,
+    colors=(GREEN, RED),
+    papers=(WHITE, WHITE),
+    times: float = 1.0,
+) -> SimpleNamespace:
+    """A block - the piece - and a bracket on its ``side`` ("right", "left",
+    "above", "below") whose two arms point at the block and stop ``gap`` pixels
+    short of it; a negative gap lets them reach that far INTO the block, 0
+    makes them touch.  Together the two surround a patch of paper; on its own
+    the bracket is wide open.
+
+    ``size`` = (W, H) of the canvas; ``block`` = the block's box; the bracket
+    reaches ``deep`` pixels out from the block's side, is ``thick`` thick and
+    stays ``inset`` pixels inside the ends of that side.  ``times``: the item
+    is drawn that many times larger on a page that many times larger than the
+    canvas, and the layer resizes it back (0.5 = drawn half the size).
+    ``flip`` draws it mirrored and lets the layer mirror it back.
+
+    Returns what ``check_paper_between`` needs, in canvas pixels: ``base``,
+    ``base_box``, ``layers``, ``pages`` (the items' pictures), ``factors``
+    (canvas pixels per pixel of each page), ``papers`` (base paper, item
+    paper), ``item_boxes``, ``between`` (the box of paper the two surround),
+    ``inner`` (its size D), ``gap``, ``whole`` (the box of everything drawn),
+    ``overlap`` (canvas pixels of the block that the arms cover or, behind
+    it, lose) and ``under``."""
+    width, height = size
+    left, top, right, bottom = block
+    base = body_picture(colors[0], papers[0], size=(height, width), box=block)
+    if side == "right":
+        box, opens = (right + gap, top + inset, right + deep, bottom - inset), "left"
+        between = (right, top + inset + thick, right + deep - thick, bottom - inset - thick)
+    elif side == "left":
+        box, opens = (left - deep, top + inset, left - gap, bottom - inset), "right"
+        between = (left - deep + thick, top + inset + thick, left, bottom - inset - thick)
+    elif side == "above":
+        box, opens = (left + inset, top - deep, right - inset, top - gap), "down"
+        between = (left + inset + thick, top - deep + thick, right - inset - thick, top)
+    elif side == "below":
+        box, opens = (left + inset, bottom + gap, right - inset, bottom + deep), "up"
+        between = (left + inset + thick, bottom, right - inset - thick, bottom + deep - thick)
+    else:
+        raise AssertionError(f"the test's own mistake: no such side {side!r}")
+    assert 0 <= box[0] and 0 <= box[1] and box[2] <= width and box[3] <= height, "the test's own arithmetic: the bracket is on the canvas"
+    on_page = [value * times for value in box]
+    frame = (width * times, height * times)
+    assert all(value == int(value) for value in (*on_page, *frame, thick * times)), "the test's own arithmetic: whole pixels on the item's page"
+    on_page = [int(value) for value in on_page]
+    frame = (int(frame[0]), int(frame[1]))
+    if flip:
+        assert side in ("left", "right")
+        on_page = [frame[0] - on_page[2], on_page[1], frame[0] - on_page[0], on_page[3]]
+        opens = "right" if opens == "left" else "left"
+    page = bracket_picture(tuple(on_page), int(thick * times), opens, colors[1], papers[1], size=(frame[1], frame[0]))
+    layer = SketchLayer(source=page, under=under, flip=flip)
+    there = placed_box(drawn_box(page, papers[1]), frame, size, layer)
+    assert max(abs(a - b) for a, b in zip(there, box)) < 1e-6, "the test's own arithmetic: where the item ends up"
+    return SimpleNamespace(
+        kind=f"bracket {side}",
+        gap=gap,
+        under=under,
+        base=base,
+        base_box=block,
+        layers=[layer],
+        pages=[page],
+        factors=[1 / times],
+        papers=tuple(papers),
+        item_boxes=[box],
+        between=between,
+        inner=min(between[2] - between[0], between[3] - between[1]),
+        whole=whole_box(block, box),
+        overlap=2 * thick * max(0, -gap),
+    )
+
+
+def paper_between(
+    kind: str = "bracket",
+    gap: int = 6,
+    under: bool = False,
+    flip: bool = False,
+    base_paper=WHITE,
+    item_paper=WHITE,
+    colors=(GREEN, RED, PURPLE),
+) -> SimpleNamespace:
+    """Flat-coloured pictures on the usual 200 x 200 canvas that only TOGETHER
+    surround an area of paper (rule A9) - and surround it so nearly that G13
+    would enclose it if they were one drawing:
+
+    * "bracket"   - the piece is a tall block; beside it stands a "]" whose two
+                    arms point at the block and stop ``gap`` pixels short of
+                    it (``bracket_scene``).  The paper between them is 60 wide
+                    and 90 high.
+    * "lid"       - the piece is a cup, open at the top; a bar lies ``gap``
+                    pixels above its rim.  The paper inside is 70 by 95.
+    * "two_items" - the piece is a slab; clear of it, above, two items face
+                    each other, a "[" and a "]", ``gap`` pixels apart.  The
+                    paper between THEM is 90 by 65.
+
+    ``gap`` 0 closes the ring completely; a negative gap ("bracket" only) lets
+    the arms reach that far INTO the block.  A gap of up to 12 is less than a
+    fifth of the area's size D (``inner``), which is what G13 encloses with
+    the default ``gap_ratio``.  On its own every one of these pictures is wide
+    open - its hollow opens over its whole side - so G13 leaves it alone.
+
+    ``under`` puts the items behind the piece; ``flip`` ("bracket") draws the
+    item mirrored on its page and lets the layer mirror it back.  Returns the
+    pictures and the facts about them as ``bracket_scene`` does."""
+    thick = 15
+    papers = (base_paper, item_paper)
+    if kind == "bracket":
+        scene = bracket_scene(gap=gap, under=under, flip=flip, colors=colors[:2], papers=papers)
+        scene.kind = kind
+        return scene
+    assert gap >= 0 and not flip
+    if kind == "lid":
+        base_box = (50, 60, 150, 170)
+        base = bracket_picture(base_box, thick, "up", colors[0], base_paper)
+        boxes = [(50, 45 - gap, 150, 60 - gap)]
+        pages = [item_picture(boxes[0], colors[1], item_paper)]
+        between, inner = (65, 60, 135, 155), 70
+    elif kind == "two_items":
+        assert gap % 2 == 0
+        base_box = (20, 140, 180, 195)
+        base = body_picture(colors[0], base_paper, box=base_box)
+        boxes = [(40, 15, 100 - gap // 2, 110), (100 + gap // 2, 15, 160, 110)]
+        pages = [
+            bracket_picture(boxes[0], thick, "right", colors[1], item_paper),
+            bracket_picture(boxes[1], thick, "left", colors[2], item_paper),
+        ]
+        between, inner = (55, 30, 145, 95), 65
+    else:
+        raise AssertionError(f"the test's own mistake: no such scene {kind!r}")
+    return SimpleNamespace(
+        kind=kind,
+        gap=gap,
+        under=under,
+        base=base,
+        base_box=base_box,
+        layers=[SketchLayer(source=page, under=under) for page in pages],
+        pages=pages,
+        factors=[1.0] * len(pages),
+        papers=papers,
+        item_boxes=boxes,
+        between=between,
+        inner=inner,
+        whole=whole_box(base_box, *boxes),
+        overlap=0,
+    )
+
+
+def check_paper_between(result, scene, alone, opening=()) -> None:
+    """Rule A9 for a stack built by ``paper_between`` or ``bracket_scene``
+    (``alone`` is the piece analysed on its own, ``opening`` the module's words
+    for "an opening was treated as closed", see ``opening_words``):
+
+    * the paper the pictures surround together is background, and the kept
+      picture shows the base's paper there (A5);
+    * no region has a paper's colour, and there is one region per picture;
+    * every region lies inside the box of its own picture, and that box is the
+      box of the picture's own drawing - as wide and as high, within 2 working
+      pixels, and where the placement puts it;
+    * no picture takes more pixels than it draws on its own there - and, where
+      nothing covers it, no fewer;
+    * no warning says that an opening was treated as closed."""
+    base_box = scene.base_box
+    box = result.layer_boxes[0]
+    assert box is not None, "A3: the base drawing has no box"
+    c0, r0, c1, r1 = alone.silhouette_bbox
+    assert abs((box[2] - box[0]) - (c1 - c0)) <= 2 and abs((box[3] - box[1]) - (r1 - r0)) <= 2, (
+        f"A8: on its own the piece is {c1 - c0 + 1} x {r1 - r0 + 1} working pixels, in this stack {box[2] - box[0] + 1} x {box[3] - box[1] + 1}"
+    )
+
+    # ---- the paper between the pictures --------------------------------------
+    inside = paper_in(result, base_box, scene.between)
+    assert inside.size >= 16, "the test's own arithmetic: the area between the pictures is too small to look at"
+    taken = sorted(int(v) for v in np.unique(inside) if v)
+    assert not taken, "A9: the paper that the pictures only TOGETHER surround became part of the model: " + ", ".join(
+        f"region {rid} (layer {result.region(rid).layer}, colour {result.region(rid).color})" for rid in taken
+    )
+    centre = ((scene.between[0] + scene.between[2]) / 2, (scene.between[1] + scene.between[3]) / 2)
+    if result.picture is not None:
+        shown = picture_at(result, base_box, *centre)
+        assert same_colour(shown, scene.papers[0]), f"A5 / A9: between the pictures the kept picture shows {shown}, not the base's paper"
+    for paper in set(scene.papers):
+        papery = [(r.id, r.layer, r.color) for r in result.regions if color_distance(r.color, paper) < 40]
+        assert not papery, f"A9: region(s) of a paper's colour in a stack in which no picture encloses any paper: {papery}"
+    assert sorted(r.layer for r in result.regions) == list(range(len(scene.layers) + 1)), (
+        f"A9 / A2: one flat shape per picture, yet the regions are {[(r.id, r.layer, r.color, r.area_px) for r in result.regions]}"
+    )
+
+    # ---- every region inside its own picture's box, and that box where the picture is ---
+    check_regions_in_their_boxes(result)
+    for position, item_box in enumerate(scene.item_boxes, start=1):
+        found = result.layer_boxes[position]
+        assert found is not None, f"A3: item {position} has no box"
+        a, b = stack_spot(result, base_box, item_box[0], item_box[1])
+        c, d = stack_spot(result, base_box, item_box[2], item_box[3])
+        wide, high = found[2] - found[0] + 1, found[3] - found[1] + 1
+        assert abs(wide - (c - a)) <= 2 and abs(high - (d - b)) <= 2, (
+            f"A9: item {position} draws {c - a:.1f} x {d - b:.1f} working pixels, yet its box layer_boxes[{position}] = {found} "
+            f"is {wide} x {high} - the box of a picture is the box of its own drawing, not of paper next to it"
+        )
+        off = max(abs(found[0] - a), abs(found[1] - b), abs(found[2] + 1 - c), abs(found[3] + 1 - d))
+        assert off <= 2.5, f"A3 / A9: layer_boxes[{position}] is {found}, expected about {tuple(round(v, 1) for v in (a, b, c, d))}"
+
+    # ---- no picture takes more than it draws on its own -----------------------------
+    covered_base = scene.overlap and not scene.under
+    covered_item = scene.overlap and scene.under
+    room = 2 * ((c1 - c0 + 1) + (r1 - r0 + 1)) + 4  # A8 lets the piece's box differ by two pixels each way
+    base_area = layer_area(result, 0)
+    assert base_area <= alone.silhouette_area_px + room, (
+        f"A9: on its own the piece draws {alone.silhouette_area_px} pixels, in this stack its regions take {base_area}"
+    )
+    if not covered_base:
+        assert base_area >= alone.silhouette_area_px - room, (
+            f"A9: nothing covers the piece, yet of the {alone.silhouette_area_px} pixels it draws on its own only {base_area} are left"
+        )
+    most_of_all = alone.silhouette_area_px + room
+    for position, (page, factor) in enumerate(zip(scene.pages, scene.factors), start=1):
+        pixels, edge = drawn_facts(page, scene.papers[1])
+        least, most = drawn_in_stack(result, base_box, pixels, edge, factor)
+        most_of_all += most
+        area = layer_area(result, position)
+        assert area <= most, (
+            f"A9: item {position} draws about {(least + most) / 2:.0f} working pixels on its own there (at most {most:.0f}), "
+            f"yet its regions take {area}"
+        )
+        if not covered_item:
+            assert area >= least, f"A9: nothing covers item {position}, which draws at least {least:.0f} pixels, yet its regions take only {area}"
+    assert result.silhouette_area_px <= most_of_all, (
+        f"A9: the stack has {result.silhouette_area_px} drawn pixels, more than the pictures draw on their own ({most_of_all:.0f} at most)"
+    )
+
+    # ---- and nothing is said about a closed opening -----------------------------------
+    said = [text for text in result.warnings if plain_warning(text) in opening]
+    assert not said, f"A9: no picture has an opening of its own that was closed, yet the stack says: {said}"
+
+
+_OPENING_WORDS: dict = {}
+
+
+def opening_words(analyze, analyze_layers) -> set:
+    """How this module says that an opening in an outline was treated as closed
+    (G13), numbers taken out - found without knowing the wording: it is what a
+    nearly closed ring or box says and the same outline drawn closed does not,
+    whether the outline is read on its own, is the base of a stack or is an
+    item beside the usual body.  (``analyze`` and ``analyze_layers`` are handed
+    in: this file knows the contract only.  Worked out once.)"""
+    if "words" not in _OPENING_WORDS:
+        words: set = set()
+        options = SketchOptions(work_size=96)
+        for make in (ring_with_gap, box_with_gap):
+            nearly, closed = make(0.1)[0], make(0)[0]
+            side = nearly.shape[0]
+            beside, _there = block_at((side - 50, side - 16, side - 20, side - 2), canvas=(side, side))  # in a corner, clear of the outline
+            as_item = {"scale": 0.3, "x": 0.87}  # beside the body, clear of it
+            pairs = (
+                (analyze(nearly, options), analyze(closed, options)),
+                (analyze_layers(nearly, [beside], options), analyze_layers(closed, [beside], options)),
+                (
+                    analyze_layers(body_picture(), [SketchLayer(source=nearly, **as_item)], options),
+                    analyze_layers(body_picture(), [SketchLayer(source=closed, **as_item)], options),
+                ),
+            )
+            for said, quiet in pairs:
+                words.update(plain_warning(text) for text in said_beyond(said, quiet))
+        _OPENING_WORDS["words"] = words
+    return _OPENING_WORDS["words"]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -1005,4 +1617,24 @@ def kit() -> SimpleNamespace:
         whole_box=whole_box,
         outside_canvas=outside_canvas,
         spread_box=spread_box,
+        stack_limit=stack_limit,
+        stack_need=stack_need,
+        stack_fits=stack_fits,
+        check_a8=check_a8,
+        check_stack_scale=check_stack_scale,
+        plain_warning=plain_warning,
+        said_beyond=said_beyond,
+        boxes_overlap=boxes_overlap,
+        block_at=block_at,
+        check_regions_kept=check_regions_kept,
+        bracket_picture=bracket_picture,
+        drawn_facts=drawn_facts,
+        drawn_in_stack=drawn_in_stack,
+        layer_area=layer_area,
+        check_regions_in_their_boxes=check_regions_in_their_boxes,
+        paper_between=paper_between,
+        bracket_scene=bracket_scene,
+        paper_in=paper_in,
+        check_paper_between=check_paper_between,
+        opening_words=opening_words,
     )

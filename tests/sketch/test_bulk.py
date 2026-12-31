@@ -24,6 +24,16 @@ blank and unusable items.
 Revision 3.1 adds: the picture scale judged by the sum of rule G12 for every
 made-up drawing that sits clearly inside one band, and made-up items placed
 wholly outside the canvas on every side (they are kept and shown there).
+
+Revision 3.1, rule A8, adds: made-up pieces of several regions wearing made-up
+items beside, above, below, behind and far away from them - a piece keeps its
+size, its regions, their kinds and their shares while everything fits the
+limit of a stack's raster, and is read coarser, with a warning, only when it
+does not.  The older tests of stacks no longer hold a stack to ``work_size``.
+
+Revision 3.1, rule A9, adds: made-up pieces with a made-up item on one of
+their four sides, piece and item together all but surrounding - or surrounding
+- the paper between them.  That paper stays paper.
 """
 
 from __future__ import annotations
@@ -32,6 +42,7 @@ import io
 import math
 import re
 import string
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -41,7 +52,7 @@ from PIL import Image, ImageDraw
 
 from contracts.common import RESERVED_NAMES, is_safe_name
 import sketch2piece.sketch as sketch_module
-from contracts.sketch import RegionKind, SketchEmptyError, SketchInputError, SketchLayer, SketchOptions
+from contracts.sketch import MAX_RASTER, STACK_GROW, RegionKind, SketchEmptyError, SketchInputError, SketchLayer, SketchOptions
 from sketch2piece.sketch import analyze
 
 
@@ -593,11 +604,15 @@ def test_bulk_items_placed_outside_the_canvas_are_kept_and_shown(kit, tmp_path):
     to the limits of x and y, resized, turned and mirrored.  Revision 3.1:
     every one is kept and shown where its placement puts it, with its layer
     box, the body keeps its region, and no warning says it has nothing to
-    show."""
+    show.  Rule A8: the body keeps the size it has on its own whenever the
+    stack fits the limit of its raster, and is read coarser - with a warning -
+    only when it does not."""
     fake = make_fake("outside")
     options = SketchOptions(work_size=160)
     base = kit.body_picture()
-    quiet = analyze(base, options).warnings
+    alone = analyze(base, options)
+    coarser, nothing = stack_words(kit)
+    verdicts = Counter()
     sides = ["right", "left", "below", "above"]
     for index in range(48):
         page_w, page_h = fake.random_int(120, 300), fake.random_int(120, 300)
@@ -623,12 +638,19 @@ def test_bulk_items_placed_outside_the_canvas_are_kept_and_shown(kit, tmp_path):
         along = fake.random_int(20, 80) / 100
         x, y = {"right": (far, along), "left": (1 - far, along), "below": (along, far), "above": (along, 1 - far)}[side]
         layer = SketchLayer(x=x, y=y, **placement)
+        if index % 8 < 4:
+            # every other round of the four sides: pulled back until the item lies just past the edge, six pixels out
+            at = kit.placed_box(box, (page_w, page_h), (200, 200), layer)
+            pull = {"right": (206 - at[0], 0), "left": (-6 - at[2], 0), "below": (0, 206 - at[1]), "above": (0, -6 - at[3])}[side]
+            layer = layer.model_copy(update={"x": layer.x + pull[0] / 200, "y": layer.y + pull[1] / 200})
         there = kit.placed_box(box, (page_w, page_h), (200, 200), layer)
         assert kit.outside_canvas(there, (200, 200)), "the test's own arithmetic: the item is not outside"
         whole = kit.whole_box(kit.BODY_BOX, there)
 
         result = analyze_layers(base, [layer], options)
         kit.check_guarantees(result, options, extras=[layer])
+        fits = kit.check_a8(result, alone, kit.BODY_BOX, whole, options)
+        verdicts[fits] += 1
         items = [r for r in result.regions if r.layer == 1]
         assert items, f"item {index}, placed {side} of the canvas, is not in the result"
         assert distance(max(items, key=lambda r: r.area_px).color, ink) < 60
@@ -646,8 +668,256 @@ def test_bulk_items_placed_outside_the_canvas_are_kept_and_shown(kit, tmp_path):
         body = result.region(result.base_ids[0])
         assert body.layer == 0 and distance(body.color, kit.GREEN) < 40
         # A6 does not apply
-        told = [text for text in result.warnings if text not in quiet]
-        assert not any(names_position(text, 1) for text in told), f"item {index}: {told}"
+        told = kit.said_beyond(result, alone)
+        assert not [text for text in told if kit.plain_warning(text) in nothing], f"item {index}: {told}"
+        # A8: the warning that the piece is read coarser comes exactly when the stack does not fit
+        if fits is True:
+            assert not [text for text in told if kit.plain_warning(text) in coarser], f"item {index}: {told}"
+            assert not any(names_position(text, 1) for text in told), f"item {index}: {told}"
+        elif fits is False:
+            assert told, f"A8: item {index} lies far outside, yet no warning says that the piece is read coarser"
+        kit.check_stack_scale(result, kit.BODY_BOX)  # G12, counted in the base picture's pixels
+    assert verdicts[True] >= 8 and verdicts[False] >= 8, dict(verdicts)
+
+
+_STACK_WORDS: dict = {}
+
+
+def stack_words(kit) -> tuple[set, set]:
+    """How this module words two warnings about a stack, numbers taken out
+    (worked out once, from the standard body with a block of 30 x 30):
+    "the piece is read coarser" (rule A8) - what a stack that clearly does not
+    fit the limit says and the same block worn close to the piece does not -
+    and "this extra has nothing to show" (A6) - what a blank page, a block
+    hidden behind the body and a block that is completely rubbed out bring."""
+    if not _STACK_WORDS:
+        options = SketchOptions(work_size=96)
+        base, block = kit.body_picture(), (85, 85, 115, 115)
+        alone = analyze(base, options)
+        # (worn close: beside the body, apart from it, and the two together no longer than the body alone)
+        near = analyze_layers(base, [SketchLayer(source=kit.item_picture(block), x=0.8)], options)
+        coarser: set = set()
+        for place in ({"x": 2.0}, {"y": -1.0}, {"x": -1.0, "y": 2.0}):
+            far = analyze_layers(base, [SketchLayer(source=kit.item_picture(block), **place)], options)
+            coarser.update(kit.plain_warning(text) for text in kit.said_beyond(far, alone, near))
+        nothing: set = set()
+        rubber = SketchLayer(source=kit.item_picture((70, 75, 130, 125), kit.BLACK), x=0.85, erase=True)
+        for extras in (
+            [SketchLayer(source=kit.canvas(50, 50))],
+            [SketchLayer(source=kit.item_picture(block), under=True)],
+            [SketchLayer(source=kit.item_picture(block), x=0.85), rubber],
+        ):
+            nothing.update(kit.plain_warning(text) for text in kit.said_beyond(analyze_layers(base, extras, options), alone, near))
+        _STACK_WORDS["coarser"], _STACK_WORDS["nothing"] = coarser, nothing
+    return _STACK_WORDS["coarser"], _STACK_WORDS["nothing"]
+
+
+def made_up_piece(fake: Faker) -> tuple[np.ndarray, tuple[int, int, int], tuple[int, int, int, int]]:
+    """A crisp made-up piece on a page of made-up size and paper: a body, a
+    square head on top of it, feet below it and an eye on the body - four
+    blocks, each of its own colour, none of them long and thin.  Returns the
+    picture, the paper colour and the box of everything drawn."""
+    width, height = fake.random_int(160, 300), fake.random_int(180, 320)
+    unit = min(width, height)
+    paper = fake.random_element(PAPERS)
+    inks: list = []
+    while len(inks) < 4:
+        colour = ink_far_from(fake, paper)
+        if all(distance(colour, other) > 110 for other in inks):
+            inks.append(colour)
+    page = np.full((height, width, 3), paper, dtype=np.uint8)
+    body_w, body_h = 2 * fake.random_int(unit // 8, unit // 6), 2 * fake.random_int(unit // 8, unit // 6)
+    head = 2 * (body_w // 4)
+    feet_w, feet_h = 2 * (body_w // 3), body_w // 3
+    left = (width - body_w) // 2 + fake.random_int(-width // 10, width // 10)
+    top = head + fake.random_int(height // 20, height // 7)
+    middle = left + body_w // 2
+    page[top : top + body_h, left : left + body_w] = inks[0]
+    page[top - head : top, middle - head // 2 : middle + head // 2] = inks[1]
+    page[top + body_h : top + body_h + feet_h, middle - feet_w // 2 : middle + feet_w // 2] = inks[2]
+    eye = max(8, body_w // 6)
+    page[top + body_h // 4 : top + body_h // 4 + eye, left + body_w // 4 : left + body_w // 4 + eye] = inks[3]
+    return page, paper, (left, top - head, left + body_w, top + body_h + feet_h)
+
+
+WORN_SPOTS = ["right", "left", "above", "below", "behind", "far_right", "far_below", "far_left", "far_above", "right_and_above", "behind_and_below"]
+
+
+def worn_item(kit, fake: Faker, spot: str, canvas, base_box):
+    """A made-up block for a made-up piece: beside it, above or below it (a
+    little way off), behind its middle (showing on both sides), or far away
+    from it.  Returns the layer and the box it ends up in, in canvas pixels."""
+    width, height = canvas
+    left, top, right, bottom = base_box
+    unit = max(right - left, bottom - top)
+    long, short = 2 * fake.random_int(unit // 8, unit // 5), 2 * fake.random_int(unit // 12, unit // 8)
+    far = spot.startswith("far_")
+    gap = fake.random_int(int(1.7 * unit), int(2.3 * unit)) if far else fake.random_int(unit // 10, unit // 3)
+    mid_x, mid_y = (left + right) // 2, (top + bottom) // 2
+    side = spot.removeprefix("far_")
+    if side == "behind":
+        across = 2 * ((right - left + unit // 4) // 2)
+        target = (left - unit // 8, mid_y - short // 2, left - unit // 8 + across, mid_y + short // 2)
+        return kit.block_at(target, ink_far_from(fake, (255, 255, 255)), canvas, scale=2.0, under=True)
+    x0, y0 = {
+        "right": (right + gap, mid_y - short // 2),
+        "left": (left - gap - long, mid_y - short // 2),
+        "above": (mid_x - long // 2, top - gap - short),
+        "below": (mid_x - long // 2, bottom + gap),
+    }[side]
+    # the limits of x and y: the middle of the item's page may lie from one canvas before to one canvas beyond
+    x0 = min(max(x0, -width - long // 2 + 2), 2 * width - long // 2 - 2)
+    y0 = min(max(y0, -height - short // 2 + 2), 2 * height - short // 2 - 2)
+    return kit.block_at((x0, y0, x0 + long, y0 + short), ink_far_from(fake, (255, 255, 255)), canvas, under=fake.boolean(chance_of_getting_true=20))
+
+
+def test_bulk_pieces_keep_their_detail_while_they_wear_items(kit, tmp_path):
+    """66 made-up pieces - a body, a head, feet and an eye in made-up colours
+    on pages of made-up size and paper - each wearing one or two made-up
+    items: beside it, above it, below it, behind it or far away from it; as
+    arrays, cut-outs, bytes and files; at working sizes from 64 to 384.
+
+    Rule A8: while everything drawn fits the limit of a stack's raster at the
+    piece's own resolution, the piece is exactly as large as on its own, every
+    one of its regions keeps its colour, its kind and its share (A4), the
+    picture keeps its scale and nothing says the piece is read coarser.  When
+    it does not fit, the raster is as large as the limit allows and a warning
+    says so."""
+    fake = make_fake("worn")
+    coarser, nothing = stack_words(kit)
+    work_sizes = [64, 96, 128, 160]
+    forms = [form for form in ITEM_FORMS if form != "jpg_bytes"]  # (JPEG's soft edges are no flat blocks)
+    verdicts, shares, at_the_largest = Counter(), 0, Counter()
+    for index in range(66):
+        picture, paper, base_box = made_up_piece(fake)
+        canvas = (picture.shape[1], picture.shape[0])
+        work_size = 384 if index % 22 == 5 else work_sizes[index % len(work_sizes)]
+        options = SketchOptions(work_size=work_size)
+        spot = WORN_SPOTS[index % len(WORN_SPOTS)]
+        if work_size == 384:  # there the limit is MAX_RASTER: one and a third times the working size
+            spot = ["behind", "far_right", "above"][index // 22]
+        spots = spot.split("_and_") if "_and_" in spot else [spot]
+        layers, boxes = [], []
+        for k, one in enumerate(spots):
+            layer, there = worn_item(kit, fake, one, canvas, base_box)
+            form = forms[(index + k) % len(forms)]
+            layers.append(layer.model_copy(update={"source": in_form(layer.source, (255, 255, 255), form, tmp_path / f"{index:02d}-{k} {fake.first_name()}.png")}))
+            boxes.append(there)
+        whole = kit.whole_box(base_box, *boxes)
+        base = in_form(picture, paper, forms[index % len(forms)], tmp_path / f"{index:02d} {fake.last_name()}.png")
+
+        alone = analyze(base, options)
+        result = analyze_layers(base, layers, options)
+        kit.check_guarantees(result, options, extras=layers)
+        limit = min(MAX_RASTER, STACK_GROW * work_size)
+        assert max(result.width, result.height) <= limit
+        fits = kit.check_a8(result, alone, base_box, whole, options)
+        verdicts[fits] += 1
+        at_the_largest[fits] += work_size == 384
+        told = kit.said_beyond(result, alone)
+        assert not [text for text in told if kit.plain_warning(text) in nothing], f"piece {index} ({spot}): {told}"
+        for position, there in enumerate(boxes, start=1):  # every item is shown, where it was put
+            entry = result.layer_boxes[position]
+            assert entry is not None and any(r.layer == position for r in result.regions), f"piece {index}: item {position} ({spot}) is not shown"
+            wanted = kit.spread_box(result, whole, there)
+            off = max(abs(entry[0] - wanted[0]), abs(entry[1] - wanted[1]), abs(entry[2] + 1 - wanted[2]), abs(entry[3] + 1 - wanted[3]))
+            assert off <= 3.5, f"piece {index}: layer_boxes[{position}] is {entry}, expected about {tuple(round(v, 1) for v in wanted)}"
+        if fits is True:
+            assert not [text for text in told if kit.plain_warning(text) in coarser], f"piece {index} ({spot}) fits, yet: {told}"
+            shares += kit.check_regions_kept(alone, result, base_box, *boxes)  # nothing here covers the piece
+            if alone.picture_scale is not None:
+                assert result.picture_scale == alone.picture_scale
+        elif fits is False:
+            assert told, f"A8: piece {index} ({spot}) does not fit, yet no warning says that it is read coarser"
+            assert limit - 6 <= max(result.width, result.height)
+    assert verdicts[True] >= 30 and verdicts[False] >= 15, dict(verdicts)
+    assert shares >= 100, f"only {shares} shares of regions were compared"
+    assert sum(at_the_largest.values()) == 3 and at_the_largest[True] >= 1 and at_the_largest[False] >= 1, dict(at_the_largest)
+
+
+def made_up_bracket_scene(kit, fake: Faker, index: int):
+    """A made-up piece - a block of made-up size and colour on a page of
+    made-up size and paper - and a made-up item on one of its four sides: a
+    bracket whose arms point at the block and stop a little short of it, touch
+    it or reach into it.  Everything is in even numbers, so that the item can
+    be drawn half or twice the size on its own page.  Returns the scene of
+    ``kit.bracket_scene`` and the way out, in canvas pixels."""
+    side = ["right", "left", "above", "below"][index % 4]
+    thick = fake.random_element([10, 12, 16])
+    across, along = 2 * fake.random_int(20, 35), 2 * fake.random_int(60, 75)  # the block: 40..70 by 120..150
+    near, start = 2 * fake.random_int(8, 18), 2 * fake.random_int(6, 14)  # its distance from the page's edges
+    deep = 2 * fake.random_int(25, 40)  # how far the bracket sticks out
+    wide = near + across + deep + 2 * fake.random_int(3, 20)  # the page, across the block ...
+    long = start + along + 2 * fake.random_int(6, 20)  # ... and along it
+    inset = 2 * fake.random_int(1, 8)
+    size_of_paper = min(deep - thick, along - 2 * inset - 2 * thick)  # the D of rule G13
+    # the way out: none, a hairline, a twentieth or a tenth of D, or the arms reach into the block
+    gap = [0, 2, 2 * round(0.05 * size_of_paper / 2), 2 * int(0.1 * size_of_paper / 2), -6, 4][index % 6]
+    assert gap <= 0.8 * 0.25 * size_of_paper, "the test's own arithmetic: G13 would close this way out in one drawing"
+    size, block = {
+        "right": ((wide, long), (near, start, near + across, start + along)),
+        "left": ((wide, long), (wide - near - across, start, wide - near, start + along)),
+        "below": ((long, wide), (start, near, start + along, near + across)),
+        "above": ((long, wide), (start, wide - near - across, start + along, wide - near)),
+    }[side]
+    papers = (fake.random_element(PAPERS), fake.random_element(PAPERS))
+    inks: list = []
+    while len(inks) < 2:
+        colour = ink_far_from(fake, papers[0])
+        if distance(colour, papers[1]) > 130 and all(distance(colour, other) > 110 for other in inks):
+            inks.append(colour)
+    scene = kit.bracket_scene(
+        size=size,
+        block=block,
+        side=side,
+        deep=deep,
+        thick=thick,
+        gap=gap,
+        inset=inset,
+        under=index % 5 == 3,
+        flip=side in ("left", "right") and index % 3 == 1,
+        colors=tuple(inks),
+        papers=papers,
+        times=[1, 2, 1, 0.5, 1][index % 5],
+    )
+    assert scene.inner == size_of_paper
+    return scene, gap
+
+
+def test_bulk_paper_between_made_up_pieces_and_their_items_stays_paper(kit, tmp_path):
+    """48 made-up pieces, each with a made-up item beside it, above it or below
+    it - in front of it or behind it, as arrays, cut-outs, bytes and files, at
+    working sizes from 48 to 160.  Piece and item only TOGETHER surround the
+    paper between them, with a way out so narrow that one drawing would count
+    the paper as enclosed (G13) - or with no way out at all.
+
+    Rule A9: that paper stays paper.  Nothing of it is a region, no region has
+    a paper's colour, every region lies inside the box of its own picture and
+    that box is the box of the picture's own drawing, no picture takes more
+    pixels than it draws on its own, and nothing is said about an opening."""
+    fake = make_fake("between")
+    opening = kit.opening_words(analyze, analyze_layers)
+    work_sizes = [48, 64, 96, 128, 160]
+    item_forms = [form for form in ITEM_FORMS if form != "jpg_bytes"]  # (JPEG's soft edges are no flat shapes)
+    base_forms = [form for form in item_forms if form != "cut_out"]  # (a cut-out piece has no paper colour to show)
+    ways_out = Counter()
+    for index in range(48):
+        scene, gap = made_up_bracket_scene(kit, fake, index)
+        options = SketchOptions(work_size=work_sizes[index % len(work_sizes)])
+        base = in_form(scene.base, scene.papers[0], base_forms[index % len(base_forms)], tmp_path / f"{index:02d} {fake.last_name()}.png")
+        layers = [
+            layer.model_copy(update={"source": in_form(page, scene.papers[1], item_forms[index % len(item_forms)], tmp_path / f"{index:02d} {fake.first_name()}.png")})
+            for layer, page in zip(scene.layers, scene.pages)
+        ]
+        alone = analyze(base, options)
+        result = analyze_layers(base, layers, options)
+        kit.check_guarantees(result, options, extras=layers)
+        try:
+            kit.check_paper_between(result, scene, alone, opening)
+        except AssertionError as problem:
+            raise AssertionError(f"piece {index} ({scene.kind}, way out {gap}, work_size {options.work_size}): {problem}") from problem
+        ways_out["none" if gap == 0 else "into the piece" if gap < 0 else "narrow"] += 1
+    assert ways_out == {"none": 8, "into the piece": 8, "narrow": 32}, dict(ways_out)
 
 
 def names_position(text: str, position: int) -> bool:

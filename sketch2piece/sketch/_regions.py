@@ -64,7 +64,7 @@ def smooth_cells(cells: np.ndarray, colors: int) -> np.ndarray:
     slot = np.zeros(int(present[-1]) + 1, dtype=np.int64)
     slot[present] = np.arange(present.size)
     compact = np.where(inside, slot[np.where(inside, cells, 0)], -1)
-    counts = np.empty((present.size,) + cells.shape, dtype=np.int32)
+    counts = np.empty((present.size,) + cells.shape, dtype=np.int8)  # never above 8
     for c in range(present.size):
         same = compact == c
         counts[c] = window_sum(window_sum(same, -1, 1, 1), -1, 1, 0) - same
@@ -104,7 +104,9 @@ def _merge(
     drawing (it touches background); in the middle of the drawing, where
     removing it would leave a hole, it goes to the neighbour with the
     longest border whatever picture that is from.  (A hole that removing
-    areas leaves all the same is given back in the same way, see ``_plug``.)
+    areas leaves all the same is given back in the same way, see ``_plug``.
+    Paper that was there before - paper the pictures of a stack surround
+    only together, or a rubbed-out spot - is background and stays so.)
     """
     h, w = comp.shape
     area = np.bincount(comp.ravel(), minlength=count + 1).astype(np.int64).tolist()
@@ -209,7 +211,7 @@ def _merge(
         root[i] = j
     merged = np.asarray(root, dtype=np.int64)[comp]
     if group is not None:
-        _plug(merged)
+        _plug(merged, comp == 0)
 
     survivors = sorted({r for r in root if r != 0})
     keys = []
@@ -225,16 +227,19 @@ def _merge(
     return renumber[merged], origin
 
 
-def _plug(merged: np.ndarray) -> None:
+def _plug(merged: np.ndarray, paper: np.ndarray) -> None:
     """Give back the holes that removing areas has left inside the drawing.
 
-    ``merged`` is a numbered map (0 = background) and is changed in place.
-    Background must always connect, through pixel sides, to the rim of the
-    map.  An area removed at the rim of the drawing normally does - but one
-    made of parts that touch only at corners can leave a part behind that
-    does not.  Each such hole goes to the area it shares the longest border
-    with (the lowest number wins a tie), as an area in the middle of the
-    drawing would have.
+    ``merged`` is a numbered map (0 = background) and is changed in place;
+    ``paper`` says where the map was background before anything was removed.
+
+    Removing an area must not make a hole.  An area removed at the rim of
+    the drawing normally leaves none - but one made of parts that touch only
+    at corners can leave a part behind that is cut off from the rest of the
+    background.  Each such hole goes to the area it shares the longest
+    border with (the lowest number wins a tie), as an area in the middle of
+    the drawing would have.  A hole that holds paper which was there before
+    is not of this kind and is left alone.
     """
     h, w = merged.shape
     empty = np.ones((h + 2, w + 2), dtype=bool)
@@ -243,6 +248,12 @@ def _plug(merged: np.ndarray) -> None:
     holes = empty & (areas != areas[0, 0])
     if not holes.any():
         return
+    old = np.zeros((h + 2, w + 2), dtype=bool)
+    old[1:-1, 1:-1] = paper
+    if (holes & old).any():
+        holes &= ~np.isin(areas, np.unique(areas[holes & old]))
+        if not holes.any():
+            return
     padded = np.zeros((h + 2, w + 2), dtype=np.int64)
     padded[1:-1, 1:-1] = merged
     ids = np.unique(areas[holes])
@@ -259,7 +270,8 @@ def _plug(merged: np.ndarray) -> None:
 
 
 def segment(
-    cells: np.ndarray, colors: int, fraction: float, groups: list[int] | None = None
+    cells: np.ndarray, colors: int, fraction: float, groups: list[int] | None = None,
+    smooth: bool = True,
 ) -> Segmentation:
     """Turn the working grid of colour numbers into ordered regions.
 
@@ -271,6 +283,7 @@ def segment(
         groups    for every colour number, which picture it belongs to, when
                   several pictures are stacked (see ``_merge``); None for a
                   single picture
+        smooth    False when ``smooth_cells`` has been applied already
 
     Output
         A Segmentation in which every region is one 8-connected area, none
@@ -278,7 +291,8 @@ def segment(
         ``max(4, fraction * drawn pixels)``, and there are at most
         MAX_REGIONS of them.
     """
-    cells = smooth_cells(cells, colors)
+    if smooth:
+        cells = smooth_cells(cells, colors)
     areas, _ = label_equal(cells, 8)
     inside = cells >= 0
     ids, compact = np.unique(areas[inside], return_inverse=True)

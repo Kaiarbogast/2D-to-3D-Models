@@ -14,7 +14,7 @@ import math
 import numpy as np
 from PIL import Image
 
-__all__ = ["shift_scale", "points", "sample", "cut_out", "over_paper"]
+__all__ = ["shift_scale", "points", "sample", "cut_out", "coverage", "over_paper"]
 
 _BOX = Image.Resampling.BOX
 
@@ -61,11 +61,20 @@ def sample(
         ok = ((row >= 0) & (row < high))[:, None] & ((col >= 0) & (col < wide))[None, :]
         values = source[np.clip(row, 0, high - 1)][:, np.clip(col, 0, wide - 1)]
         return values, ok
-    px, py = points(matrix, xs[None, :], ys[:, None])
-    col = np.floor(px).astype(np.int64)
-    row = np.floor(py).astype(np.int64)
-    ok = (row >= 0) & (row < high) & (col >= 0) & (col < wide)
-    values = source[np.clip(row, 0, high - 1), np.clip(col, 0, wide - 1)]
+    # turned: a band of rows at a time, so that a large window does not need
+    # several position tables of its full size at once
+    rows, cols = r1 - r0, c1 - c0
+    values = np.empty((rows, cols) + source.shape[2:], dtype=source.dtype)
+    ok = np.empty((rows, cols), dtype=bool)
+    for first in range(0, rows, 256):
+        part = slice(first, min(rows, first + 256))
+        px, py = points(matrix, xs[None, :], ys[part, None])
+        col = np.floor(px).astype(np.int64)
+        row = np.floor(py).astype(np.int64)
+        ok[part] = (row >= 0) & (row < high) & (col >= 0) & (col < wide)
+        np.clip(row, 0, high - 1, out=row)
+        np.clip(col, 0, wide - 1, out=col)
+        values[part] = source[row, col]
     return values, ok
 
 
@@ -142,6 +151,34 @@ def cut_out(
         pixels = pixels[:, ::-1]
         c0, c1 = wide - c1, wide - c0
     return (c0, r0, c1, r1), np.ascontiguousarray(pixels)
+
+
+def coverage(mask: np.ndarray, rect: tuple[float, float, float, float], size: tuple[int, int]) -> np.ndarray:
+    """How much of every pixel of a grid a yes/no map covers.
+
+    Inputs
+        mask  (H, W) bool
+        rect  (left, top, right, bottom) in pixels of ``mask``, fractions
+              allowed: the rectangle the grid is laid over; it may reach
+              beyond the map (nothing is covered there)
+        size  (width, height) of the grid
+
+    Output
+        (height, width) uint8: 0 = no part of the pixel is covered, 255 =
+        all of it (the plain average over the pixel, rounded).  All 0 when
+        the rectangle misses the map or is empty.
+    """
+    wide, high = int(size[0]), int(size[1])
+    out = np.zeros((max(0, high), max(0, wide)), dtype=np.uint8)
+    if out.size == 0 or mask.size == 0:
+        return out
+    data = np.zeros(mask.shape + (4,), dtype=np.uint8)
+    data[:, :, 3] = np.where(mask, 255, 0)
+    found = cut_out(Image.fromarray(data, "RGBA"), rect, (wide, high))
+    if found is not None:
+        (c0, r0, c1, r1), pixels = found
+        out[r0:r1, c0:c1] = pixels[:, :, 3]
+    return out
 
 
 def over_paper(pixels: np.ndarray, paper: tuple[int, int, int]) -> np.ndarray:

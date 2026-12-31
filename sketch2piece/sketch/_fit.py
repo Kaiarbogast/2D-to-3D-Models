@@ -18,7 +18,7 @@ import numpy as np
 from ._grid import block_sum, bounding_box, label_equal, open_square, uniform_cover, window_sum
 from ._palette import NONE
 
-__all__ = ["Fit", "fit_to_grid", "fill_pockets", "stretch_indices"]
+__all__ = ["Fit", "fit_to_grid", "fit_blocks", "fill_pockets", "stretch_indices"]
 
 def stretch_indices(source: int, target: int) -> np.ndarray:
     """For each of ``target`` evenly spread sample positions, the index of
@@ -160,9 +160,44 @@ def fit_to_grid(drawing: np.ndarray, labels: np.ndarray, colors: int, side: int)
     fine = labels[y0 : y1 + 1, x0 : x1 + 1][rows_of][:, cols_of]
     fine = np.where(inside, fine, NONE)
 
+    cells = _vote(inside, fine, colors, rows, cols, factor, _rarity(inside, fine, colors))
+    return Fit(cells, box, factor, rows_of, cols_of)
+
+
+def _rarity(inside: np.ndarray, fine: np.ndarray, colors: int) -> np.ndarray:
+    """For every colour number a rank, 0 = the commonest in the drawing as a
+    whole, ``colors - 1`` = the rarest (ties: the lower number counts as rarer)."""
+    totals = np.bincount(fine[inside].astype(np.int64), minlength=colors)
+    rank = np.empty(colors, dtype=np.int32)
+    rank[np.argsort(totals, kind="stable")] = np.arange(colors, dtype=np.int32)
+    return np.int32(colors - 1) - rank
+
+
+def _vote(inside: np.ndarray, fine: np.ndarray, colors: int, rows: int, cols: int, factor: int,
+          rarity: np.ndarray, half_alone: np.ndarray | None = None, last_resort: bool = True) -> np.ndarray:
+    """Decide every working pixel from its ``factor`` x ``factor`` sub-samples.
+
+    Inputs
+        inside  (rows * factor, cols * factor) bool: sub-samples on the drawing
+        fine    same shape, colour number per sub-sample (NONE where not
+                ``inside``)
+        colors  number of colour numbers in use
+        rarity  for every colour number its rank, rarest highest (all
+                different, below ``colors``): who wins a tie
+        half_alone   optional (rows, cols) bool, for stacked drawings: the
+                working pixels that ONE drawing on its own covers at least
+                half of.  Being half drawn on makes a working pixel part of
+                the drawing only there - two drawings that each cover a
+                little of it do not add up (rule A9).
+        last_resort  True: when no working pixel at all qualifies, every one
+                with anything drawn on it is taken
+
+    Output
+        (rows, cols) int64: a colour number for every working pixel of the
+        drawing, -1 elsewhere.
+    """
     if factor == 1:
-        cells = np.where(inside, fine.astype(np.int64), -1)
-        return Fit(cells, box, factor, rows_of, cols_of)
+        return np.where(inside, fine.astype(np.int64), -1)
 
     half = (factor + 1) // 2
     drawn = block_sum(inside, factor)
@@ -202,9 +237,11 @@ def fit_to_grid(drawing: np.ndarray, labels: np.ndarray, colors: int, side: int)
     # a line claims it - the outline round a figure must not lose the
     # pixels it shares with the paper, or the colour inside would leak out.
     solid = drawn * 2 >= factor * factor
+    if half_alone is not None:
+        solid &= half_alone
     thin_shape = inside & ~open_square(inside, factor)
     mask = solid | (block_sum(thin_shape, factor) >= half) | by_line
-    if not mask.any():
+    if last_resort and not mask.any():
         mask = drawn > 0
 
     # Who gets a working pixel.  Where lines claim it: the line with most
@@ -212,10 +249,6 @@ def fit_to_grid(drawing: np.ndarray, labels: np.ndarray, colors: int, side: int)
     # it; a dead end can spare a pixel), then the one with most line there.
     # Everywhere else: the colour with most sub-samples.  Ties go to the
     # colour that is rarer in the drawing as a whole - usually the pen.
-    totals = np.bincount(fine[inside].astype(np.int64), minlength=colors)
-    rank = np.empty(colors, dtype=np.int32)
-    rank[np.argsort(totals, kind="stable")] = np.arange(colors, dtype=np.int32)
-    rarity = np.int32(colors - 1) - rank
     cells = (votes * np.int32(colors) + rarity).argmax(axis=2)
     if by_line.any():
         line_rank = join_votes
@@ -227,4 +260,67 @@ def fit_to_grid(drawing: np.ndarray, labels: np.ndarray, colors: int, side: int)
         cells = np.where(by_line, line_rank.argmax(axis=2), cells)
     cells = cells.astype(np.int64)
     cells[~mask] = -1
-    return Fit(cells, box, factor, rows_of, cols_of)
+    return cells
+
+
+_BAND = 48
+"""Working rows decided at a time by ``fit_blocks`` (keeps the tallies small
+however many colours a stack of drawings holds)."""
+
+_HALO = 3
+"""Working rows looked at beyond a band, so that lines running through its
+edge are judged exactly as they would be in one piece."""
+
+
+def fit_blocks(drawing: np.ndarray, labels: np.ndarray, colors: int, factor: int,
+               half_alone: np.ndarray | None = None) -> np.ndarray:
+    """Decide the working pixels of a map that is already laid out on the
+    working grid: working pixel (r, c) is the block of ``factor`` x
+    ``factor`` map pixels starting at (r * factor, c * factor).  Nothing is
+    cropped or scaled; the vote is the one ``fit_to_grid`` uses.
+
+    Inputs
+        drawing     (rows * factor, cols * factor) bool map of the drawing
+        labels      same shape, uint8 colour numbers (NONE outside the drawing)
+        colors      number of colour numbers in use
+        factor      map pixels per working pixel along each side (1 or more)
+        half_alone  optional (rows, cols) bool, for stacked drawings: the
+                    working pixels that one drawing on its own covers at
+                    least half of (see ``_vote``)
+
+    Output
+        (rows, cols) int64: a colour number for every working pixel of the
+        drawing, -1 elsewhere (all -1 when nothing is drawn).
+    """
+    rows, cols = drawing.shape[0] // factor, drawing.shape[1] // factor
+    fine = np.where(drawing, labels, NONE)
+    if factor == 1 or not drawing.any():
+        return np.where(drawing, fine.astype(np.int64), -1)
+    rarity = _rarity(drawing, fine, colors)
+
+    def decide(last_resort: bool) -> np.ndarray:
+        out = np.full((rows, cols), -1, dtype=np.int64)
+        for first in range(0, rows, _BAND):
+            last = min(rows, first + _BAND)
+            top, bottom = max(0, first - _HALO), min(rows, last + _HALO)
+            inside = drawing[top * factor : bottom * factor]
+            if not inside.any():
+                continue
+            part = fine[top * factor : bottom * factor]
+            present = np.unique(part[inside]).astype(np.int64)
+            slot = np.full(256, NONE, dtype=np.uint8)
+            slot[present] = np.arange(present.size, dtype=np.uint8)
+            order = np.empty(present.size, dtype=np.int32)
+            order[np.argsort(rarity[present], kind="stable")] = np.arange(present.size, dtype=np.int32)
+            cells = _vote(inside, slot[part], int(present.size), bottom - top, cols, factor, order,
+                          None if half_alone is None else half_alone[top:bottom], last_resort)
+            cells = cells[first - top : last - top]
+            out[first:last] = np.where(cells >= 0, present[np.maximum(cells, 0)], -1)
+        return out
+
+    # the last resort (a drawing so faint that no working pixel qualifies) is
+    # for the map as a whole, not for one band of it
+    out = decide(False)
+    if not (out >= 0).any():
+        out = decide(True)
+    return out

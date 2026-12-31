@@ -74,7 +74,8 @@ around, or **`preview.png`** for four still views.
 
 Five rough example sketches are in `examples\`, and twelve finger-drawn,
 phone-style doodles in `examples\doodles\` (`make_examples.py` and
-`make_doodles.py` redraw them).
+`make_doodles.py` redraw them). Pictures of what the tool makes from the
+doodles - each drawing next to its piece - are in `docs\doodle-test\`.
 
 A piece takes a few seconds with the built-in rules; with a model, add however
 long the model takes to answer.

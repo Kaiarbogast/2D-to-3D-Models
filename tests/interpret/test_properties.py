@@ -11,6 +11,10 @@ documented typed errors - never anything else, and it never hangs.
                       wrapped replies, megabyte-sized noise  -> R1-R8
     interpret         any backend behaviour, any server answer, any file
 
+Revision 2 adds: "inside region <id>" in the prompt for any drawing (P2), no
+OUTLINE region in any part made from colour hints (B7), the ``think`` switch
+on the wire for any settings (I3), and the new limits of the data types.
+
 All runs are derandomised (same examples every time) and keep no database.
 """
 
@@ -19,6 +23,7 @@ from __future__ import annotations
 import io
 import json
 import re
+import string
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -57,7 +62,7 @@ from contracts.interpret import (
     RecipeSource,
 )
 from contracts.recipe import BackMode, BaseShape, Build, Layer, Part, Recipe, Style, Thickness, Tuning
-from contracts.sketch import MAX_REGIONS, SketchAnalysis
+from contracts.sketch import MAX_REGIONS, RegionKind, SketchAnalysis
 from sketch2piece.interpret import baseline_recipe, build_prompt, interpret, parse_response
 
 COMMON = dict(deadline=None, database=None, derandomize=True, suppress_health_check=list(HealthCheck))
@@ -298,6 +303,26 @@ def test_P2_a_tidy_description_is_in_the_user_text_word_for_word(kit, descriptio
         assert len(lines) == 1, f"region {region.id} has {len(lines)} lines"
 
 
+@MANY
+@given(
+    seed=st.integers(0, 100_000),
+    nested=st.booleans(),
+    most=st.integers(1, MAX_REGIONS),
+    description=st.sampled_from(["", "a happy dragon", "the eye is inside region 2", "red wings, black outline"]) | tidy_descriptions,
+    include_image=st.booleans(),
+)
+def test_P2_inside_region_is_said_exactly_when_inside_is_set(kit, seed, nested, most, description, include_image):
+    assume(len(description) <= MAX_DESCRIPTION_CHARS)
+    assume(not re.match(r"^\d+: ", description))  # would read like a region line
+    analysis = kit.random_nested_analysis(seed) if nested else kit.random_analysis(seed, most)
+    user = build_prompt(description, analysis, include_image).user
+    kit.check_inside_wording(user, analysis)
+    for region in analysis.regions:  # said in another way: the enclosed_by number alone earns no "inside"
+        if region.enclosed_by is not None and region.inside is None:
+            (line,) = re.findall(rf"^{region.id}: (.*)$", user, flags=re.MULTILINE)
+            assert kit.inside_claims(line) == []
+
+
 @SOME
 @given(words=st.lists(st.text(alphabet="abcdefghijklmnop", min_size=3, max_size=10), min_size=1, max_size=20), data=st.data())
 def test_P2_words_survive_any_mess_of_blanks_and_control_characters(kit, words, data):
@@ -346,6 +371,25 @@ def test_baseline_always_gives_a_valid_recipe(kit, description, params):
         for style, back in ((Style.PAWN, BackMode.MIRROR), (Style.TOKEN, BackMode.MIRROR), (Style.FIGURE, BackMode.PLAIN))
         for base in BaseShape
     }, "B1-B3: style and back always come as one of the three documented pairs"
+
+
+_COLOUR_WORDS = ["red", "green", "blue", "yellow", "black", "white", "orange", "purple", "pink", "brown", "grey", "gray", "dark", "light"]
+_THINGS = ["wings", "wing", "tail", "hat", "eyes", "feet", "outline", "lines", "body", "cape", "horns", "parts", "stripes"]
+colour_hints = st.lists(
+    st.tuples(st.sampled_from(_COLOUR_WORDS), st.sampled_from(_THINGS)).map(" ".join), min_size=1, max_size=6
+).flatmap(lambda hints: st.sampled_from([", ", " and ", " "]).map(lambda glue: "a dragon with " + glue.join(hints)))
+
+
+@MANY
+@given(description=colour_hints, seed=st.integers(0, 100_000), nested=st.booleans(), most=st.integers(1, MAX_REGIONS))
+def test_B7_no_part_ever_claims_an_outline_region(kit, description, seed, nested, most):
+    analysis = kit.random_nested_analysis(seed) if nested else kit.random_analysis(seed, most)
+    recipe = baseline_recipe(description, analysis)
+    kit.check_baseline(recipe, analysis)
+    outlines = {r.id for r in analysis.regions if r.kind is RegionKind.OUTLINE}
+    claimed = {rid for part in recipe.parts for rid in part.regions}
+    assert not outlines & claimed, f"OUTLINE regions {sorted(outlines & claimed)} were made into parts"
+    assert recipe.tuning == Tuning(), "B8"
 
 
 @SOME
@@ -918,6 +962,45 @@ def test_I3_I4_I7_any_server_answer_gives_a_documented_outcome(kit):
         run()
 
 
+def test_I3_think_on_the_wire_is_the_configured_value_for_any_settings(kit):
+    analysis = kit.dragon()
+    description = "a happy dragon"
+    reply = '{"style": "pawn"}'
+
+    with kit.FakeServer() as server:
+
+        @FEW
+        @given(
+            think=st.booleans(),
+            send_image=st.booleans(),
+            temperature=st.sampled_from([0.0, 0.3, 1.0, 2.0]),
+            first_status=st.sampled_from([200, 200, 400, 404, 422]),
+            mode=st.sampled_from(["fallback", "raise"]),
+            model=st.sampled_from(["qwen3-vl:2b", "llava", "some/model:latest"]),
+        )
+        def run(think, send_image, temperature, first_status, mode, model):
+            script = [kit.ollama_answer(reply)]
+            if first_status != 200:
+                script.insert(0, {"status": first_status, "body": {"error": "no"}})
+            server.reset(script)
+            config = ModelConfig(
+                kind="ollama", model=model, url=server.url, timeout_s=20, think=think,
+                send_image=send_image, temperature=temperature, on_failure=mode,
+            )  # fmt: skip
+            result = interpret(description, analysis, config)
+            assert [(r.method, r.path) for r in server.requests] == [("POST", "/api/chat")] * len(script)
+            first = server.requests[0].json
+            assert first["think"] is think, "I3: think must be exactly the configured value"
+            assert first["model"] == model and first["stream"] is False
+            if len(script) == 2:
+                retry = server.requests[1].json
+                assert "think" not in retry, "I3: the simpler retry body has no think"
+                assert retry["format"] == "json" and "images" not in retry["messages"][1]
+            assert_like_parse(result, reply, description, analysis)
+
+        run()
+
+
 # ==========================================================================
 # The data types
 # ==========================================================================
@@ -950,6 +1033,8 @@ recipes = st.builds(
         thickness_scale=st.floats(0.1, 3.0),
         smooth=st.integers(0, 10),
         paint_outlines=st.booleans(),
+        mesh_step=st.integers(1, 8),
+        texture_size=st.integers(256, 4096),
     ),
 )
 
@@ -990,22 +1075,95 @@ def test_tuning_height_rules(height, base_height):
 
 
 @MANY
+@given(mesh_step=st.integers(-3, 12), texture_size=st.integers(0, 5000))
+def test_tuning_mesh_and_texture_rules(mesh_step, texture_size):
+    allowed = 1 <= mesh_step <= 8 and 256 <= texture_size <= 4096
+    if allowed:
+        tuning = Tuning(mesh_step=mesh_step, texture_size=texture_size)
+        assert (tuning.mesh_step, tuning.texture_size) == (mesh_step, texture_size)
+        assert Tuning.model_validate_json(tuning.model_dump_json()) == tuning
+    else:
+        with pytest.raises(ValidationError):
+            Tuning(mesh_step=mesh_step, texture_size=texture_size)
+    # each number is checked on its own, too
+    for field, value, fine in (
+        ("mesh_step", mesh_step, 1 <= mesh_step <= 8),
+        ("texture_size", texture_size, 256 <= texture_size <= 4096),
+    ):
+        if fine:
+            assert getattr(Tuning(**{field: value}), field) == value
+        else:
+            with pytest.raises(ValidationError):
+                Tuning(**{field: value})
+
+
+_url_characters = st.one_of(
+    st.characters(min_codepoint=32, max_codepoint=126),
+    st.characters(min_codepoint=0, max_codepoint=0x3000),
+    st.sampled_from(list("\x00\x01\x08\t\n\x0b\x0c\r\x1b\x1f \x7f\x85\xa0\u2028\u3000")),
+)
+
+
+def _is_blank_or_control(ch: str) -> bool:
+    return ch.isspace() or ord(ch) < 32 or ord(ch) == 127
+
+
+@MANY
 @given(
     url=st.one_of(
-        st.text(alphabet=st.characters(min_codepoint=32, max_codepoint=126), max_size=40),
+        st.text(alphabet=_url_characters, max_size=40),
         st.sampled_from(["http://", "https://", "ftp://", "file://", "HTTP://", ""]).flatmap(
-            lambda start: st.text(alphabet=st.characters(min_codepoint=32, max_codepoint=126), max_size=20).map(lambda rest: start + rest)
+            lambda start: st.text(alphabet=_url_characters, max_size=20).map(lambda rest: start + rest)
         ),
     )
 )
-def test_model_config_accepts_only_http_addresses_without_blanks(url):
+def test_model_config_accepts_only_http_addresses_without_blanks_or_control_characters(url):
     try:
         config = ModelConfig(url=url)
     except ValidationError:
         return
     assert config.url == url
     assert url.lower().startswith(("http://", "https://"))
-    assert not any(ch.isspace() for ch in url)
+    assert not any(_is_blank_or_control(ch) for ch in url), ascii(url)
+
+
+@MANY
+@given(
+    base=st.sampled_from(["http://localhost:11434", "https://example.org/v1", "http://192.168.1.50:8080", "http://[::1]:8080/x"]),
+    position=st.floats(0.0, 1.0),
+    intruder=st.sampled_from(list("\x00\x01\x07\x08\t\n\x0b\x0c\r\x1b\x1f \x7f\x85\xa0\u2028\u2029\u3000")),
+)
+def test_model_config_refuses_an_address_with_a_blank_or_control_character_anywhere(base, position, intruder):
+    assert ModelConfig(url=base).url == base
+    at = int(round(position * len(base)))
+    assert _is_blank_or_control(intruder)
+    with pytest.raises(ValidationError):
+        ModelConfig(url=base[:at] + intruder + base[at:])
+    with pytest.raises(ValidationError):
+        ModelConfig(kind="ollama", model="m", url=base[:at] + intruder + base[at:])
+
+
+_ENV_FIRST = set(string.ascii_letters + "_")
+_ENV_REST = _ENV_FIRST | set(string.digits)
+env_name_candidates = st.one_of(
+    st.text(max_size=20),
+    st.text(alphabet=string.ascii_letters + string.digits + "_", max_size=30),
+    st.tuples(
+        st.text(alphabet=string.ascii_letters + string.digits + "_", min_size=1, max_size=20),
+        st.sampled_from(["\n", "\r\n", "\r", " ", "\t", "\x00", "-", "=", ".", "é", ""]),
+    ).map("".join),
+)
+
+
+@settings(max_examples=400, **COMMON)
+@given(name=env_name_candidates)
+def test_model_config_api_key_env_is_a_variable_name_and_nothing_else(name):
+    is_name = bool(name) and name[0] in _ENV_FIRST and all(ch in _ENV_REST for ch in name)
+    if is_name:
+        assert ModelConfig(kind="openai", model="m", api_key_env=name).api_key_env == name
+    else:
+        with pytest.raises(ValidationError):
+            ModelConfig(kind="openai", model="m", api_key_env=name)
 
 
 @MANY
@@ -1015,12 +1173,17 @@ def test_model_config_accepts_only_http_addresses_without_blanks(url):
     response_file=st.none() | st.just("reply.txt"),
     temperature=st.floats(-1.0, 3.0),
     timeout_s=st.floats(-1.0, 4000.0),
+    think=st.booleans(),
 )
-def test_model_config_is_refused_or_complete(kind, model, response_file, temperature, timeout_s):
+def test_model_config_is_refused_or_complete(kind, model, response_file, temperature, timeout_s, think):
     try:
-        config = ModelConfig(kind=kind, model=model, response_file=response_file, temperature=temperature, timeout_s=timeout_s)
+        config = ModelConfig(
+            kind=kind, model=model, response_file=response_file, temperature=temperature, timeout_s=timeout_s, think=think
+        )
     except ValidationError:
         return
+    assert config.think is think
+    assert ModelConfig.model_validate_json(config.model_dump_json()) == config
     assert 0.0 <= config.temperature <= 2.0
     assert 0.0 < config.timeout_s <= 3600.0
     if kind in ("ollama", "openai"):

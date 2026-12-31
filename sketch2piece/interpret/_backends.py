@@ -292,11 +292,14 @@ def ask_ollama(config: ModelConfig, prompt: PromptBundle) -> str:
     full = {
         "model": model,
         "stream": False,
-        "think": False,
+        # exactly the setting: true lets a "thinking" model reason first (its
+        # thoughts come back in a separate field that is never read)
+        "think": bool(config.think),
         "format": prompt.json_schema,
         "options": {"temperature": temperature},
         "messages": [system, user_full],
     }
+    # the retry after an HTTP 4xx: no picture, no "think", plain JSON mode
     simpler = {
         "model": model,
         "stream": False,

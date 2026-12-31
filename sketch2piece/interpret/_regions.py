@@ -32,6 +32,9 @@ class RegionFacts:
     position: str
     size: str
     kind_words: str
+    inside: int | None = None
+    """Id of the one solid region this region lies completely within (looking
+    through outline strokes), or None.  Taken as is from ``Region.inside``."""
 
     @property
     def line(self) -> str:
@@ -137,14 +140,44 @@ def _size(area_px: int, total_px: int) -> str:
     return f"{min(100, percent)}%"
 
 
-def _kind_words(region: Region) -> str:
-    if region.kind is RegionKind.OUTLINE:
-        return "outline strokes"
-    if region.kind is RegionKind.DETAIL:
-        if region.enclosed_by is not None:
-            return f"small detail inside region {region.enclosed_by}"
-        return "small detail"
-    return "fill"
+def _inside_id(region: Region, n_regions: int) -> int | None:
+    """``region.inside``, checked: None, or the id of another existing region.
+
+    Raises ValueError for anything else (only possible in an analysis that
+    was built while skipping its own checks).
+    """
+    inside = region.inside
+    if inside is None:
+        return None
+    usable = (
+        isinstance(inside, int)
+        and not isinstance(inside, bool)
+        and 1 <= inside <= n_regions
+        and inside != region.id
+    )
+    if not usable:
+        raise ValueError("inconsistent analysis")
+    return int(inside)
+
+
+_KIND_WORDS = {
+    RegionKind.FILL: "fill",
+    RegionKind.OUTLINE: "outline strokes",
+    RegionKind.DETAIL: "small detail",
+}
+
+
+def _kind_words(kind: RegionKind, inside: int | None) -> str:
+    """What kind of area a region is, in plain words.
+
+    A region is said to sit inside another one exactly when its ``inside`` is
+    set, and then with exactly that id.  (``Region.enclosed_by`` is not used:
+    for anything drawn with an outline it is only the stroke around it.)
+    """
+    words = _KIND_WORDS[kind]
+    if inside is not None:
+        words += f" inside region {inside}"
+    return words
 
 
 def region_facts(analysis: object) -> tuple[RegionFacts, ...]:
@@ -183,16 +216,19 @@ def region_facts(analysis: object) -> tuple[RegionFacts, ...]:
         facts = []
         for region in regions:
             name, family = name_color(region.color)
+            kind = RegionKind(region.kind)
+            inside = _inside_id(region, len(regions))
             facts.append(
                 RegionFacts(
                     id=region.id,
-                    kind=RegionKind(region.kind),
+                    kind=kind,
                     area_px=int(region.area_px),
                     color_name=name,
                     color_family=family,
                     position=_position(region, bbox),
                     size=_size(int(region.area_px), total),
-                    kind_words=_kind_words(region),
+                    kind_words=_kind_words(kind, inside),
+                    inside=inside,
                 )
             )
         return tuple(facts)

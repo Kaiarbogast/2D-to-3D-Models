@@ -107,12 +107,34 @@ _MAX_WORDS_BETWEEN = 2
 _WORD_OR_MARK = re.compile(r"[^\W\d_]+|\S")
 
 
+def _may_be_part(fact: RegionFacts, in_front: bool) -> bool:
+    """Whether a region can be (part of) a separately built part.
+
+    Outline strokes never are.  A part in front of the body may be any solid
+    area, small details inside the body included.  A part beside or behind
+    the body has to stick out of it: a FILL region that does not lie inside
+    another region (a mark on the body cannot be behind the body).
+    """
+    if fact.kind is RegionKind.OUTLINE:
+        return False
+    if in_front:
+        return True
+    return fact.kind is RegionKind.FILL and fact.inside is None
+
+
 def _hinted_parts(description: str, facts: Sequence[RegionFacts]) -> tuple[Part, ...]:
     """Parts from "<colour> <part>" phrases such as "red wings".
 
-    Only FILL regions other than the main body (the largest FILL region) are
-    ever claimed - plus small enclosed details for things held in front - so
-    a region is never claimed twice and never every FILL region.
+    Which regions of the named colour a part takes:
+
+    * never the main body (the largest FILL region), so never every FILL
+      region; never an OUTLINE region; never a region an earlier part took
+    * things that stick out of the body (wings, tails, hats, swords): FILL
+      regions that do not lie inside another region.  An outlined wing that
+      reaches the paper is exactly that.
+    * things held in front of the body (shield, book, sign): FILL regions and
+      small details, also when they lie inside the body - a shield drawn on
+      the chest.
     """
     fills = [fact for fact in facts if fact.kind is RegionKind.FILL]
     if not fills:
@@ -152,16 +174,14 @@ def _hinted_parts(description: str, facts: Sequence[RegionFacts]) -> tuple[Part,
         if families is None:
             continue
 
-        kinds = {RegionKind.FILL}
-        if layer is Layer.FRONT:
-            kinds.add(RegionKind.DETAIL)  # a shield drawn on the chest
+        in_front = layer is Layer.FRONT
         ids = tuple(
             fact.id
             for fact in facts
             if fact.id != body
             and fact.id not in claimed
-            and fact.kind in kinds
             and fact.color_family in families
+            and _may_be_part(fact, in_front)
         )
         if ids:
             parts.append(Part(name=token[:40], regions=ids, build=build, thickness=thickness, layer=layer))

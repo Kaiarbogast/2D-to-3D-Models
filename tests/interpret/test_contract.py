@@ -152,10 +152,22 @@ def test_tuning_defaults():
     tuning = Tuning()
     assert tuning.height_mm == 40.0
     assert tuning.base_height_mm is None
-    assert tuning.base_scale == pytest.approx(1.15)
+    assert tuning.base_scale == pytest.approx(0.85)
     assert tuning.thickness_scale == 1.0
     assert tuning.smooth == 2
     assert tuning.paint_outlines is True
+    assert tuning.mesh_step == 2 and isinstance(tuning.mesh_step, int)
+    assert tuning.texture_size == 2048 and isinstance(tuning.texture_size, int)
+    assert Recipe().tuning.model_dump() == {
+        "height_mm": 40.0,
+        "base_height_mm": None,
+        "base_scale": 0.85,
+        "thickness_scale": 1.0,
+        "smooth": 2,
+        "paint_outlines": True,
+        "mesh_step": 2,
+        "texture_size": 2048,
+    }
 
 
 def test_part_defaults():
@@ -178,7 +190,16 @@ def full_recipe() -> Recipe:
             Part(name="wings", regions=(2, 3), build=Build.SLAB, thickness=Thickness.FLAT, layer=Layer.BACK),
             Part(regions=(5,), build=Build.SKIP, thickness_scale=1.5),
         ),
-        tuning=Tuning(height_mm=60, base_height_mm=6, base_scale=1.3, thickness_scale=0.8, smooth=4, paint_outlines=False),
+        tuning=Tuning(
+            height_mm=60,
+            base_height_mm=6,
+            base_scale=1.3,
+            thickness_scale=0.8,
+            smooth=4,
+            paint_outlines=False,
+            mesh_step=4,
+            texture_size=1024,
+        ),
     )
 
 
@@ -296,6 +317,10 @@ TUNING_LIMITS = [
     ("smooth", 0, -1),
     ("smooth", 10, 11),
     ("base_height_mm", 0.5, 0.49),
+    ("mesh_step", 1, 0),
+    ("mesh_step", 8, 9),
+    ("texture_size", 256, 255),
+    ("texture_size", 4096, 4097),
 ]
 
 
@@ -378,6 +403,20 @@ def test_model_config_defaults():
     assert config.timeout_s == 180.0
     assert config.api_key_env is None
     assert config.on_failure is FailureMode.FALLBACK
+    assert config.think is False
+
+
+def test_model_config_think_is_a_plain_yes_or_no():
+    for kind, extra in (("ollama", {"model": "m"}), ("openai", {"model": "m"}), ("none", {})):
+        for think in (True, False):
+            config = ModelConfig(kind=kind, think=think, **extra)
+            assert config.think is think
+            again = ModelConfig.model_validate_json(config.model_dump_json())
+            assert again == config and again.think is think
+            assert json.loads(config.model_dump_json())["think"] is think
+    for not_a_switch in ("maybe", None, 2, [True], {"think": True}):
+        with pytest.raises(ValidationError):
+            ModelConfig(think=not_a_switch)
 
 
 @pytest.mark.parametrize(
@@ -416,7 +455,21 @@ def test_model_config_accepts_http_addresses(url):
         "http://host:8080\t",
         "",
         "   ",
+        # revision 2: control characters and every kind of blank, anywhere
+        "http://host\x00",
+        "\x01http://host",
+        "http://ho\x7fst:8080",
+        "http://host:8080\r",
+        "http://host:8080\r\n",
+        "http://host\x1f/v1",
+        "http://host/\x0bpath",
+        "http://host/\x0cpath",
+        "http://host\x1b[0m",
+        "http://host\u00a0name",
+        "http://host:8080\u2028",
+        "http://host:8080\u3000",
     ],
+    ids=ascii,
 )
 def test_model_config_refuses_bad_addresses(url):
     with pytest.raises(ValidationError):
@@ -448,7 +501,12 @@ def test_model_config_accepts_environment_variable_names(name):
     assert ModelConfig(kind="openai", model="m", api_key_env=name).api_key_env == name
 
 
-@pytest.mark.parametrize("name", ["1ABC", "MY-KEY", "has space", "", "sk-abc123def456", "A=B", "$HOME", "ключ"])
+@pytest.mark.parametrize(
+    "name",
+    ["1ABC", "MY-KEY", "has space", "", "sk-abc123def456", "A=B", "$HOME", "ключ"]
+    + ["KEY\n", "MY_KEY\r\n", "KEY\r", "\nKEY", "KEY ", " KEY", "KEY\x00", "KEY\n\n", "_\n"],  # revision 2
+    ids=ascii,
+)
 def test_model_config_refuses_things_that_are_not_variable_names(name):
     with pytest.raises(ValidationError):
         ModelConfig(kind="openai", model="m", api_key_env=name)
@@ -531,7 +589,7 @@ def region_lines(user: str, region_id: int) -> list[str]:
     return re.findall(rf"^{region_id}: (.*)$", user, flags=re.MULTILINE)
 
 
-ANALYSES = ["dragon", "single", "primaries", "grid", "nested", "stripes"]
+ANALYSES = ["dragon", "single", "primaries", "grid", "nested", "stripes", "outlined", "red_lines", "colour_kinds", "eyes_grid"]
 
 
 @pytest.mark.parametrize("analysis_name", ANALYSES)
@@ -670,6 +728,83 @@ def test_P2_description_cannot_fake_a_region_line(kit):
     assert region_lines(user, 77) == []
     for region in analysis.regions:
         assert len(region_lines(user, region.id)) == 1
+
+
+# ---- P2, revision 2: "inside region <id>" follows ``inside``, never ``enclosed_by`` ----
+@pytest.mark.parametrize("analysis_name", ANALYSES)
+@pytest.mark.parametrize("include_image", [True, False])
+def test_P2_inside_region_is_said_exactly_when_inside_is_set(kit, analysis_name, include_image):
+    analysis = getattr(kit, analysis_name)()
+    for description in ("", "a happy dragon", "the eye is inside region 3 and the wing is inside region 9"):
+        kit.check_inside_wording(build_prompt(description, analysis, include_image).user, analysis)
+
+
+def test_P2_outlined_eye_is_inside_the_body_not_inside_its_ring(kit):
+    analysis = kit.outlined()
+    eye, patch = analysis.region(7), analysis.region(4)
+    assert (eye.enclosed_by, eye.inside) == (6, 1)  # ringed: the ring encloses it, the body holds it
+    assert (patch.enclosed_by, patch.inside) == (1, 1)  # no ring: both say the body
+    user = build_prompt(D, analysis).user
+    (eye_line,) = region_lines(user, 7)
+    assert set(kit.inside_claims(eye_line)) == {1}, eye_line
+    assert not re.search(r"inside\s+region\s+6\b", eye_line, flags=re.IGNORECASE)  # the ring is not "where it sits"
+    (patch_line,) = region_lines(user, 4)
+    assert set(kit.inside_claims(patch_line)) == {1}, patch_line
+
+
+def test_P2_outlined_fill_region_is_not_described_as_inside_anything(kit):
+    analysis = kit.outlined()
+    wing, body = analysis.region(3), analysis.region(1)
+    assert wing.kind is RegionKind.FILL and wing.enclosed_by == 5 and wing.inside is None
+    assert body.kind is RegionKind.FILL and not body.touches_background and body.inside is None
+    user = build_prompt("a green dragon with a red wing", analysis).user
+    for region_id in (3, 1):  # the wing in its own outline, and the body in its
+        (line,) = region_lines(user, region_id)
+        assert kit.inside_claims(line) == [], line
+        assert "inside region" not in line.lower(), line
+    for region_id in (2, 5, 6):  # the strokes themselves, the eye ring included
+        (line,) = region_lines(user, region_id)
+        assert kit.inside_claims(line) == [], line
+
+
+def test_P2_inside_follows_the_kinds_not_the_enclosed_by_number(kit):
+    # one label map - a face, a ring on it, an eye in the ring - read twice
+    lab = np.zeros((12, 12), dtype=np.uint8)
+    lab[1:11, 1:11] = 1
+    lab[3:8, 3:8] = 2
+    lab[4:7, 4:7] = 3
+    fill, line, detail = RegionKind.FILL, RegionKind.OUTLINE, RegionKind.DETAIL
+    ring_is_a_stroke = SketchAnalysis.from_labels(lab, [kit.GREEN, kit.BLACK, kit.WHITE], [fill, line, detail])
+    ring_is_a_band = SketchAnalysis.from_labels(lab, [kit.GREEN, kit.RED, kit.WHITE], [fill, fill, detail])
+    assert ring_is_a_stroke.region(3).enclosed_by == ring_is_a_band.region(3).enclosed_by == 2
+    assert (ring_is_a_stroke.region(3).inside, ring_is_a_band.region(3).inside) == (1, 2)
+
+    (eye_line,) = region_lines(build_prompt(D, ring_is_a_stroke).user, 3)
+    assert set(kit.inside_claims(eye_line)) == {1}, eye_line
+    (eye_line,) = region_lines(build_prompt(D, ring_is_a_band).user, 3)
+    assert set(kit.inside_claims(eye_line)) == {2}, eye_line
+    for analysis in (ring_is_a_stroke, ring_is_a_band):
+        kit.check_inside_wording(build_prompt(D, analysis).user, analysis)
+        for region_id in (1, 2):  # the face and the ring lie inside nothing either way
+            (line_text,) = region_lines(build_prompt(D, analysis).user, region_id)
+            assert kit.inside_claims(line_text) == [], line_text
+
+
+def test_P2_inside_wording_with_two_digit_ids(kit):
+    # six blocks with ringed eyes: eye 7+i is enclosed by ring 1+i and lies inside block 13+i
+    analysis = kit.eyes_grid()
+    user = build_prompt(D, analysis).user
+    kit.check_inside_wording(user, analysis)
+    for i in range(6):
+        (line,) = region_lines(user, 7 + i)
+        assert set(kit.inside_claims(line)) == {13 + i}, f"eye {7 + i}: {line!r}"  # the block, not ring 1+i
+    # and a drawing of 12 boxes inside each other: the innermost (12) lies inside region 11
+    analysis = kit.nested(12)
+    assert analysis.region(12).inside == 11
+    user = build_prompt(D, analysis).user
+    kit.check_inside_wording(user, analysis)
+    (line,) = region_lines(user, 12)
+    assert set(kit.inside_claims(line)) == {11}, line
 
 
 def schema_node(schema: dict, node: dict) -> dict:
@@ -1063,6 +1198,81 @@ def test_B7_never_claims_the_only_fill_region(kit):
     all_red = SketchAnalysis.from_labels(kit.stripes(6).labels, [(225, 45, 45)] * 6)
     for description in COLOUR_HINTS:
         kit.check_baseline(baseline_recipe(description, all_red), all_red)
+
+
+OUTLINE_HINTS = [
+    "black wings",
+    "a dragon with black wings and a black tail",
+    "black lines and a black outline",
+    "red wings",
+    "red stripes, black feet",
+    "red wings, green arms, blue hat, yellow shield, black boots",
+    "everything black is a wing, everything red is a tail",
+    "Black Wings, RED WINGS",
+]
+
+
+@pytest.mark.parametrize("description", OUTLINE_HINTS + COLOUR_HINTS)
+def test_B7_colour_hints_never_claim_an_outline_region(kit, description):
+    makers = [kit.dragon, kit.outlined, kit.red_lines, kit.colour_kinds]
+    makers += [lambda: kit.grid(MAX_REGIONS), lambda: kit.nested(9), lambda: kit.stripes(9)]
+    for make in makers:
+        analysis = make()
+        outlines = {r.id for r in analysis.regions if r.kind is RegionKind.OUTLINE}
+        assert outlines, "every drawing used here has line art"
+        recipe = baseline_recipe(description, analysis)
+        kit.check_baseline(recipe, analysis)
+        claimed = {rid for part in recipe.parts for rid in part.regions}
+        assert not outlines & claimed, f"OUTLINE regions {sorted(outlines & claimed)} were made into parts"
+
+
+def test_B7_a_colour_hint_may_take_the_fill_but_never_the_stroke_of_that_colour(kit):
+    analysis = kit.red_lines()  # 2 = red wing (FILL), 3 = red stroke (OUTLINE), 4 = black stroke (OUTLINE)
+    for description in ("red wings", "a green dragon with red wings", "the red parts are wings", "black feet, red wings"):
+        recipe = baseline_recipe(description, analysis)
+        kit.check_baseline(recipe, analysis)
+        claimed = {rid for part in recipe.parts for rid in part.regions}
+        assert 3 not in claimed and 4 not in claimed
+
+    # every black region of this drawing is a stroke: "black wings" has nothing it may take
+    analysis = kit.outlined()
+    for description in ("black wings", "black feet and a black tail"):
+        recipe = baseline_recipe(description, analysis)
+        kit.check_baseline(recipe, analysis)
+        assert not {2, 5, 6} & {rid for part in recipe.parts for rid in part.regions}
+
+
+def test_B8_R7_returned_recipes_carry_the_default_tuning(kit, tmp_path):
+    """Whatever way the recipe is made - keyword rules, a reply, a reply that
+    tries to set the numbers itself - its tuning equals ``Tuning()``, which
+    since revision 2 means mesh_step 2, texture_size 2048, base_scale 0.85."""
+    analysis = kit.outlined()
+    pushy = json.dumps(
+        {
+            "style": "pawn",
+            "tuning": {"mesh_step": 8, "texture_size": 256, "base_scale": 2.0},
+            "mesh_step": 8,
+            "texture_size": 4096,
+            "base_scale": 1.15,
+        }
+    )
+    path = tmp_path / "reply.json"
+    path.write_text(pushy, encoding="utf-8")
+    recipes = [
+        baseline_recipe(D, analysis),
+        baseline_recipe("a thin pawn with red wings on a square base", analysis),
+        parse_response(pushy, D, analysis).recipe,
+        parse_response("no answer in here", D, analysis).recipe,
+        interpret(D, analysis).recipe,
+        interpret(D, analysis, ModelConfig(kind="file", response_file=path)).recipe,
+    ]
+    for recipe in recipes:
+        assert recipe.tuning == Tuning()
+        assert recipe.tuning.mesh_step == 2
+        assert recipe.tuning.texture_size == 2048
+        assert recipe.tuning.base_scale == pytest.approx(0.85)
+        assert json.loads(recipe.model_dump_json())["tuning"] == json.loads(Tuning().model_dump_json())
+    assert parse_response(pushy, D, analysis).recipe.style is Style.PAWN  # the rest of that reply was used
 
 
 def test_B8_tuning_stays_default_and_the_recipe_is_repeatable(kit):
@@ -1901,7 +2111,7 @@ def check_ollama_request(request, config: ModelConfig, analysis: SketchAnalysis,
         assert body["format"] == "json"
         assert "images" not in user
     else:
-        assert body["think"] is False
+        assert body["think"] is config.think  # JSON true / false, exactly as configured
         assert body["format"] == schema
         if config.send_image:
             images = user["images"]
@@ -2123,6 +2333,94 @@ def test_I3_I7_ollama_gives_up_after_exactly_one_retry(kit, server, status):
         interpret(D, analysis, ollama_config(server, on_failure="raise"))
     assert posts(server) == [("POST", "/api/chat")] * 2
     check_ollama_request(server.requests[1], ollama_config(server), analysis, simple=True)
+
+
+# ---- I3, revision 2: the "think" switch ---------------------------------------
+@pytest.mark.parametrize("think", [True, False])
+@pytest.mark.parametrize("send_image", [True, False])
+def test_I3_ollama_body_carries_think_exactly_as_configured(kit, server, think, send_image):
+    analysis = kit.dragon()
+    server.reset([kit.ollama_answer(REPLY)])
+    config = ollama_config(server, think=think, send_image=send_image)
+    result = interpret(D, analysis, config)
+
+    (request,) = server.requests
+    assert "think" in request.json, "the body must say whether the model may think"
+    assert request.json["think"] is think  # JSON true / false - not 1, 0, "true" or null
+    check_ollama_request(request, config, analysis, simple=False)
+    assert_like_parse(result, REPLY, analysis)
+    assert result.source is RecipeSource.MODEL
+
+
+def test_I3_think_changes_only_the_think_entry_of_the_documented_body(kit, server):
+    analysis = kit.dragon()
+    seen = {}
+    for think in (True, False):
+        server.reset([kit.ollama_answer(REPLY)])
+        result = interpret(D, analysis, ollama_config(server, think=think))
+        (request,) = server.requests
+        seen[think] = (request.path, {key: request.json[key] for key in ("model", "stream", "format", "options", "messages")}, result)
+        assert request.json["think"] is think
+    assert seen[True] == seen[False]
+
+
+@pytest.mark.parametrize("think", [True, False])
+@pytest.mark.parametrize("status", [400, 404])
+def test_I3_ollama_retry_body_has_no_think(kit, server, think, status):
+    analysis = kit.dragon()
+    server.reset([{"status": status, "body": {"error": "this model does not support thinking"}}, kit.ollama_answer(REPLY)])
+    config = ollama_config(server, think=think)
+    result = interpret(D, analysis, config)
+
+    assert posts(server) == [("POST", "/api/chat"), ("POST", "/api/chat")]
+    first, second = server.requests
+    assert first.json["think"] is think
+    assert "think" not in second.json  # the simpler body: no think, no images, plain "json"
+    assert second.json["format"] == "json"
+    assert "images" not in second.json["messages"][1]
+    check_ollama_request(first, config, analysis, simple=False)
+    check_ollama_request(second, config, analysis, simple=True)
+    assert_like_parse(result, REPLY, analysis)
+    assert result.source is RecipeSource.MODEL
+
+
+def test_I3_only_the_answer_of_a_thinking_model_is_read(kit, server):
+    analysis = kit.dragon()
+    thoughts = 'The user wants a dragon. Maybe {"style": "token", "thickness": "flat"}? No.'
+    answer = {
+        "status": 200,
+        "body": {"model": "fake", "message": {"role": "assistant", "content": REPLY, "thinking": thoughts}, "done": True},
+    }
+    server.reset([answer])
+    result = interpret(D, analysis, ollama_config(server, think=True))
+    assert result.raw_response == REPLY  # message.content, nothing else
+    assert_like_parse(result, REPLY, analysis)
+    assert result.recipe.style is Style.PAWN and result.recipe.thickness is Thickness.THIN
+    assert all("Maybe" not in warning for warning in result.warnings)
+
+
+def test_think_is_ignored_by_the_other_kinds(kit, server, tmp_path):
+    analysis = kit.dragon()
+    seen = {}
+    for think in (True, False):  # OPENAI: the very same request, the very same result
+        server.reset([kit.openai_answer(REPLY)])
+        config = openai_config(server, think=think)
+        result = interpret(D, analysis, config)
+        (request,) = server.requests
+        check_openai_request(request, config, analysis, simple=False)
+        assert_like_parse(result, REPLY, analysis)
+        seen[think] = (request.path, request.json, result)
+    assert seen[True] == seen[False]
+
+    server.reset()
+    path = tmp_path / "reply.txt"
+    path.write_text(REPLY, encoding="utf-8")
+    with_think = interpret(D, analysis, ModelConfig(kind="file", response_file=path, think=True))
+    without = interpret(D, analysis, ModelConfig(kind="file", response_file=path, think=False))
+    assert with_think == without
+    assert_like_parse(with_think, REPLY, analysis)
+    assert interpret(D, analysis, ModelConfig(think=True)) == interpret(D, analysis, ModelConfig(think=False)) == interpret(D, analysis)
+    assert server.requests == []  # FILE and NONE contact nobody, thinking or not
 
 
 # ---- I4 --------------------------------------------------------------------

@@ -75,8 +75,12 @@ def build_prompt(description: str, analysis: SketchAnalysis, include_image: bool
         user         "Description: ..." (the cleaned description, word for
                      word), then one line per region starting with
                      "<id>: " and giving its colour name, where it sits, its
-                     share of the drawing and its kind, then a one-line
-                     reminder to answer with JSON only.
+                     share of the drawing and its kind ("fill", "outline
+                     strokes" or "small detail"), then a one-line reminder to
+                     answer with JSON only.  A region line ends in
+                     "inside region <id>" exactly when that region's
+                     ``inside`` is set, naming that id; ``enclosed_by`` is
+                     never used.
                      ``len(system) + len(user)`` never exceeds
                      MAX_PROMPT_CHARS.
         json_schema  JSON Schema of the reply (a fresh dict on every call),
@@ -128,9 +132,13 @@ def baseline_recipe(description: str, analysis: SketchAnalysis) -> Recipe:
         * ``subject`` is the cleaned description cut to 80 characters
         * colour hints: "<colour> <part>" - e.g. "red wings", "blue shield",
           with at most two words in between - turns the regions of that
-          colour into a separate part.  Only regions that exist are named, no
-          region is used twice, and the main body (the largest fill region)
-          is never taken.
+          colour into a separate part.  Things that stick out of the body
+          (wings, tails, hats, swords) take fill regions that do not lie
+          inside another region; things held in front (shield, book, sign)
+          also take small details and areas inside the body.  Only regions
+          that exist are named, no region is used twice, outline strokes are
+          never taken, and neither is the main body (the largest fill
+          region) - so never every fill region.
         * ``tuning`` stays at its defaults
 
         Words count as whole words, ignoring case, with an optional plural
@@ -251,7 +259,10 @@ def interpret(description: str, analysis: SketchAnalysis, model: ModelSpec = Non
                        sent with one HTTP POST to ``{url}/api/chat`` /
                        ``{url}/v1/chat/completions``; if the server rejects
                        it with an HTTP 4xx status, one simpler request is
-                       tried (no picture, no answer format)
+                       tried (no picture, no answer format).  For OLLAMA the
+                       request's "think" switch is exactly ``think`` from the
+                       settings (the simpler request has none); OPENAI and
+                       the other kinds ignore that setting.
                      * any other object with a ``complete(prompt) -> str``
                        method: called once with the full prompt bundle
 

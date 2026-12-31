@@ -14,6 +14,11 @@ Realistic volume, in every form the module accepts:
                    a file, served by a fake Ollama server, served by a fake
                    OpenAI-compatible server, returned by a custom backend
     settings       ModelConfig written as keywords, as a dict and as JSON
+    line art       (revision 2) hundreds of made-up drawings with outlines,
+                   rings and things inside things: the prompt says "inside
+                   region <id>" exactly when it is so, parts made from colour
+                   hints never take a stroke, and the ``think`` switch reaches
+                   the Ollama server as configured
 
 Every Faker is seeded, so the made-up data are the same on every run.  The
 servers run on 127.0.0.1 only; every file lives under pytest's temp folder.
@@ -54,8 +59,8 @@ from contracts.interpret import (
     PromptBundle,
     RecipeSource,
 )
-from contracts.recipe import BackMode, BaseShape, Build, Layer, Part, Recipe, Style, Thickness
-from contracts.sketch import MAX_REGIONS
+from contracts.recipe import BackMode, BaseShape, Build, Layer, Part, Recipe, Style, Thickness, Tuning
+from contracts.sketch import MAX_REGIONS, RegionKind
 from sketch2piece.interpret import baseline_recipe, build_prompt, interpret, parse_response
 
 SEED = 20261231
@@ -120,6 +125,13 @@ def region_maps(kit):
         kit.random_analysis(11, 10),
         kit.random_analysis(12, 20),
         kit.random_analysis(13, MAX_REGIONS),
+        kit.outlined(),
+        kit.red_lines(),
+        kit.colour_kinds(),
+        kit.eyes_grid(),
+        kit.random_nested_analysis(21),
+        kit.random_nested_analysis(22),
+        kit.random_nested_analysis(23),
     ]
 
 
@@ -145,6 +157,7 @@ def test_bulk_descriptions_in_six_languages_make_valid_prompts(kit, region_maps)
             for region in analysis.regions:
                 lines = re.findall(rf"^{region.id}: .*$", bundle.user, flags=re.MULTILINE)
                 assert len(lines) == 1, f"P2: region {region.id} has {len(lines)} lines"
+            kit.check_inside_wording(bundle.user, analysis)  # P2: "inside region <id>" follows ``inside``
             assert bundle.json_schema["type"] == "object" and set(bundle.json_schema["properties"]) == set(FIELDS)
             json.dumps(bundle.json_schema)
             if include_image:
@@ -539,21 +552,23 @@ def test_bulk_the_same_reply_through_every_model_route(kit, region_maps, tmp_pat
                 assert_same(interpret(description, analysis, config), reference)
             assert path.read_bytes() == text.encode("utf-8"), "the response file must not be changed"
 
-            # 3. a fake Ollama server
+            # 3. a fake Ollama server (every third time with "think" switched on)
+            think = index % 3 == 0
             server.reset([kit.ollama_answer(text)])
             config = ModelConfig(
                 kind="ollama", model=model_name, url=server.url, send_image=send_image,
-                temperature=temperature, timeout_s=30, on_failure="raise",
+                temperature=temperature, timeout_s=30, on_failure="raise", think=think,
             )  # fmt: skip
             assert_same(interpret(description, analysis, config), reference)
             assert [(r.method, r.path) for r in server.requests] == [("POST", "/api/chat")], "I3"
             assert server.requests[0].json["model"] == model_name
+            assert server.requests[0].json["think"] is think, "I3: think exactly as configured"
 
-            # 4. a fake OpenAI-compatible server
+            # 4. a fake OpenAI-compatible server (the "think" switch means nothing to it)
             server.reset([kit.openai_answer(text)])
             config = ModelConfig(
                 kind="openai", model=model_name, url=server.url + ("/v1" if index % 4 == 0 else ""), send_image=send_image,
-                temperature=temperature, timeout_s=30, on_failure="raise",
+                temperature=temperature, timeout_s=30, on_failure="raise", think=think,
             )  # fmt: skip
             assert_same(interpret(description, analysis, config), reference)
             assert [(r.method, r.path) for r in server.requests] == [("POST", "/v1/chat/completions")], "I4"
@@ -712,6 +727,8 @@ def test_bulk_model_settings_as_keywords_dict_and_json(tmp_path):
             "timeout_s": fake.random_int(1, 3600),
             "on_failure": fake.random_element(["fallback", "raise"]),
         }
+        if fake.boolean(chance_of_getting_true=70):
+            settings["think"] = fake.boolean()
         if kind in ("ollama", "openai"):
             settings["model"] = f"{fake.word()}{fake.random_int(1, 9)}:{fake.random_int(1, 70)}b"
             port = fake.port_number()
@@ -731,6 +748,7 @@ def test_bulk_model_settings_as_keywords_dict_and_json(tmp_path):
 
         config = ModelConfig(**settings)
         assert config.kind.value == kind
+        assert config.think is settings.get("think", False)
         assert ModelConfig.model_validate(settings) == config
         assert ModelConfig.model_validate_json(json.dumps(settings)) == config
         assert ModelConfig.model_validate_json(config.model_dump_json()) == config
@@ -738,6 +756,64 @@ def test_bulk_model_settings_as_keywords_dict_and_json(tmp_path):
         kinds.add(kind)
     assert kinds == {"none", "file", "ollama", "openai"}
     assert list(tmp_path.iterdir()) == [], "describing a response file must not create it"
+
+
+# --------------------------------------------------------------------------
+# Revision 2: drawings with outlines
+# --------------------------------------------------------------------------
+HINT_COLOURS = ("red", "green", "blue", "yellow", "black", "white", "orange", "purple", "pink", "brown", "grey", "dark")
+HINT_THINGS = ("wings", "tail", "hat", "eyes", "feet", "outline", "lines", "cape", "horns", "stripes", "shield", "boots")
+
+
+def hint_description(fake: Faker) -> str:
+    """What people type about a drawing with line art: colour words next to
+    things, the made-up colour names of Faker among them."""
+    hints = []
+    for _ in range(fake.random_int(1, 5)):
+        colour = fake.random_element(HINT_COLOURS) if fake.boolean(chance_of_getting_true=75) else fake.safe_color_name()
+        hints.append(f"{colour} {fake.random_element(HINT_THINGS)}")
+    opening = fake.random_element(["a dragon with", "my knight has", "a robot,", "", "please make the"])
+    glue = fake.random_element([", ", " and ", " "])
+    return tidy(f"{opening} {glue.join(hints)}")
+
+
+def test_bulk_prompts_for_drawings_with_outlines_say_inside_exactly_when_it_is_so(kit):
+    fake = make_fake("inside")
+    regions = inside_regions = ringed = outlined_solids = 0
+    for seed in range(200):
+        analysis = kit.random_nested_analysis(1000 + seed)
+        description = hint_description(fake) if seed % 2 else natural_description(fake, seed)
+        bundle = build_prompt(description, analysis, include_image=seed % 10 == 0)
+        assert len(bundle.system) + len(bundle.user) <= MAX_PROMPT_CHARS, "P1"
+        kit.check_inside_wording(bundle.user, analysis)
+        for region in analysis.regions:
+            regions += 1
+            inside_regions += region.inside is not None
+            ringed += region.inside is not None and region.inside != region.enclosed_by
+            outlined_solids += (
+                region.kind is not RegionKind.OUTLINE and region.enclosed_by is not None and region.inside is None
+            )
+    # the made-up drawings really contain what this test is about
+    assert regions > 1000 and inside_regions > 200 and ringed > 100 and outlined_solids > 15
+
+
+def test_bulk_colour_hints_on_drawings_with_outlines_never_take_a_stroke(kit):
+    fake = make_fake("strokes")
+    drawings = [kit.outlined(), kit.red_lines(), kit.colour_kinds(), kit.eyes_grid(), kit.dragon()]
+    drawings += [kit.random_nested_analysis(2000 + seed) for seed in range(45)]
+    strokes = 0
+    for index in range(400):
+        analysis = drawings[index % len(drawings)]
+        description = hint_description(fake)
+        recipe = baseline_recipe(description, analysis)
+        kit.check_baseline(recipe, analysis)  # B7 (ids exist, none twice, no stroke, not every fill), B8
+        outlines = {r.id for r in analysis.regions if r.kind is RegionKind.OUTLINE}
+        claimed = {rid for part in recipe.parts for rid in part.regions}
+        assert not outlines & claimed, f"B7: OUTLINE regions {sorted(outlines & claimed)} were made into parts ({description!r})"
+        assert recipe.tuning == Tuning(), "B8"
+        assert recipe == baseline_recipe(description, analysis), "B8"
+        strokes += len(outlines)
+    assert strokes > 800  # there was plenty of line art to leave alone
 
 
 # --------------------------------------------------------------------------

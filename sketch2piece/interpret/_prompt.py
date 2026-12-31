@@ -71,12 +71,18 @@ _LAYER_NOTES = {
 # The worked example.  It is deliberately an unusual piece, so that a small
 # model copying it too closely is easy to spot, and so that it does not
 # collide with what people typically type as a description.
+#
+# Its region lines are worded exactly like the real ones (_regions.py) and
+# show the three cases that matter: wings that stick out of the body (plain
+# "fill" -> a part behind it), a named thing held in front of the body
+# ("inside region 1" -> a part on top of it) and a marking nobody mentioned
+# ("inside region 1" -> left as colour).
 _EXAMPLE_DESCRIPTION = "a brown owl holding a blue book, grey wings"
 _EXAMPLE_REGIONS = (
     "1: brown, center, 55% of drawing, fill",
     "2: grey, middle left, 12% of drawing, fill",
     "3: grey, middle right, 12% of drawing, fill",
-    "4: blue, bottom center, 9% of drawing, fill",
+    "4: blue, bottom center, 9% of drawing, small detail inside region 1",
     "5: yellow, top center, 2% of drawing, small detail inside region 1",
     "6: black, all over, 10% of drawing, outline strokes",
 )
@@ -126,10 +132,13 @@ def _system_prompt() -> str:
         f'  "thickness": {_choices(Thickness)},',
         f'  "layer": {_choices(Layer, _LAYER_NOTES)}.',
         "The biggest region is usually the main body: do not list it.",
+        '"inside region N" means the region lies completely within region N, like an eye on a face.',
         "Eyes, mouths, stripes, outlines and other markings are colour only: "
         f'leave them out or use "{Build.PAINT.value}".',
-        f'Wings, capes and tails are usually "{Thickness.THIN.value}" and "{Layer.BACK.value}". '
-        f'Things held in front (shield, book) are "{Layer.FRONT.value}".',
+        f'Wings, capes and tails stick out of the body and are usually "{Thickness.THIN.value}" '
+        f'and "{Layer.BACK.value}". '
+        f'Things held in front (shield, book) are "{Layer.FRONT.value}", '
+        "also when they lie inside the body.",
         'Use only region numbers from the list. If nothing needs its own shape, use "parts": [].',
         "",
         "Example",

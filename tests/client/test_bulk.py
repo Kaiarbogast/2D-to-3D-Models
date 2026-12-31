@@ -346,6 +346,14 @@ def maybe_a_name_elsewhere(text: str) -> bool:
     return 0 < len(text) <= 40 and not text.isascii() and text[0].isalnum() and all(ch.isalnum() or ch in "-_" for ch in text)
 
 
+def default_item_id(stem: str) -> str:
+    """The rule of contracts/client.py (revision 3.1): every character that
+    is not a letter, digit, '-' or '_' replaced by '_', any '_' and '-' at
+    the start dropped, cut to 40 characters; "item" when nothing usable is
+    left."""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", stem).lstrip("_-")[:40] or "item"
+
+
 def b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
@@ -385,6 +393,7 @@ def test_bulk_an_evening_of_dressing_up_through_the_client(lab, kit):
     actions = ["add", "add", "add", "add file", "add file", "change", "change", "new drawing", "remove", "again", "unknown", "foreign", "bad setting"]
     counts = dict.fromkeys(actions, 0)
     posts_with_file_names = []
+    odd_starts = []
     for step in range(280):
         player = players[rng.randrange(len(players))]
         fake = people[LOCALES[step % len(LOCALES)]]
@@ -409,8 +418,11 @@ def test_bulk_an_evening_of_dressing_up_through_the_client(lab, kit):
                 player.items.append({"id": item_id, **kit.ITEM_DEFAULTS, **settings})
                 player.drawings[item_id] = drawing
             elif action == "add file":
-                stem = f"{step} {english.catch_phrase().replace('/', ' ')} ({english.color_name()})"  # often longer than an id may be
-                item_id = re.sub(r"[^A-Za-z0-9_-]", "_", stem)[:40]
+                # as people name their files: often longer than an id may be, with a start no id may have, or a word of their own language
+                start = ["", "", "_", "-", "(new) ", "__draft--", fake.word() + " ", " "][step % 8]
+                stem = f"{start}{step} {english.catch_phrase().replace('/', ' ')} ({english.color_name()})"
+                item_id = default_item_id(stem)
+                odd_starts.append(stem[: len(start) + 1])
                 settings = some_settings(rng)
                 path = lab.sketch_file(stem + rng.choice([".png", ".jpg", ".PNG", ".webp"]), drawing)
                 document = client.add_item(player.id, path if step % 2 else str(path), **settings)
@@ -496,6 +508,10 @@ def test_bulk_an_evening_of_dressing_up_through_the_client(lab, kit):
     assert min(counts.values()) >= 8, f"the evening should hold plenty of every kind of step: {counts}"
     cut = [request.json()["id"] for request in posts_with_file_names if len(request.json()["id"]) == 40]
     assert len(cut) >= 5, "the evening should hold file names longer than an item id may be"
+    assert len([start for start in odd_starts if not re.match(r"[A-Za-z0-9]", start)]) >= 8, "the evening should hold file names that start as no item id may"
+    assert len([start for start in odd_starts if not start.isascii()]) >= 2, "the evening should hold file names in other alphabets"
+    for request in posts_with_file_names:
+        assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", request.json()["id"]), "whatever the file was called, the id that is sent is one the server takes"
 
     # one player wants everything: twelve items are worn, the thirteenth is refused
     collector = max(players, key=lambda player: len(player.items))

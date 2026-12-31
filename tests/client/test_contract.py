@@ -1888,6 +1888,79 @@ def test_K11_without_an_item_id_the_item_is_called_after_the_drawings_file(lab, 
     assert document["items"][-1]["id"] == expected
 
 
+def default_id_sent_for(lab, filename: str, as_text: bool = False) -> str:
+    """Put an item on from a drawing FILE without naming the item; returns
+    the id the client made up from the file's name and sent."""
+    fake = served(lab)
+    path = lab.sketch_file(filename, DRAWING)
+    document = Client(fake.url, timeout_s=10).add_item(GOOD_ID, str(path) if as_text else path)
+    sent = only_request(fake, "POST", ITEMS_AT).json()
+    assert set(sent) == {"id", "drawing"} and sent["drawing"] == DRAWING_B64
+    assert document["items"][-1]["id"] == sent["id"], "the id that was sent is the id the item got"
+    return sent["id"]
+
+
+# Contract revision 3.1 spells the default out in full: the file name without
+# ending, every character that is not a letter, digit, '-' or '_' replaced by
+# '_', any '_' and '-' at the start dropped, cut to 40 characters; "item" when
+# nothing usable is left.  (Letters and digits are those an item id may hold:
+# A-Z, a-z, 0-9 - contracts/items.py.)
+@pytest.mark.parametrize("filename,expected", [
+    ("_private.png", "private"),
+    ("-dash.png", "dash"),
+    ("__init__.png", "init__"),
+    ("-_-wand-_-.png", "wand-_-"),
+    ("(old) hat.png", "old__hat"),
+    (" blade.png", "blade"),
+    ("~$draft 2.png", "draft_2"),
+    ("#1 shield.png", "1_shield"),
+    ("_9lives.png", "9lives"),
+    ("--.-- 7.gif", "7"),
+    ("[final] cape_.jpeg", "final__cape_"),
+])
+def test_K11_what_no_item_id_may_start_with_is_dropped_from_the_default_id(lab, filename, expected):
+    """Any '_' and '-' at the start go - also the '_' that stand for
+    replaced characters.  Nothing is dropped anywhere else."""
+    assert default_id_sent_for(lab, filename) == expected
+    assert default_id_sent_for(lab, filename, as_text=True) == expected
+
+
+@pytest.mark.parametrize("filename,expected", [
+    ("\u043c\u0435\u0447 blade.png", "blade"),
+    ("\u00e9p\u00e9e.png", "p_e"),
+    ("\u00c4rmel-2.png", "rmel-2"),
+    ("caf\u00e9.png", "caf_"),
+    ("blade \u5263.png", "blade__"),
+    ("hat\u0663.png", "hat_"),
+    ("\uff48\uff41\uff54 hat.png", "hat"),
+    ("na\u00efve_\u0445\u0443\u0434\u043e\u0436\u043d\u0438\u043a.png", "na_ve" + "_" * 9),
+])
+def test_K11_letters_and_digits_of_other_alphabets_are_replaced_in_the_default_id(lab, filename, expected):
+    """An item id holds only A-Z, a-z, 0-9, '-' and '_'.  A letter with an
+    accent, a letter or digit of another alphabet: each is replaced by '_'
+    like any other character - and dropped when it stood at the start."""
+    assert default_id_sent_for(lab, filename) == expected
+
+
+@pytest.mark.parametrize("filename,expected", [
+    ("_" + "a" * 45 + ".png", "a" * 40),
+    ("--" + "b" * 39 + "!!.png", "b" * 39 + "_"),
+    ("!" * 40 + "tail.png", "tail"),
+    ("\u043c\u0435\u0447" * 15 + " long sword of the north.png", "long_sword_of_the_north"),
+    ("_" * 5 + "c" * 38 + " and more.png", "c" * 38 + "_a"),
+    ("x" + "_" * 60 + ".png", "x" + "_" * 39),
+    ("(" + "d" * 40 + ").png", "d" * 40),
+    ("-" + "e" * 40 + "f.png", "e" * 40),
+    ("0" * 41 + ".png", "0" * 40),
+], ids=lambda value: None if len(value) > 30 else value)
+def test_K11_a_long_file_name_is_cut_to_40_characters_after_its_start_was_cleaned(lab, filename, expected):
+    """The order is the contract's: replace, drop at the start, THEN cut.
+    So what is dropped at the start does not count towards the 40."""
+    sent = default_id_sent_for(lab, filename)
+    assert sent == expected, f"{filename!r} should give {expected!r}, the client sent {sent!r}"
+    assert len(sent) <= 40
+
+
 @pytest.mark.parametrize("drawing", [DRAWING, bytearray(DRAWING)], ids=["bytes", "bytearray"])
 def test_K11_without_an_item_id_bytes_are_called_item(lab, drawing):
     fake = served(lab)
@@ -1896,9 +1969,14 @@ def test_K11_without_an_item_id_bytes_are_called_item(lab, drawing):
     assert document["items"][-1]["id"] == "item"
 
 
-@pytest.mark.parametrize("filename", ["!!!.png", "( ).png", "+++", "=.jpeg", "___.png", "-_-.png"])
+@pytest.mark.parametrize("filename", [
+    "!!!.png", "( ).png", "+++", "=.jpeg", "___.png", "-_-.png", "--__--.png", "- -.png", "_" * 50 + ".png", "!" * 45 + ".png",
+    "\u00e9\u00e8\u00ea.png", "\u9f8d.png", "\uff48\uff41\uff54.png", "\u043c\u0435\u0447.png", "\u0663\u0664\u0665.png", "\u043c\u0435\u0447 (\u5263).png",
+], ids=lambda value: None if len(value) > 30 else value)
 def test_K11_a_file_name_with_nothing_usable_in_it_gives_item(lab, filename):
-    """Not one letter or digit in it: nothing usable is left."""
+    """Not one letter or digit (A-Z, a-z, 0-9) in it: when every other
+    character has been replaced and the '_' and '-' at the start dropped,
+    nothing is left."""
     fake = served(lab)
     path = lab.sketch_file(filename, DRAWING)
     Client(fake.url, timeout_s=10).add_item(GOOD_ID, path)
@@ -1912,15 +1990,14 @@ def test_K11_a_given_item_id_wins_over_the_file_name(lab):
     assert only_request(fake, "POST", ITEMS_AT).json()["id"] == "custom-id"
 
 
-@pytest.mark.parametrize("filename", ["(old) hat.png", "_private.png", "-dash.png", "\u043c\u0435\u0447 blade.png", " blade.png",
-                                      "\u00e9\u00e8\u00ea.png", "\u9f8d.png", "\u00e9p\u00e9e.png"])
-def test_K11_a_file_name_whose_cleaned_form_is_no_item_id_does_no_harm(lab, filename):
-    """After the replacing, the name starts with '_' or '-', which no item
-    id may - or it is written in another alphabet, and what counts as a
-    'letter' is not spelled out.  What the client then does is not spelled
-    out either: it may refuse, it may send it and pass the server's refusal
-    on, or it may send a usable id ('item' included) - but nothing else may
-    come out, and nothing unusable may be accepted."""
+@pytest.mark.parametrize("filename", ["_nul.png", "-con.png", "(prn.png", "__COM1.png", "-_lpt9.jpeg"])
+def test_K11_a_default_id_that_comes_out_as_a_device_name_does_no_harm(lab, filename):
+    """By the rule the id would be 'nul', 'con', 'prn' ... - names Windows
+    keeps for devices, which the server takes for no item (contracts/
+    common.py).  What the client does then is not spelled out: it may refuse,
+    it may send the id and pass the server's refusal on, or it may send
+    another usable id - but nothing else may come out, and nothing unusable
+    may be accepted."""
     fake = served(lab)
     path = lab.sketch_file(filename, DRAWING)
     before = fake.pieces[GOOD_ID].document()

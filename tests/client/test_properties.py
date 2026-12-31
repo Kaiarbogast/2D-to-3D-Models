@@ -643,21 +643,44 @@ def test_any_bytes_without_an_item_id_are_called_item(world, drawing, given_sett
     assert document["items"][-1]["id"] == "item"
 
 
-long_stems = st.text(alphabet=string.ascii_letters + string.digits + " -_.,()+=!@#$%&'[]{}~", min_size=1, max_size=70).filter(
-    lambda stem: stem[0].isalnum() and stem[-1] not in " ." and stem.upper().split(".")[0].strip() not in RESERVED and stem != "sword"
+def default_item_id(stem: str) -> str:
+    """The rule of contracts/client.py (revision 3.1), step by step: every
+    character that is not a letter, digit, '-' or '_' replaced by '_', any
+    '_' and '-' at the start dropped, cut to 40 characters; "item" when
+    nothing usable is left."""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", stem).lstrip("_-")[:40] or "item"
+
+
+# file names as people write them: any start, blanks and signs anywhere,
+# letters and digits of other alphabets, often longer than an id may be
+long_stems = st.text(
+    alphabet=string.ascii_letters + string.digits + " -_.,()+=!@#$%&'[]{}~" + "\u00e9\u00df\u00c4\u043c\u0435\u0447\u5263\uff11\u0663", min_size=1, max_size=70,
+).filter(
+    lambda stem: not stem.startswith(".") and stem[-1] not in " ." and stem.upper().split(".")[0].strip() not in RESERVED
+    and default_item_id(stem).upper() not in RESERVED and default_item_id(stem) != "sword"
 )
 
 
-@props(40)
+@props(120)
 @given(stem=long_stems, ending=st.sampled_from([".png", ".PNG", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"]), as_text=st.booleans())
 @example(stem="x" * 41, ending=".png", as_text=True)
 @example(stem="my sword (final).v2", ending=".PNG", as_text=False)
+@example(stem="_hat", ending=".png", as_text=False)
+@example(stem="-_- hat", ending=".png", as_text=True)
+@example(stem="(1) " + "y" * 60, ending=".jpg", as_text=False)
+@example(stem="!" * 41 + "z", ending=".png", as_text=True)
+@example(stem="\u043c\u0435\u0447", ending=".png", as_text=False)
+@example(stem="\u00e9p\u00e9e \uff11", ending=".webp", as_text=True)
+@example(stem="___", ending=".gif", as_text=False)
 def test_any_file_name_gives_the_default_item_id_by_the_rule(world, stem, ending, as_text):
     """The file name without its ending, every character that is not a
-    letter, digit, '-' or '_' replaced by '_', cut to 40 characters."""
+    letter, digit, '-' or '_' replaced by '_', any '_' and '-' at the start
+    dropped, cut to 40 characters - and "item" when nothing usable is left.
+    Whatever the name, what comes out is an id the server takes."""
     fake = fresh(world)
     path = world.lab.sketch_file(stem + ending, PICTURE)
-    expected = re.sub(r"[^A-Za-z0-9_-]", "_", stem)[:40]
+    expected = default_item_id(stem)
+    assert ITEM_ID.fullmatch(expected), "(the rule itself always gives a usable id)"
     try:
         document = world.client.add_item(GOOD_ID, str(path) if as_text else path)
     finally:
